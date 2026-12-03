@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { Model } from "@oh-my-pi/pi-ai";
 import {
 	type BranchEntryLike,
 	buildActiveBranchSnapshot,
@@ -9,6 +10,7 @@ import {
 	estimateTokensFromUnknown,
 	findSegmentForEntry,
 	isValidAutobioState,
+	measureCompiledContext,
 	partitionBranchForFold,
 } from "../../src/branch.ts";
 import { computeEffectiveBudgets, DEFAULT_PROFILE_CONFIG } from "../../src/config.ts";
@@ -537,4 +539,526 @@ test("findSegmentForEntry maps an entry to the segment that folded it", () => {
 	expect(findSegmentForEntry(segments, "u3", entryIndexById)?.id).toBe("L1-002");
 	expect(findSegmentForEntry(segments, "u4", entryIndexById)).toBeUndefined();
 	expect(findSegmentForEntry(segments, "unknown", entryIndexById)).toBeUndefined();
+});
+
+describe("measureCompiledContext (provider-anchored + tokenizer accounting)", () => {
+	const claudeModel = {
+		id: "claude-opus-5-5",
+		name: "claude-opus-5-5",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		tokenizer: "claude-v5",
+		contextWindow: 1_000_000,
+		maxTokens: 16_000,
+	} as unknown as Model;
+	const otherModel = {
+		id: "gpt-6.2-astra",
+		name: "gpt-6.2-astra",
+		provider: "openai-codex",
+		api: "openai-codex-responses",
+		tokenizer: "o200k",
+		contextWindow: 400_000,
+		maxTokens: 16_000,
+	} as unknown as Model;
+	const fixed = { total: 20_000, systemPromptTokens: 18_000, toolSchemaTokens: 2_000 };
+
+	function usage(input: number, output: number, cacheRead = 0, cacheWrite = 0, extra: Record<string, unknown> = {}) {
+		return {
+			input,
+			output,
+			cacheRead,
+			cacheWrite,
+			totalTokens: input + output + cacheRead + cacheWrite,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			...extra,
+		};
+	}
+
+	test("anchors to post-rewrite provider prompt tokens and adds the anchor assistant plus trailing messages", () => {
+		const branch: Entry[] = [
+			user("u1", 10, "first question"),
+			assistant("a1", 11, [text("first answer")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(10_000, 300, 400_000, 100_000),
+			}),
+			user("u2", 12, "second question ".repeat(50)),
+		];
+		const snapshot = buildActiveBranchSnapshot(branch, claudeModel);
+		const plan = partitionBranchForFold(snapshot, budgets({ fixedOverheadTokens: fixed.total }));
+		const measured = measureCompiledContext(snapshot, plan, fixed, claudeModel);
+
+		const a1Tok = snapshot.records[1]!.estimatedTokens;
+		const u2Tok = snapshot.records[2]!.estimatedTokens;
+		expect(measured.tokenSource).toBe("provider-anchored");
+		expect(measured.anchorEntryId).toBe("a1");
+		// Prompt-only fields (10k + 400k + 100k = 510k) exclude a1 itself, so next-request total adds a1 + u2.
+		expect(measured.compiledTokens).toBe(510_000 + a1Tok + u2Tok);
+		expect(measured.localCompiledTokens).toBe(fixed.total + plan.totalMessageTokens);
+	});
+
+	test("does not double-count anchor assistant when usage.contextTokens already covers the turn", () => {
+		const branch: Entry[] = [
+			user("u1", 10, "first question"),
+			assistant("a1", 11, [text("verbose answer ".repeat(80))], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(0, 500, 0, 0, { contextTokens: 120_000 }),
+			}),
+			user("u2", 12, "follow-up"),
+		];
+		const snapshot = buildActiveBranchSnapshot(branch, claudeModel);
+		const plan = partitionBranchForFold(snapshot, budgets({ fixedOverheadTokens: fixed.total }));
+		const measured = measureCompiledContext(snapshot, plan, fixed, claudeModel);
+
+		expect(measured.tokenSource).toBe("provider-anchored");
+		expect(measured.compiledTokens).toBe(120_000 + snapshot.records[2]!.estimatedTokens);
+	});
+
+	test("invalidates pre-fold and pre-Head-change anchors, then re-anchors on the first post-rewrite reply", () => {
+		const preFoldBranch: Entry[] = [
+			user("u1", 10, "turn one ".repeat(60)),
+			assistant("a1", 11, [text("reply one ".repeat(60))], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(500_000, 400),
+			}),
+			user("u2", 20, "turn two"),
+			assistant("a2", 21, [text("reply two")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(512_000, 400),
+			}),
+			custom(
+				"st1",
+				22,
+				STATE_ENTRY_TYPE,
+				stateWith({
+					segments: [segment("L1-001", "u1", "a1", 120)],
+					nextSeq: 2,
+					commitLeafEntryId: "a2",
+					prefixGeneration: 1,
+				}),
+			),
+		];
+		const postFoldSnap = buildActiveBranchSnapshot(preFoldBranch, claudeModel);
+		const postFoldPlan = partitionBranchForFold(postFoldSnap, budgets({ fixedOverheadTokens: fixed.total }));
+		const unanchored = measureCompiledContext(postFoldSnap, postFoldPlan, fixed, claudeModel);
+		// a2 predates commitLeafEntryId === "a2", so the pre-fold 512k anchor MUST NOT leak into post-fold occupancy.
+		expect(unanchored.tokenSource).toBe("tokenizer");
+		expect(unanchored.compiledTokens).toBe(unanchored.localCompiledTokens);
+		expect(unanchored.compiledTokens).toBeLessThan(30_000);
+
+		// Once a post-fold reply arrives after st1, anchoring snaps to its real post-fold provider prompt count.
+		const reanchoredBranch: Entry[] = [
+			...preFoldBranch,
+			user("u3", 30, "turn three"),
+			assistant("a3", 31, [text("reply three")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(28_500, 200),
+			}),
+		];
+		const snap3 = buildActiveBranchSnapshot(reanchoredBranch, claudeModel);
+		const plan3 = partitionBranchForFold(snap3, budgets({ fixedOverheadTokens: fixed.total }));
+		const reanchored = measureCompiledContext(snap3, plan3, fixed, claudeModel);
+		expect(reanchored.tokenSource).toBe("provider-anchored");
+		expect(reanchored.anchorEntryId).toBe("a3");
+		expect(reanchored.compiledTokens).toBe(28_500 + snap3.records.at(-1)!.estimatedTokens);
+	});
+
+	test("rejects anchors from another model, implausibly tiny proxy stubs, and pre-prune turns; applies rewrite/fixed deltas", () => {
+		const branch: Entry[] = [
+			user("u1", 10, "hello"),
+			assistant("a1", 11, [text("reply")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(80_000, 100),
+				contextSnapshot: { promptTokens: 80_000, nonMessageTokens: 20_000, historyRewriteTokensRemoved: 5_000 },
+			}),
+		];
+		const snap = buildActiveBranchSnapshot(branch, claudeModel);
+		const plan = partitionBranchForFold(snap, budgets({ fixedOverheadTokens: fixed.total }));
+
+		// Switching models disqualifies the old model's anchor.
+		const switched = measureCompiledContext(snap, plan, fixed, otherModel);
+		expect(switched.tokenSource).toBe("tokenizer");
+
+		// Same model honors historyRewriteTokensRemoved (-5k) and in-session fixedOverheadAtAnchor delta (+3k).
+		const withDelta = measureCompiledContext(snap, plan, { ...fixed, total: 23_000 }, claudeModel, {
+			fixedOverheadAtAnchor: id => (id === "a1" ? 20_000 : undefined),
+		});
+		expect(withDelta.tokenSource).toBe("provider-anchored");
+		expect(withDelta.compiledTokens).toBe(80_000 - 5_000 + 3_000 + snap.records[1]!.estimatedTokens);
+
+		// Implausibly tiny proxy stub (e.g. input: 1 against an 18k system prompt) is rejected safely.
+		const bogusBranch: Entry[] = [
+			user("u1", 10, "hello"),
+			assistant("a1", 11, [text("reply")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(1, 1),
+			}),
+		];
+		const bogusSnap = buildActiveBranchSnapshot(bogusBranch, claudeModel);
+		const bogusPlan = partitionBranchForFold(bogusSnap, budgets({ fixedOverheadTokens: fixed.total }));
+		expect(measureCompiledContext(bogusSnap, bogusPlan, fixed, claudeModel).tokenSource).toBe("tokenizer");
+
+		// In-place tool-result prune newer than the anchor invalidates it.
+		const prunedBranch: Entry[] = [
+			user("u1", 10, "hello"),
+			{
+				type: "message",
+				id: "tr1",
+				timestamp: iso(10),
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "bash",
+					content: [text("trimmed")],
+					isError: false,
+					timestamp: at(10),
+					prunedAt: at(50),
+				},
+			},
+			assistant("a1", 11, [text("reply")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(80_000, 100),
+			}),
+		];
+		const prunedSnap = buildActiveBranchSnapshot(prunedBranch, claudeModel);
+		const prunedPlan = partitionBranchForFold(prunedSnap, budgets({ fixedOverheadTokens: fixed.total }));
+		expect(measureCompiledContext(prunedSnap, prunedPlan, fixed, claudeModel).tokenSource).toBe("tokenizer");
+	});
+
+	test("projects pre-change Responses & thinking-only scrubbing accurately, preserves custom_message attribution, and reprices segments", () => {
+		const responsesModel = {
+			id: "gpt-6.2-astra",
+			name: "gpt-6.2-astra",
+			provider: "openai-codex",
+			api: "openai-codex-responses",
+			tokenizer: "o200k",
+			contextWindow: 400_000,
+			maxTokens: 16_000,
+		} as unknown as Model;
+		const branch: Entry[] = [
+			user("u1", 10, "turn one"),
+			assistant(
+				"a1",
+				11,
+				[
+					{ type: "thinking", thinking: "deep thought", thinkingSignature: "sig-encrypted-blob" },
+					text("visible reply"),
+				],
+				{
+					provider: "openai-codex",
+					model: "gpt-6.2-astra",
+					api: "openai-codex-responses",
+					usage: usage(20_000, 20_100, 0, 0, { reasoningTokens: 20_000 }),
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: "openai-codex",
+						dt: true,
+						items: [
+							{ type: "reasoning", encrypted_content: "enc-xyz" },
+							{ type: "message", role: "assistant", content: [{ type: "output_text", text: "visible reply" }] },
+						],
+					},
+				},
+			),
+			// Thinking-only signed turn that scrubPreChangeAssistant drops completely (0 tokens).
+			assistant("a1b", 12, [{ type: "thinking", thinking: "signed only", thinkingSignature: "sig-claude" }], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+			}),
+			// User-attributed skill-prompt closes the open loop so a1/a1b are pre-change outside the open loop.
+			{
+				type: "custom_message",
+				id: "cm1",
+				timestamp: iso(15),
+				customType: "skill-prompt",
+				content: "skill prompt closing open loop",
+				attribution: "user",
+			} as Entry,
+			assistant("a2", 16, [text("after skill")], {
+				provider: "openai-codex",
+				model: "gpt-6.2-astra",
+				api: "openai-codex-responses",
+			}),
+			custom(
+				"st1",
+				20,
+				STATE_ENTRY_TYPE,
+				stateWith({
+					segments: [],
+					nextSeq: 1,
+					prefixCommitLeafEntryId: "a1b",
+					prefixGeneration: 1,
+				}),
+			),
+		];
+		const snap = buildActiveBranchSnapshot(branch, responsesModel);
+		// attribution is preserved on custom_message replay so open-loop detection matches align.ts.
+		const cmRecord = snap.records.find(r => r.entryId === "cm1")!;
+		expect((cmRecord.message as Record<string, unknown>).attribution).toBe("user");
+
+		const plan = partitionBranchForFold(snap, budgets({ fixedOverheadTokens: fixed.total }), snap.state, responsesModel);
+		const measured = measureCompiledContext(snap, plan, fixed, responsesModel);
+		// Stripping Responses payload drops the 20,000 replayed reasoningTokens, and thinking-only a1b drops to 0.
+		expect(measured.scrubbedPreChangeTokens).toBeGreaterThanOrEqual(20_000);
+		expect(measured.localCompiledTokens).toBeLessThan(fixed.total + plan.totalMessageTokens - 20_000);
+
+		// Repricing persisted segments uses active-model rendering instead of stale stored summaryTokens.
+		const staleSeg = segment("L1-001", "u1", "a1b", 9_999);
+		const repricedPlan = partitionBranchForFold(
+			snap,
+			budgets({ fixedOverheadTokens: fixed.total }),
+			stateWith({ segments: [staleSeg], nextSeq: 2, commitLeafEntryId: "a2", prefixGeneration: 1 }),
+			responsesModel,
+		);
+		expect(repricedPlan.middleSegmentTokens).toBeLessThan(200);
+		expect(staleSeg.summaryTokens).toBe(9_999);
+	});
+
+	test("fences pre-compaction anchors, includes compaction summary tokens, reconciles cross-restart contextSnapshot, and rejects multi-attempt usage", () => {
+		const compactedBranch: Entry[] = [
+			user("u0", 1, "old prompt"),
+			assistant("a0", 2, [text("kept pre-compaction reply")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(450_000, 200),
+			}),
+			{
+				type: "compaction",
+				id: "cmp1",
+				timestamp: iso(10),
+				firstKeptEntryId: "a0",
+				summary: "Compacted earlier history summary. ".repeat(40),
+				tokensBefore: 450_000,
+			} as Entry,
+			user("u1", 11, "after compaction"),
+		];
+		const cmpSnap = buildActiveBranchSnapshot(compactedBranch, claudeModel);
+		expect(cmpSnap.compactionIndex).toBe(2);
+		expect(cmpSnap.compactionSummaryTokens).toBeGreaterThan(100);
+		const cmpPlan = partitionBranchForFold(cmpSnap, budgets({ fixedOverheadTokens: fixed.total }), cmpSnap.state, claudeModel);
+		const cmpMeasured = measureCompiledContext(cmpSnap, cmpPlan, fixed, claudeModel);
+		// Pre-compaction kept assistant a0 (branchIndex 1 < compactionIndex 2) MUST NOT anchor!
+		expect(cmpMeasured.tokenSource).toBe("tokenizer");
+		expect(cmpMeasured.localCompiledTokens).toBe(fixed.total + cmpSnap.compactionSummaryTokens + cmpPlan.totalMessageTokens);
+
+		// Cross-restart reconciliation via persisted contextSnapshot (when in-memory fixedOverheadAtAnchor is absent).
+		const restartBranch: Entry[] = [
+			user("u1", 10, "hi"),
+			assistant("a1", 11, [text("ok")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(80_000, 100),
+				contextSnapshot: { promptTokens: 80_000, nonMessageTokens: 20_000, toolSchemaTokens: 2_000 },
+			}),
+		];
+		const rSnap = buildActiveBranchSnapshot(restartBranch, claudeModel);
+		const rPlan = partitionBranchForFold(rSnap, budgets({ fixedOverheadTokens: 26_000 }), rSnap.state, claudeModel);
+		// Tools grew by +4k (2k -> 6k), system prompt grew by +2k (18k -> 20k) => +6k delta applied even without in-memory map!
+		const rMeasured = measureCompiledContext(
+			rSnap,
+			rPlan,
+			{ total: 26_000, systemPromptTokens: 20_000, toolSchemaTokens: 6_000 },
+			claudeModel,
+		);
+		expect(rMeasured.tokenSource).toBe("provider-anchored");
+		expect(rMeasured.compiledTokens).toBe(80_000 + 6_000 + rSnap.records[1]!.estimatedTokens);
+
+		// Multi-attempt thinking-loop aggregate usage (exceeding contextWindow OR unsigned cut prefix on signed API) is rejected.
+		const loopBranch: Entry[] = [
+			user("u1", 10, "think hard"),
+			assistant(
+				"a1",
+				11,
+				[
+					{ type: "thinking", thinking: "abandoned loop prefix" },
+					{ type: "thinking", thinking: "continuation thought", thinkingSignature: "sig-2" },
+					text("answer"),
+				],
+				{
+					provider: "anthropic",
+					model: "claude-opus-5-5",
+					api: "anthropic-messages",
+					usage: usage(160_000, 400),
+				},
+			),
+		];
+		const loopSnap = buildActiveBranchSnapshot(loopBranch, claudeModel);
+		const loopPlan = partitionBranchForFold(loopSnap, budgets({ fixedOverheadTokens: fixed.total }), loopSnap.state, claudeModel);
+		expect(measureCompiledContext(loopSnap, loopPlan, fixed, claudeModel).tokenSource).toBe("tokenizer");
+
+		// Exceeding contextWindow (> 1M) without contextTokens is also rejected as aggregate billing.
+		const overWindowBranch: Entry[] = [
+			user("u1", 10, "huge"),
+			assistant("a1", 11, [text("done")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(1_200_000, 200),
+			}),
+		];
+		const owSnap = buildActiveBranchSnapshot(overWindowBranch, claudeModel);
+		const owPlan = partitionBranchForFold(owSnap, budgets({ fixedOverheadTokens: fixed.total }), owSnap.state, claudeModel);
+		expect(measureCompiledContext(owSnap, owPlan, fixed, claudeModel).tokenSource).toBe("tokenizer");
+	});
+
+	test("prices native snapcompact archive blocks and retained user prompts inside compactionSummaryTokens", () => {
+		const archiveText = "Archived detailed engineering summary line. ".repeat(80);
+		const priorUser = "User prompt before compaction that must be retained in full. ".repeat(30);
+		const snapBranch: Entry[] = [
+			user("u0", 1, priorUser),
+			assistant("a0", 2, [text("old reply")]),
+			{
+				type: "compaction",
+				id: "cmp-snap",
+				timestamp: iso(10),
+				firstKeptEntryId: "u1",
+				summary: "Short lead-in.",
+				tokensBefore: 100_000,
+				method: "snapcompact",
+				preserveData: {
+					snapcompact: {
+						textHead: archiveText,
+						textTail: "",
+						images: [],
+					},
+				},
+			} as Entry,
+			user("u1", 11, "after snapcompact"),
+		];
+		const plainOnly: Entry[] = [
+			user("u0", 1, priorUser),
+			assistant("a0", 2, [text("old reply")]),
+			{
+				type: "compaction",
+				id: "cmp-plain",
+				timestamp: iso(10),
+				firstKeptEntryId: "u1",
+				summary: "Short lead-in.",
+				tokensBefore: 100_000,
+			} as Entry,
+			user("u1", 11, "after plain"),
+		];
+		const snapShot = buildActiveBranchSnapshot(snapBranch, claudeModel);
+		const plainShot = buildActiveBranchSnapshot(plainOnly, claudeModel);
+		// Snapcompact archive + retained prompts MUST price substantially higher than the bare lead-in summary alone.
+		expect(snapShot.compactionSummaryTokens).toBeGreaterThan(plainShot.compactionSummaryTokens + 100);
+	});
+
+	test("resolves blob-backed snapcompact image frames via resolveFrameData and skips unreadable remote compaction after model switch", () => {
+		const png800x600 = "iVBORw0KGgoAAAANSUhEUgAAAyAAAAJYCAIAAAAAAAAA";
+		const blobRef = "blob:sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		const blobBranch: Entry[] = [
+			user("u0", 1, "old prompt"),
+			assistant("a0", 2, [text("old reply")]),
+			{
+				type: "compaction",
+				id: "cmp-blob",
+				timestamp: iso(10),
+				firstKeptEntryId: "u1",
+				summary: "Short lead-in.",
+				tokensBefore: 100_000,
+				method: "snapcompact",
+				preserveData: {
+					snapcompact: {
+						frames: [{ data: blobRef, mimeType: "image/png", cols: 120, rows: 60, chars: 4800 }],
+						totalChars: 4800,
+						truncatedChars: 0,
+						textHead: "short head",
+					},
+				},
+			} as Entry,
+			user("u1", 11, "after blob snapcompact"),
+		];
+		const unresolved = buildActiveBranchSnapshot(blobBranch, claudeModel);
+		const resolved = buildActiveBranchSnapshot(blobBranch, claudeModel, {
+			resolveFrameData: data => (data === blobRef ? { bytes: 4000, read: () => png800x600 } : undefined),
+		});
+		expect(resolved.compactionSummaryTokens).toBeGreaterThan(unresolved.compactionSummaryTokens);
+
+		// OpenAI remote compaction is unreadable by Claude after a model switch: Claude must re-expand raw history.
+		const remoteBranch: Entry[] = [
+			user("u0", 1, "pre-compaction prompt"),
+			assistant("a0", 2, [text("pre-compaction reply")]),
+			{
+				type: "compaction",
+				id: "cmp-remote",
+				timestamp: iso(10),
+				firstKeptEntryId: "u1",
+				summary: "[remote compaction placeholder]",
+				tokensBefore: 100_000,
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: "openai",
+						replacementHistory: [{ type: "compaction", encrypted_content: "enc-remote-payload" }],
+						compactionItem: { type: "compaction", encrypted_content: "enc-remote-payload" },
+					},
+				},
+			} as Entry,
+			user("u1", 11, "post-compaction prompt"),
+		];
+		const openaiModel = {
+			id: "gpt-6.2-astra",
+			name: "gpt-6.2-astra",
+			provider: "openai",
+			api: "openai-responses",
+			tokenizer: "o200k",
+			contextWindow: 400_000,
+			maxTokens: 16_000,
+		} as unknown as Model;
+		const asClaude = buildActiveBranchSnapshot(remoteBranch, claudeModel);
+		expect(asClaude.compactionIndex).toBe(-1);
+		expect(asClaude.compactionSummaryTokens).toBe(0);
+		expect(asClaude.records.map(r => r.entryId)).toEqual(["u0", "a0", "u1"]);
+
+		const asOpenAI = buildActiveBranchSnapshot(remoteBranch, openaiModel);
+		expect(asOpenAI.compactionIndex).toBe(2);
+		expect(asOpenAI.boundaryReason).toBe("native_compaction");
+		expect(asOpenAI.records.map(r => r.entryId)).toEqual(["u1"]);
+
+		// Anthropic native compaction with `firstKeptEntryId: ""` and `providerReplayThroughEntryId`:
+		// messages appended between snapshot (`a0`) and compaction commit (`cmp-anth`) MUST remain visible.
+		const anthropicBranch: Entry[] = [
+			user("u0", 1, "compacted prompt"),
+			assistant("a0", 2, [text("compacted reply")]),
+			user("u_mid", 5, "arrived after snapshot before compaction commit"),
+			assistant("a_mid", 6, [text("mid reply")]),
+			{
+				type: "compaction",
+				id: "cmp-anth",
+				timestamp: iso(10),
+				firstKeptEntryId: "",
+				providerReplayThroughEntryId: "a0",
+				summary: "Anthropic server summary.",
+				tokensBefore: 100_000,
+				preserveData: {
+					anthropicCompaction: {
+						provider: "anthropic",
+						content: "Anthropic server summary.",
+					},
+				},
+			} as Entry,
+			user("u1", 11, "after commit"),
+		];
+		const asAnthropic = buildActiveBranchSnapshot(anthropicBranch, claudeModel);
+		expect(asAnthropic.compactionIndex).toBe(4);
+		expect(asAnthropic.records.map(r => r.entryId)).toEqual(["u_mid", "a_mid", "u1"]);
+	});
 });

@@ -55,7 +55,7 @@ function compactTokens(tokens: number): string {
 	return String(Math.round(tokens));
 }
 
-/** `autobio[vega]: H 12k · M 24k (3 segs) · T 62k / 512k (19%) [folding...]` */
+/** `autobio[vega]: H 27k · M 7k (3 segs) · T 62k · 96k/600k (16%) [+1 staged]` */
 export function formatWidgetLine(status: RuntimeStatusSnapshot): string {
 	const name = status.agentProfile ? `[${status.agentProfile.name}]` : "";
 	if (!status.enabled) return `autobio${name}: off`;
@@ -64,15 +64,24 @@ export function formatWidgetLine(status: RuntimeStatusSnapshot): string {
 	const percent = budget > 0 ? Math.round((status.compiledTokens / budget) * 100) : 0;
 	// Turns not folded yet are still verbatim, so the widget counts them with the Tail.
 	const verbatim = status.tailTokens + status.unfoldedMiddleTokens;
+	const stagedTag = status.stagedFold
+		? status.stagedFold.halvingSteps > 0 && status.stagedFold.netSegmentDelta <= 0
+			? "[condensed staged]"
+			: status.stagedFold.netSegmentDelta > 0
+				? `[+${status.stagedFold.netSegmentDelta} staged]`
+				: "[fold staged]"
+		: "";
 	const tags = [
 		status.foldingInFlight ? "[folding...]" : "",
+		!status.foldingInFlight ? stagedTag : "",
 		status.unfitReason ? "[unfit]" : "",
 		status.secretsPaused ? "[secrets-paused]" : "",
 		status.agentProfile?.pendingCreation ? "[profile pending]" : "",
 		status.lastError ? "[fold error]" : "",
 	].filter(Boolean);
 	const segments = `${status.segmentCount} seg${status.segmentCount === 1 ? "" : "s"}`;
-	return `autobio${name}: H ${compactTokens(status.headTokens)} · M ${compactTokens(status.middleTokens)} (${segments}) · T ${compactTokens(verbatim)} / ${compactTokens(budget)} (${percent}%)${tags.length ? ` ${tags.join(" ")}` : ""}`;
+	const totalPrefix = status.tokenSource === "provider-anchored" ? "" : "~";
+	return `autobio${name}: H ${compactTokens(status.headTokens)} · M ${compactTokens(status.middleTokens)} (${segments}) · T ${compactTokens(verbatim)} · ${totalPrefix}${compactTokens(status.compiledTokens)}/${compactTokens(budget)} (${percent}%)${tags.length ? ` ${tags.join(" ")}` : ""}`;
 }
 
 function report(ctx: ExtensionContext, text: string, level: Level = "info"): void {
@@ -81,6 +90,37 @@ function report(ctx: ExtensionContext, text: string, level: Level = "info"): voi
 	else (ctx.mode === "print" && level === "info" ? process.stdout : process.stderr).write(`${text}\n`);
 }
 
+/**
+ * Renders a readable multi-line report as a persistent conversation card excluded from LLM context
+ * in UI modes (TUI and Tern), so it never vanishes like a toast and never enters the model prompt.
+ * In print/JSON modes, writes plain text to stdout/stderr.
+ */
+function reportBlock(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	customType: string,
+	plainText: string,
+	markdown: string = plainText,
+	level: Level = "info",
+): void {
+	// Persistent conversation cards belong to interactive TUI/Tern mode (`ctx.mode === "tui"`); RPC keeps stderr per contract.
+	if (ctx.hasUI && ctx.mode === "tui") {
+		pi.sendMessage(
+			{
+				customType,
+				content: markdown,
+				display: true,
+				excludeFromContext: true,
+				details: { level },
+			},
+			{ triggerTurn: false },
+		);
+		// While streaming, omp queues excludeFromContext rows until the turn finishes; notify briefly.
+		if (!ctx.isIdle()) ctx.ui.notify(`${customType}: queued for transcript at turn end`, "info");
+	} else {
+		(ctx.mode === "print" && level === "info" ? process.stdout : process.stderr).write(`${plainText}\n`);
+	}
+}
 /** Flags that take a value, as `--flag value` or `--flag=value`. */
 const VALUE_FLAGS: Record<string, true> = { path: true, tail: true };
 
@@ -107,66 +147,139 @@ function parseArgs(raw: string): ParsedArgs {
 	return parsed;
 }
 
-function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): string {
+function formatStagedDetail(staged: NonNullable<RuntimeStatusSnapshot["stagedFold"]>): string {
+	const ids = staged.segmentIds.length ? `: ${staged.segmentIds.join(", ")}` : "";
+	const size =
+		staged.tokensBefore !== undefined && staged.tokensAfter !== undefined
+			? `; ~${staged.tokensBefore} → ~${staged.tokensAfter} tokens`
+			: "";
+	const summary =
+		staged.halvingSteps > 0 && staged.netSegmentDelta <= 0
+			? `${staged.halvingSteps} condensation(s), net ${staged.netSegmentDelta} segment(s)`
+			: `+${staged.addedSegmentCount} segment(s)${staged.halvingSteps > 0 ? `, ${staged.halvingSteps} condensation(s)` : ""}`;
+	return `staged (${summary}${ids}${size}; takes effect when the current turn ends, or sooner at the hard threshold)`;
+}
+
+function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: string; markdown: string } {
 	const status = runtime.status(ctx);
 	const measured = runtime.measure(ctx);
-	const lines = [
-		`${EXTENSION_NAME}: ${status.active ? "active" : status.enabled ? `inactive (${status.inactiveReason})` : "disabled"}`,
-		`model: ${status.modelId ?? "none"}${status.transport.supported ? "" : ` (unsupported: ${status.transport.reason})`}`,
-	];
+	const stateLabel = status.active ? "active" : status.enabled ? `inactive (${status.inactiveReason})` : "disabled";
+	const modelLabel = `${status.modelId ?? "none"}${status.transport.supported ? "" : ` (unsupported: ${status.transport.reason})`}`;
 	const profile = status.agentProfile;
-	lines.push(
-		profile
-			? `profile: ${profile.name} at ${profile.path} (${profile.loaded ? `~${profile.tokens} tokens` : "pending: not written yet"})`
-			: "profile: none bound",
-	);
+	const profileLabel = profile
+		? `${profile.name} at ${profile.path} (${profile.loaded ? `~${profile.tokens} tokens` : "pending: not written yet"})`
+		: "none bound";
+
+	const plain: string[] = [
+		`${EXTENSION_NAME}: ${stateLabel}`,
+		`model: ${modelLabel}`,
+		`profile: ${profileLabel}`,
+	];
+	const md: string[] = [
+		`- **${EXTENSION_NAME}:** ${stateLabel}`,
+		`- **Model:** \`${modelLabel}\``,
+		`- **Profile:** ${profileLabel}`,
+	];
+
 	if (measured && status.budgets) {
 		const { budgets, plan } = measured;
 		const percent = budgets.effectiveBudget > 0 ? Math.round((status.compiledTokens / budgets.effectiveBudget) * 100) : 0;
-		lines.push(
-			`context: ~${status.compiledTokens} of ${budgets.effectiveBudget} tokens (${percent}%); soft ${budgets.softThresholdTokens}, auto ${budgets.autoThresholdTokens}, hard ${budgets.hardThresholdTokens}`,
-			`  head: ~${status.headTokens} tokens (system prompt, tools, profile${plan.headTurns.length ? `, ${plan.headTurns.length} locked turn(s)` : ""})`,
-			`  middle: ${status.segmentCount} segment(s), ~${status.middleTokens} tokens (budget ${budgets.middleBudgetTokens}); ${plan.unfoldedMiddleTurns.length} turn(s) not folded yet, ~${status.unfoldedMiddleTokens} tokens`,
-			`  tail: ${plan.tailTurns.length} verbatim turn(s), ~${status.tailTokens} tokens (target ${budgets.tailTargetTokens})`,
+		const contextTotal =
+			status.tokenSource === "provider-anchored"
+				? `${status.compiledTokens} of ${budgets.effectiveBudget} tokens (${percent}%, provider-anchored; tokenizer est ~${status.localCompiledTokens})`
+				: `~${status.compiledTokens} of ${budgets.effectiveBudget} tokens (${percent}%, tokenizer estimate)`;
+		const thresholds = `soft ${budgets.softThresholdTokens}, auto ${budgets.autoThresholdTokens}, hard ${budgets.hardThresholdTokens}`;
+		const headLine = `~${status.headTokens} tokens (system prompt, tools, profile${plan.headTurns.length ? `, ${plan.headTurns.length} locked turn(s)` : ""})`;
+		const middleLine = `${status.segmentCount} segment(s), ~${status.middleTokens} tokens (budget ${budgets.middleBudgetTokens}); ${plan.unfoldedMiddleTurns.length} turn(s) not folded yet, ~${status.unfoldedMiddleTokens} tokens`;
+		const tailLine = `${plan.tailTurns.length} verbatim turn(s), ~${status.tailTokens} tokens (target ${budgets.tailTargetTokens})`;
+		plain.push(
+			`context: ${contextTotal}; ${thresholds}`,
+			`  head: ${headLine}`,
+			`  middle: ${middleLine}`,
+			`  tail: ${tailLine}`,
+		);
+		md.push(
+			`- **Context:** ${contextTotal} (${thresholds})`,
+			`  - **Head:** ${headLine}`,
+			`  - **Middle:** ${middleLine}`,
+			`  - **Tail:** ${tailLine}`,
 		);
 		const stats = measured.snapshot.state.stats;
-		lines.push(
-			`fold: ${status.foldingInFlight ? "in flight" : runtime.fold.hasStaged ? "completed, takes effect at the next prompt boundary" : "idle"}; ${stats.foldCount} fold(s), ${stats.halvingCount} condensation(s)${stats.lastFoldAt ? `, last ${new Date(stats.lastFoldAt).toISOString()} (~${stats.lastFoldTokensBefore} → ~${stats.lastFoldTokensAfter} tokens)` : ""}`,
-		);
+		const foldPhase = status.foldingInFlight
+			? "in flight"
+			: status.stagedFold
+				? formatStagedDetail(status.stagedFold)
+				: "idle";
+		const foldLine = `${foldPhase}; ${stats.foldCount} fold(s), ${stats.halvingCount} condensation(s)${stats.lastFoldAt ? `, last ${new Date(stats.lastFoldAt).toISOString()} (~${stats.lastFoldTokensBefore} → ~${stats.lastFoldTokensAfter} tokens)` : ""}`;
+		plain.push(`fold: ${foldLine}`);
+		md.push(`- **Fold:** ${foldLine}`);
 	}
-	lines.push(
-		`suppression: ${status.suppression.settingsOverridden.length} host setting(s) overridden, ${status.suppression.suppressedCompactions} native compaction(s) vetoed, ${status.suppression.scrubbedProviderPayloads} provider payload(s) scrubbed`,
-	);
-	if (status.secretsPaused) lines.push("secrets: host secret obfuscation is enabled; folding and scouts are paused");
-	if (status.unfitReason) lines.push(`unfit: ${status.unfitReason}`);
-	if (status.lastError) lines.push(`last fold error: ${status.lastError}`);
-	lines.push(`config sources: ${runtime.resolved.sources.join(", ")}`);
-	return lines.join("\n");
+
+	const suppressionLine = `${status.suppression.settingsOverridden.length} host setting(s) overridden, ${status.suppression.suppressedCompactions} native compaction(s) vetoed, ${status.suppression.scrubbedProviderPayloads} provider payload(s) scrubbed`;
+	plain.push(`suppression: ${suppressionLine}`);
+	md.push(`- **Suppression:** ${suppressionLine}`);
+	if (status.secretsPaused) {
+		const msg = 'host secret obfuscation is active (secrets.enabled is not "off"); folding and scouts are paused';
+		plain.push(`secrets: ${msg}`);
+		md.push(`- **Secrets:** ${msg}`);
+	}
+	if (status.unfitReason) {
+		plain.push(`unfit: ${status.unfitReason}`);
+		md.push(`- **Unfit:** ${status.unfitReason}`);
+	}
+	if (status.lastError) {
+		plain.push(`last fold error: ${status.lastError}`);
+		md.push(`- **Last fold error:** ${status.lastError}`);
+	}
+	const sourcesLine = runtime.resolved.sources.join(", ");
+	plain.push(`config sources: ${sourcesLine}`);
+	md.push(`- **Config sources:** ${sourcesLine}`);
+	return { plain: plain.join("\n"), markdown: md.join("\n") };
 }
 
-function profileReport(profile: LoadedAgentProfile): string {
-	return `name: ${profile.name}\npath: ${profile.path}\ndescription: ${profile.description}\ncontentHash: ${profile.contentHash}\ntokens: ~${profile.estimatedTokens}\n\n${profile.body}`;
+function profileReport(profile: LoadedAgentProfile): { plain: string; markdown: string } {
+	const plain = `name: ${profile.name}\npath: ${profile.path}\ndescription: ${profile.description}\ncontentHash: ${profile.contentHash}\ntokens: ~${profile.estimatedTokens}\n\n${profile.body}`;
+	const markdown = [
+		`- **Name:** \`${profile.name}\``,
+		`- **Path:** \`${profile.path}\``,
+		`- **Description:** ${profile.description}`,
+		`- **Hash:** \`${profile.contentHash}\``,
+		`- **Tokens:** ~${profile.estimatedTokens}`,
+		"",
+		"---",
+		"",
+		profile.body,
+	].join("\n");
+	return { plain, markdown };
 }
 
-function inspectReport(runtime: AutobioRuntime, ctx: ExtensionContext, id: string | undefined): { text: string; level: Level } {
+function inspectReport(
+	runtime: AutobioRuntime,
+	ctx: ExtensionContext,
+	id: string | undefined,
+): { plain: string; markdown: string; level: Level; persistent: boolean } {
 	const segments = runtime.snapshot(ctx).state.segments;
 	if (!id) {
-		if (segments.length === 0) return { text: "No memory segments yet.", level: "info" };
+		if (segments.length === 0) return { plain: "No memory segments yet.", markdown: "No memory segments yet.", level: "info", persistent: true };
 		const rows = segments.map(
 			s =>
 				`${s.id} · L${s.level} · turns ${s.startTurn}–${s.endTurn} · ~${s.rawTokens} → ~${s.summaryTokens} tokens · ${s.authoredByModel}${s.toolsUsed.length ? ` · tools: ${s.toolsUsed.join(", ")}` : ""}`,
 		);
-		return { text: rows.join("\n"), level: "info" };
+		return { plain: rows.join("\n"), markdown: rows.map(row => `- ${row}`).join("\n"), level: "info", persistent: true };
 	}
 	const segment = segments.find(s => s.id === id);
-	if (!segment) return { text: `No memory segment "${id}". Known: ${segments.map(s => s.id).join(", ") || "none"}.`, level: "warning" };
+	if (!segment) {
+		const msg = `No memory segment "${id}". Known: ${segments.map(s => s.id).join(", ") || "none"}.`;
+		return { plain: msg, markdown: msg, level: "warning", persistent: false };
+	}
 	const provenance = [
 		`entries ${segment.startEntryId}..${segment.endEntryId}`,
 		`authored by ${segment.authoredByModel}${segment.servedModel ? ` (served by ${segment.servedModel})` : ""}`,
 		`created ${new Date(segment.createdAt).toISOString()}`,
 		segment.childIds?.length ? `condensed from ${segment.childIds.join(", ")}` : "",
 	].filter(Boolean);
-	return { text: `${renderMemorySegmentText(segment)}\n\n(${provenance.join("; ")})`, level: "info" };
+	const body = `${renderMemorySegmentText(segment)}\n\n(${provenance.join("; ")})`;
+	return { plain: body, markdown: body, level: "info", persistent: true };
 }
 
 function resolveTargetPath(spec: string, cwd: string): string {
@@ -201,12 +314,13 @@ async function start(pi: ExtensionAPI, runtime: AutobioRuntime, ctx: ExtensionCo
 	const agentDir = resolveAgentDir(runtime.deps.env);
 	if (!spec) {
 		const profiles = discoverAgentProfiles(ctx.cwd, agentDir);
-		report(
-			ctx,
-			profiles.length
-				? `Agent profiles:\n${profiles.map(p => `  ${p.name}: ${p.description} (${p.path})`).join("\n")}\nStart one with /autobio start <name>.`
-				: "No agent profiles found. Create one from this session with /autobio migrate <name>.",
-		);
+		const plain = profiles.length
+			? `Agent profiles:\n${profiles.map(p => `  ${p.name}: ${p.description} (${p.path})`).join("\n")}\nStart one with /autobio start <name>.`
+			: "No agent profiles found. Create one from this session with /autobio migrate <name>.";
+		const markdown = profiles.length
+			? `${profiles.map(p => `- **${p.name}:** ${p.description} (\`${p.path}\`)`).join("\n")}\n\nStart one with \`/autobio start <name>\`.`
+			: plain;
+		reportBlock(pi, ctx, "autobio-profiles", plain, markdown);
 		return;
 	}
 	// Everything that can fail is checked before the session switch: a refused start changes nothing.
@@ -317,9 +431,11 @@ async function run(pi: ExtensionAPI, runtime: AutobioRuntime, raw: string, ctx: 
 	const subcommand = args.positional.shift() ?? "status";
 	runtime.enter(ctx);
 	switch (subcommand) {
-		case "status":
-			report(ctx, statusReport(runtime, ctx));
+		case "status": {
+			const { plain, markdown } = statusReport(runtime, ctx);
+			reportBlock(pi, ctx, "autobio-status", plain, markdown);
 			break;
+		}
 		case "start":
 			await start(pi, runtime, ctx, args.positional[0]);
 			break;
@@ -342,7 +458,10 @@ async function run(pi: ExtensionAPI, runtime: AutobioRuntime, raw: string, ctx: 
 			const profile = runtime.loadProfile(ctx);
 			if (!ref) report(ctx, "No profile is bound to this session. Bind one with /autobio attach <name> or /autobio migrate <name>.");
 			else if (!profile) report(ctx, `Profile "${ref.name}" at ${ref.path} is pending: it has not been written yet.`, "warning");
-			else report(ctx, profileReport(profile));
+			else {
+				const { plain, markdown } = profileReport(profile);
+				reportBlock(pi, ctx, "autobio-profile", plain, markdown);
+			}
 			break;
 		}
 		case "fold": {
@@ -356,7 +475,8 @@ async function run(pi: ExtensionAPI, runtime: AutobioRuntime, raw: string, ctx: 
 				tailTokens: tail === undefined ? undefined : Number(tail),
 			});
 			const failed = outcome.result.status !== "folded" && outcome.result.status !== "noop";
-			report(ctx, describeFoldResult(outcome.result, outcome.deferred), failed ? "warning" : "info");
+			const text = describeFoldResult(outcome.result, outcome.deferred);
+			reportBlock(pi, ctx, "autobio-fold", text, text, failed ? "warning" : "info");
 			break;
 		}
 		case "enable":
@@ -374,16 +494,24 @@ async function run(pi: ExtensionAPI, runtime: AutobioRuntime, raw: string, ctx: 
 			report(ctx, "Autobiographical context is off for this session; host settings are restored and memory segments stay on the branch.");
 			break;
 		case "inspect": {
-			const { text, level } = inspectReport(runtime, ctx, args.positional[0]);
-			report(ctx, text, level);
+			const { plain, markdown, level, persistent } = inspectReport(runtime, ctx, args.positional[0]);
+			if (persistent) reportBlock(pi, ctx, "autobio-inspect", plain, markdown, level);
+			else report(ctx, plain, level);
 			break;
 		}
 		case "config": {
 			const { config, sources, matchedProfile, warnings } = runtime.resolved;
-			report(
-				ctx,
-				`${JSON.stringify(config, null, 2)}\nsources: ${sources.join(", ")}${matchedProfile ? `\nmatched profile: ${matchedProfile}` : ""}${warnings.length ? `\nwarnings:\n${warnings.map(w => `  ${w}`).join("\n")}` : ""}`,
-			);
+			const json = JSON.stringify(config, null, 2);
+			const plain = `${json}\nsources: ${sources.join(", ")}${matchedProfile ? `\nmatched profile: ${matchedProfile}` : ""}${warnings.length ? `\nwarnings:\n${warnings.map(w => `  ${w}`).join("\n")}` : ""}`;
+			const md = [
+				"```json",
+				json,
+				"```",
+				`- **Sources:** ${sources.join(", ")}`,
+				...(matchedProfile ? [`- **Matched profile:** \`${matchedProfile}\``] : []),
+				...(warnings.length ? ["- **Warnings:**", ...warnings.map(w => `  - ${w}`)] : []),
+			].join("\n");
+			reportBlock(pi, ctx, "autobio-config", plain, md);
 			break;
 		}
 		case "reset-state": {

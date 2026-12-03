@@ -14,6 +14,8 @@ export default function mockProvider(pi: ExtensionAPI): void {
 		name: `Mock ${id}`,
 		reasoning: true,
 		thinking: { mode: "effort", efforts: ["low", "medium", "high"], ...(prefixBinding ? { prefixBinding } : {}) },
+		// Declare explicit OpenAI thinking dialect so omp 19.4.2 skips unverified-endpoint probing.
+		compat: { thinkingFormat: "openai", reasoningDisableMode: "none-effort" },
 		input: ["text"],
 		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,

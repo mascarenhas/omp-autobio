@@ -101,9 +101,15 @@ describe("applySessionSuppression", () => {
 });
 
 describe("isSecretsObfuscationEnabled", () => {
-	test("reflects the session's secrets.enabled setting", () => {
-		expect(isSecretsObfuscationEnabled(Settings.isolated())).toBe(false);
+	test("reflects omp 19.4.2 enum modes (auto/on/off), legacy booleans, and fails closed when unreadable", () => {
+		// omp 19.4.2 defaults secrets.enabled to "auto" (paste obfuscation active -> fail closed).
+		expect(isSecretsObfuscationEnabled(Settings.isolated())).toBe(true);
+		expect(isSecretsObfuscationEnabled(Settings.isolated({ "secrets.enabled": "auto" }))).toBe(true);
+		expect(isSecretsObfuscationEnabled(Settings.isolated({ "secrets.enabled": "on" }))).toBe(true);
+		expect(isSecretsObfuscationEnabled(Settings.isolated({ "secrets.enabled": "off" }))).toBe(false);
 		expect(isSecretsObfuscationEnabled(Settings.isolated({ "secrets.enabled": true }))).toBe(true);
+		expect(isSecretsObfuscationEnabled(Settings.isolated({ "secrets.enabled": false }))).toBe(false);
+		expect(isSecretsObfuscationEnabled(undefined)).toBe(true);
 	});
 });
 

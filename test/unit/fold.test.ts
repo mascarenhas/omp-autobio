@@ -66,9 +66,9 @@ function stateEntry(id: string, state: AutobioStateV1): BranchEntryLike {
 	return { type: "custom", id, timestamp: new Date(T0).toISOString(), customType: STATE_ENTRY_TYPE, data: state } as BranchEntryLike;
 }
 
-/** A seeded segment over whole turns `fromId..toId`, declared at `summaryTokens`. */
+/** A seeded segment over whole turns `fromId..toId`, padded so its active-model token cost matches `summaryTokens`. */
 function seededSegment(id: string, level: number, fromId: string, toId: string, turn: number, summary: string, summaryTokens: number): FoldSegment {
-	return {
+	const make = (text: string): FoldSegment => ({
 		id,
 		level,
 		startEntryId: `${fromId}a`,
@@ -81,9 +81,19 @@ function seededSegment(id: string, level: number, fromId: string, toId: string, 
 		summaryTokens,
 		toolsUsed: ["bash"],
 		authoredByModel: "test/m1",
-		summary,
+		summary: text,
 		createdAt: T0,
-	};
+	});
+	const base = make(summary);
+	if (estimateMemorySegmentTokens(base, MODEL) >= summaryTokens) return base;
+	let lo = 0;
+	let hi = summaryTokens * 2;
+	while (lo < hi) {
+		const mid = (lo + hi) >> 1;
+		if (estimateMemorySegmentTokens(make(`${summary}${" a".repeat(mid)}`), MODEL) < summaryTokens) lo = mid + 1;
+		else hi = mid;
+	}
+	return make(`${summary}${" a".repeat(lo)}`);
 }
 
 function budgetsOf(overrides: Partial<EffectiveBudgets> = {}): EffectiveBudgets {
@@ -307,18 +317,18 @@ describe("L1 folding", () => {
 		const dense = `CANARY-t1 ${"§¶†‡•¤".repeat(300)}`;
 		expect(countTokensExact(dense, MODEL)).toBeGreaterThan(2 * Math.ceil(dense.length / 4));
 
-		const admitted = harness(branchOf({ id: "t1", user: dense }, "t2"), { budgets: { effectiveBudget: 3_200 } });
+		const admitted = harness(branchOf({ id: "t1", user: dense }, "t2"), { budgets: { effectiveBudget: 3_600 } });
 		expect((await runTransactionalFold(admitted.deps)).status).toBe("folded");
 		const call = admitted.calls[0]!;
 		const exact = exactRequestTokens(call) + call.options.maxTokens!;
 		const estimated = Math.ceil(call.text.length / 4) + call.options.maxTokens!;
-		expect(exact).toBeLessThanOrEqual(Math.floor(3_200 * 0.9));
+		expect(exact).toBeLessThanOrEqual(Math.floor(3_600 * 0.9));
 
-		// The same request at a 2,000-token limit: chars/4 says it fits, the tokenizer says it does not.
-		const limit = Math.floor(2_223 * 0.9);
+		// At a tighter limit, chars/4 says the request fits, while the model tokenizer refuses it.
+		const limit = Math.floor(2_450 * 0.9);
 		expect(estimated).toBeLessThanOrEqual(limit);
 		expect(exact).toBeGreaterThan(limit);
-		const refused = harness(branchOf({ id: "t1", user: dense }, "t2"), { budgets: { effectiveBudget: 2_223 } });
+		const refused = harness(branchOf({ id: "t1", user: dense }, "t2"), { budgets: { effectiveBudget: 2_450 } });
 		const result = await runTransactionalFold(refused.deps);
 		expect(result.status).toBe("unfit");
 		expect(result.state).toBeUndefined();

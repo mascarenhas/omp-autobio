@@ -3,7 +3,9 @@
 // the system prompt, the compiled message list, and any provider compression controls.
 
 import { appendFileSync } from "node:fs";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 
+const mockTokenizer = new Tokenizer();
 export interface ToolCallSpec {
 	name: string;
 	args?: Record<string, unknown>;
@@ -161,9 +163,22 @@ export class MockLlm {
 			);
 		}
 		const id = `chatcmpl-${req.n}`;
+		const toolFragments: string[] = [];
+		for (const t of body.tools ?? []) {
+			const fn = t.function as { name?: string; description?: string; parameters?: unknown } | undefined;
+			if (fn?.name) toolFragments.push(fn.name);
+			if (fn?.description) toolFragments.push(fn.description);
+			if (fn?.parameters) toolFragments.push(JSON.stringify(fn.parameters));
+		}
+		const messageFragments = all.map(m => {
+			const parts: string[] = [contentText(m.content)];
+			if (typeof m.reasoning_content === "string") parts.push(m.reasoning_content);
+			for (const tc of m.tool_calls ?? []) parts.push(tc.function.name, tc.function.arguments);
+			return parts.filter(Boolean).join("\n");
+		});
 		const usage = {
-			prompt_tokens: Math.ceil(JSON.stringify(all).length / 4),
-			completion_tokens: Math.ceil(((reply.text ?? "").length + (reply.thinking ?? "").length) / 4) + 1,
+			prompt_tokens: mockTokenizer.countTokens([...messageFragments, ...toolFragments], "strict"),
+			completion_tokens: mockTokenizer.countTokens(`${reply.text ?? ""}\n${reply.thinking ?? ""}`, "strict") + 1,
 			total_tokens: 0,
 		};
 		usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;

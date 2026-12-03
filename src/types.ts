@@ -155,6 +155,12 @@ export interface AutobioStateV1 {
 	 * Scrubbing covers EVERY assistant entry <= this leaf (including any Head turns), even before fold #1.
 	 */
 	prefixCommitLeafEntryId?: string | null;
+	/**
+	 * Entry ID fence past an assistant turn whose request did not match the current compiled view
+	 * (e.g. context hook failed open, or `/autobio reset-state` ran while the request was streaming).
+	 * Disqualifies earlier provider usage anchors without triggering reasoning scrubbing or prefix churn.
+	 */
+	anchorFenceEntryId?: string | null;
 	/** SHA-256 digest of the last Foundation Head block actually applied in before_agent_start. */
 	lastSystemPromptDigest?: string | null;
 	prefixGeneration: number;
@@ -208,11 +214,14 @@ export interface ActiveBranchSnapshot {
 	/** Reason the active region starts after index 0, if any. */
 	boundaryReason?: "reset_boundary" | "native_compaction";
 	boundaryEntryId?: string;
+	/** Branch index of the active native compaction entry, or -1 when none applies (fences pre-compaction anchors). */
+	compactionIndex: number;
+	/** Estimated token cost of the host's injected native compaction summary message, or 0 when none applies. */
+	compactionSummaryTokens: number;
 	/** Entry ID -> index within full branch array for entries at/after activeStartIndex. */
 	entryIndexById: Map<string, number>;
 	/** Current leaf entry ID of the active branch (null if empty). */
 	leafEntryId: string | null;
-	/** All persisted conversational records in the active region (excluding excludeFromContext & empty errors). */
 	records: BranchMessageRecord[];
 	/** Atomic turn units preserving toolCall/toolResult pairing. */
 	turns: TurnUnit[];
@@ -249,6 +258,19 @@ export interface FoldResult {
 	tokensAfter?: number;
 }
 
+export type ContextTokenSource = "provider-anchored" | "tokenizer";
+
+export interface StagedFoldSummary {
+	kind: "background" | "immediate";
+	addedSegmentCount: number;
+	/** Net change in total Middle segment count once published (negative for pure condensation). */
+	netSegmentDelta: number;
+	halvingSteps: number;
+	segmentIds: string[];
+	tokensBefore?: number;
+	tokensAfter?: number;
+}
+
 export interface RuntimeStatusSnapshot {
 	enabled: boolean;
 	active: boolean;
@@ -264,6 +286,7 @@ export interface RuntimeStatusSnapshot {
 	transport: TransportSupport;
 	secretsPaused: boolean;
 	foldingInFlight: boolean;
+	stagedFold?: StagedFoldSummary;
 	unfitReason?: string;
 	lastError?: string;
 	budgets?: EffectiveBudgets;
@@ -271,7 +294,12 @@ export interface RuntimeStatusSnapshot {
 	middleTokens: number;
 	unfoldedMiddleTokens: number;
 	tailTokens: number;
+	/** Authoritative compiled context tokens for the next request (provider-anchored when valid, else tokenizer). */
 	compiledTokens: number;
+	/** Local tokenizer-only sum of fixed overhead + compiled messages (for transparency alongside provider anchors). */
+	localCompiledTokens: number;
+	/** How `compiledTokens` was determined. */
+	tokenSource: ContextTokenSource;
 	segmentCount: number;
 	suppression: SuppressionTelemetry;
 }

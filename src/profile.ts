@@ -486,8 +486,7 @@ Your context is one continuous trajectory; nothing in it is ever cleared.
 - **Autobiographical Middle**: \`[Autobiographical Memory …]\` blocks, your own first-person recollections of earlier turns. They carry continuity and are cues: follow them into verbatim history (\`autobio_search\`, \`autobio_read\`, \`autobio_scout\`) and external memory (wiki memory, notes, project files).
 - **Verbatim Tail**: your most recent turns, word for word.
 
-Fold at natural pauses with \`autobio_fold\`. Full guide: \`skill://autobio\`.`;
-
+Fold at natural pauses with \`autobio_fold\`. Folds publish at turn end: end your turn when waiting on background work instead of blocking in \`wait\`, or when a fold is staged mid-task (interactive sessions auto-wake you on the folded context). Guide: \`skill://autobio\`.`;
 /** The bound profile as it appears in the Foundation Head. */
 export function renderProfileHeadBlock(profile: LoadedAgentProfile): string {
 	return `## Core Identity Profile: ${profile.name}

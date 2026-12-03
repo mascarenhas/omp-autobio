@@ -141,12 +141,15 @@ for this one fold, up to the configured Tail size: `tailTokens: 0` folds
 every completed turn and keeps only the current one verbatim, and it folds
 below the soft threshold too. Use it before a long, unrelated piece of work.
 A fold never changes the turn it runs in: the new memory takes effect when
-the current turn ends.
-
-Fold when a piece of work is finished, before starting something unrelated,
-or when the status line shows the context filling. Folding also happens
-automatically in the background near the threshold, so you never have to
-fold to stay safe. The result reports `folded`, `noop` (nothing to fold, or
+the current turn ends. End your turn when waiting on background jobs or
+subagents instead of blocking in `wait`, or when a fold is staged mid-task
+even without background work: in interactive sessions, publishing a staged
+fold at turn end automatically wakes you on the folded context to continue
+(or stop cleanly if no work remains). On prefix-bound models in interactive
+sessions, if context reaches the hard threshold while a fold is staged mid tool
+loop, autobio delivers a one-line aside reminding you to close the turn.
+Folding also happens automatically in the background near the threshold, so you
+never have to fold to stay safe. The result reports `folded`, `noop` (nothing to fold, or
 below the soft threshold), `unfit` (one turn is too large to fold: tell the
 operator), `blocked` (secret obfuscation, an unsupported transport, or a
 fold already running), `stale` (the session moved underneath the fold;

@@ -26,6 +26,7 @@ import type {
 	EffectiveBudgets,
 	FoldResult,
 	FoldSegment,
+	StagedFoldSummary,
 	TurnUnit,
 } from "./types.ts";
 
@@ -95,12 +96,6 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function sumSummaryTokens(segments: FoldSegment[]): number {
-	let total = 0;
-	for (const segment of segments) total += segment.summaryTokens;
-	return total;
-}
-
 function mergeToolsUsed(lists: Iterable<{ toolsUsed: string[] }>): string[] {
 	const tools = new Set<string>();
 	for (const item of lists) for (const tool of item.toolsUsed) tools.add(tool);
@@ -164,9 +159,12 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		typeof tailOverride === "number" && Number.isFinite(tailOverride)
 			? { ...budgets, tailTargetTokens: Math.max(0, Math.min(Math.floor(tailOverride), budgets.tailTargetTokens)) }
 			: budgets,
+		baseState,
+		capturedModel,
 	);
 	const turns = plan.unfoldedMiddleTurns;
-	const baseMiddleTokens = sumSummaryTokens(plan.existingSegments);
+	const segmentCost = (segment: FoldSegment): number => estimateMemorySegmentTokens(segment, capturedModel);
+	const baseMiddleTokens = plan.existingSegments.reduce((sum, segment) => sum + segmentCost(segment), 0);
 	let segments = plan.existingSegments;
 	let nextSeq = baseState.nextSeq;
 
@@ -326,7 +324,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			summary: outcome.summary,
 			createdAt: now(),
 		};
-		segment.summaryTokens = estimateMemorySegmentTokens(segment);
+		segment.summaryTokens = estimateMemorySegmentTokens(segment, capturedModel);
 		if (segment.summaryTokens >= fit.rawTokens) {
 			failure = {
 				status: "error",
@@ -343,15 +341,16 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	}
 
 	// Stage 2: stepwise halving of the oldest segments while the compiled Middle exceeds its budget.
+	// Always reprice segments under `capturedModel` so resumed v0.1.0 segments or model switches use active units.
 	let halvingSteps = 0;
 	while (!failure && halvingSteps < config.maxHalvingSteps) {
-		const middleTokens = sumSummaryTokens(segments);
+		const middleTokens = segments.reduce((sum, segment) => sum + segmentCost(segment), 0);
 		if (middleTokens <= budgets.middleBudgetTokens) break;
 		const minCount = Math.min(2, segments.length);
 		let count = 0;
 		let selectedTokens = 0;
 		while (count < segments.length && (count < minCount || selectedTokens * 2 < middleTokens)) {
-			selectedTokens += segments[count]!.summaryTokens;
+			selectedTokens += segmentCost(segments[count]!);
 			count++;
 		}
 		let fit: { request: FoldRequest; maxTokens: number; nextLevel: number } | undefined;
@@ -381,7 +380,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			}
 			if (count === minCount) break;
 			count--;
-			selectedTokens -= segments[count]!.summaryTokens;
+			selectedTokens -= segmentCost(segments[count]!);
 		}
 		// The oldest segments are already at the minimum summary size: nothing left to halve.
 		if (atFloor) break;
@@ -423,7 +422,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			childIds: merging.map(segment => segment.id),
 			createdAt: now(),
 		};
-		merged.summaryTokens = estimateMemorySegmentTokens(merged);
+		merged.summaryTokens = estimateMemorySegmentTokens(merged, capturedModel);
 		if (count === 1) {
 			const maxAccepted = Math.min(selectedTokens - 1, Math.floor(selectedTokens * (1 - SINGLE_SEGMENT_MIN_REDUCTION_RATIO)));
 			if (merged.summaryTokens > maxAccepted) {
@@ -473,7 +472,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	const createdAt = now();
 	const note = deps.note?.trim();
 	const tokensBefore = plan.totalMessageTokens;
-	const tokensAfter = tokensBefore - foldedRawTokens - baseMiddleTokens + sumSummaryTokens(segments);
+	const tokensAfter = tokensBefore - foldedRawTokens - baseMiddleTokens + segments.reduce((sum, segment) => sum + segmentCost(segment), 0);
 	const state: AutobioStateV1 = {
 		...liveState,
 		headEndEntryId: plan.headEndEntryId,
@@ -559,6 +558,22 @@ export class SingleFlightFoldController {
 
 	get stagedKind(): "background" | "immediate" | undefined {
 		return this.#staged?.kind;
+	}
+
+	/** Read-only summary of a completed fold waiting to publish at the next turn boundary. */
+	get stagedSummary(): StagedFoldSummary | undefined {
+		const staged = this.#staged;
+		if (!staged) return undefined;
+		const added = staged.result.addedSegments ?? [];
+		return {
+			kind: staged.kind,
+			addedSegmentCount: added.length,
+			netSegmentDelta: staged.result.state.segments.length - staged.baseState.segments.length,
+			halvingSteps: staged.result.halvingSteps ?? 0,
+			segmentIds: added.map(segment => segment.id),
+			tokensBefore: staged.result.tokensBefore,
+			tokensAfter: staged.result.tokensAfter,
+		};
 	}
 
 	/**

@@ -11,9 +11,21 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, type Settings, VERSION } from "@oh-my-pi/pi-coding-agent";
+import { shouldInlineToolDescriptors } from "@oh-my-pi/pi-coding-agent/config/inline-tool-descriptors-mode";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { toolSchemaFragments } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { compileContextView } from "./align.ts";
-import { buildActiveBranchSnapshot, estimateTokensFromText, partitionBranchForFold } from "./branch.ts";
+import {
+	buildActiveBranchSnapshot,
+	type CompiledContextMeasurement,
+	countTokensExact,
+	type FixedOverheadBreakdown,
+	isRecord,
+	measureCompiledContext,
+	partitionBranchForFold,
+	type SnapshotBuildOptions,
+} from "./branch.ts";
 import { formatWidgetLine, registerAutobioCommands } from "./commands.ts";
 import {
 	checkTransportSupport,
@@ -22,7 +34,14 @@ import {
 	type ResolvedAutobioConfigDetail,
 	resolveAutobioConfig,
 } from "./config.ts";
-import { CONFIG_ENTRY_TYPE, EXTENSION_NAME, STATE_ENTRY_TYPE, SUPPORTED_HOST } from "./env.ts";
+import {
+	AUTOBIO_NUDGE_CUSTOM_TYPE,
+	AUTOBIO_RESUME_CUSTOM_TYPE,
+	CONFIG_ENTRY_TYPE,
+	EXTENSION_NAME,
+	STATE_ENTRY_TYPE,
+	SUPPORTED_HOST,
+} from "./env.ts";
 import { type CompleteFn, type FoldContextDeps, SingleFlightFoldController } from "./fold.ts";
 import { loadAgentProfile, renderAutobioHeadBlock, resolveAgentDir, resolveAgentProfileRef } from "./profile.ts";
 import {
@@ -38,6 +57,7 @@ import type {
 	AutobioProfileConfig,
 	AutobioSessionConfigEntry,
 	AutobioStateV1,
+	ContextTokenSource,
 	EffectiveBudgets,
 	FoldResult,
 	LoadedAgentProfile,
@@ -80,8 +100,13 @@ export interface Measurement {
 	snapshot: ActiveBranchSnapshot;
 	budgets: EffectiveBudgets;
 	plan: PartitionPlan;
-	/** Estimated tokens of the next request: fixed overhead plus the compiled message list. */
+	fixedOverhead: FixedOverheadBreakdown;
+	/** Authoritative compiled context tokens for the next request (provider-anchored when valid, else tokenizer). */
 	compiledTokens: number;
+	/** Local tokenizer-only sum of fixed overhead + compiled messages (after pre-change reasoning scrub). */
+	localCompiledTokens: number;
+	tokenSource: ContextTokenSource;
+	contextMeasurement: CompiledContextMeasurement;
 }
 
 /** Pause after a failed automatic fold before the next automatic attempt. */
@@ -113,6 +138,20 @@ function openLoopSurvivesPrefixChange(messages: readonly AgentMessage[], model: 
 	return true;
 }
 
+
+interface InFlightRequest {
+	sessionId: string;
+	generation: number;
+	prefixGeneration: number;
+	nextSeq: number;
+	segmentIds: string;
+	failedOpen: boolean;
+	fixedOverhead: number;
+	/** Branch index of the leaf before the in-flight request started (excludes unvalidated replies). */
+	leafIndexBeforeRequest: number;
+	/** Provider HTTP attempts observed via `before_provider_request` within this turn (>1 => multi-attempt spend). */
+	providerAttempts: number;
+}
 let warnedVersion = false;
 
 export class AutobioRuntime {
@@ -141,15 +180,31 @@ export class AutobioRuntime {
 	/** Agent loops started in this session; a loop-end notification is acted on only for the loop that last ended a turn. */
 	#runId = 0;
 	#turnRunId = 0;
+	/** Exact `turn_end.message.stopReason` observed for the current run (never inferred from older branch replies). */
+	#lastTurnEnd: { runId: number; stopReason: string | undefined } | undefined;
+	/** Run ID for which a persistent hard-threshold aside nudge was already delivered (at most once per run). */
+	#hardNudgeRunId = -1;
 	/** Head block of the last prepared prompt; a batch dequeued mid tool loop keeps it. */
 	#appliedHead: string | undefined;
 	/** One-shot `/autobio migrate --overwrite` authorization to replace one unparseable file at one exact hash. */
 	#overwriteGrant: { sessionId: string; path: string; contentHash: string } | undefined;
-	#fixedOverheadTokens: number | undefined;
+	#fixedOverheadCache:
+		| { model: Model | undefined; systemKey: string; toolsWireKey: string; pruneDescriptions: boolean; value: FixedOverheadBreakdown }
+		| undefined;
+	/** Exact top-level wire tool schema tokens measured from the latest `before_provider_request` payload. */
+	#wireToolCache:
+		| { model: Model | undefined; activeToolsKey: string; pruneDescriptions: boolean; tokens: number }
+		| undefined;
+	/** Snapshot of the compiled view & final fixed overhead prepared in `context` for the in-flight request. */
+	#inFlightRequest: InFlightRequest | undefined;
+	#lastSettledAssistantId: string | undefined;
+	readonly #anchorFixedOverhead = new Map<string, number>();
 	#autoRetryNotBefore = 0;
 	/** Revision key of a halve-only background auto-fold that already hit its density floor. */
 	#autoHalveExhaustedKey: string | undefined;
-	#snapshotCache: { sessionId: string; leafId: string | null; snapshot: ActiveBranchSnapshot } | undefined;
+	#snapshotCache:
+		| { sessionId: string; leafId: string | null; model: Model | undefined; pruneMark: number; retainedBudget: number | undefined; snapshot: ActiveBranchSnapshot }
+		| undefined;
 	readonly #warned = new Set<string>();
 
 	constructor(pi: ExtensionAPI, deps: AutobioDeps = {}) {
@@ -229,8 +284,17 @@ export class AutobioRuntime {
 		this.#generation++;
 		this.fold.invalidate();
 		this.#snapshotCache = undefined;
-		this.#fixedOverheadTokens = undefined;
+		this.#fixedOverheadCache = undefined;
+		this.#wireToolCache = undefined;
+		this.#anchorFixedOverhead.clear();
 		this.#appliedHead = undefined;
+		this.#lastTurnEnd = undefined;
+		this.#hardNudgeRunId = -1;
+		// response finishing after the change is fenced instead of anchoring the new view.
+		if (this.#inFlightRequest && this.#inFlightRequest.sessionId !== ctx.sessionManager.getSessionId()) {
+			this.#inFlightRequest = undefined;
+			this.#lastSettledAssistantId = undefined;
+		}
 		// Rebinding, detaching, clearing, disabling and switching all pass through here.
 		this.#overwriteGrant = undefined;
 		this.#autoRetryNotBefore = 0;
@@ -270,7 +334,10 @@ export class AutobioRuntime {
 			this.#suppression.enforce();
 			this.telemetry.settingsOverridden = [...this.#suppression.applied];
 			if (this.secretsEnabled()) {
-				this.#warnOnce(ctx, "host secret obfuscation is enabled: folding and scouts are paused (side inference cannot honor it), while native compaction stays suppressed");
+				this.#warnOnce(
+					ctx,
+					'host secret obfuscation is active (secrets.enabled is not "off"): folding and scouts are paused (side inference cannot honor it), while native compaction stays suppressed',
+				);
 			}
 		} else {
 			this.#suppression?.restore();
@@ -298,18 +365,47 @@ export class AutobioRuntime {
 		return isSecretsObfuscationEnabled(this.#settings);
 	}
 
-	/** Fenced view of the live branch with the newest valid fold state; cached per branch leaf. */
+	/** Fenced view of the live branch with the newest valid fold state; cached per branch leaf, model, and prune mark. */
 	snapshot(ctx: ExtensionContext): ActiveBranchSnapshot {
 		const manager = ctx.sessionManager;
 		const sessionId = manager.getSessionId();
 		const leafId = manager.getLeafId();
+		const model = ctx.model;
+		const branch = manager.getBranch();
+		let pruneMark = 0;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i] as unknown as Record<string, unknown>;
+			if (entry.type === "reset_boundary") break;
+			if (entry.type === "message" && isRecord(entry.message) && typeof entry.message.prunedAt === "number") {
+				if (entry.message.prunedAt > pruneMark) pruneMark = entry.message.prunedAt;
+			}
+		}
+		const retainedSetting = this.#settings ? lookup("compaction.v2RetainedMessageBudget")?.get(this.#settings) : undefined;
+		const retainedBudget = typeof retainedSetting === "number" && Number.isFinite(retainedSetting) ? retainedSetting : undefined;
 		const cached = this.#snapshotCache;
-		if (cached && cached.sessionId === sessionId && cached.leafId === leafId) return cached.snapshot;
-		const snapshot = buildActiveBranchSnapshot(manager.getBranch());
-		this.#snapshotCache = { sessionId, leafId, snapshot };
+		if (
+			cached &&
+			cached.sessionId === sessionId &&
+			cached.leafId === leafId &&
+			cached.model === model &&
+			cached.pruneMark === pruneMark &&
+			cached.retainedBudget === retainedBudget
+		) {
+			return cached.snapshot;
+		}
+		const sm = manager as unknown as {
+			buildSessionContext?: SnapshotBuildOptions["buildSessionContext"];
+			resolveFrameData?: SnapshotBuildOptions["resolveFrameData"];
+		};
+		const snapshotOptions: SnapshotBuildOptions = {
+			...(typeof sm.buildSessionContext === "function" ? { buildSessionContext: opts => sm.buildSessionContext!(opts) } : {}),
+			...(typeof sm.resolveFrameData === "function" ? { resolveFrameData: data => sm.resolveFrameData!(data) } : {}),
+			...(retainedBudget !== undefined ? { retainedMessageTokenBudget: retainedBudget } : {}),
+		};
+		const snapshot = buildActiveBranchSnapshot(branch, model, snapshotOptions);
+		this.#snapshotCache = { sessionId, leafId, model, pruneMark, retainedBudget, snapshot };
 		return snapshot;
 	}
-
 	/** The bound profile as it is on disk now; undefined when unbound, not yet written, or unparseable. */
 	loadProfile(ctx: ExtensionContext): LoadedAgentProfile | undefined {
 		if (!this.profileRef) return undefined;
@@ -327,21 +423,182 @@ export class AutobioRuntime {
 		return renderAutobioHeadBlock({ profile, pendingProfileRef: profile ? undefined : (this.profileRef ?? undefined) });
 	}
 
-	#fixedOverhead(systemPrompt: readonly string[]): number {
-		const active = new Set(this.pi.getActiveTools());
-		let tokens = estimateTokensFromText(systemPrompt.join("\n\n"));
-		for (const tool of this.pi.getAllTools()) {
-			if (!active.has(tool.name)) continue;
-			let schemaTokens = OPAQUE_TOOL_SCHEMA_TOKENS;
-			try {
-				const json = JSON.stringify(tool.parameters);
-				if (json) schemaTokens = estimateTokensFromText(json);
-			} catch {
-				// Non-serializable schema object: keep the flat allowance.
-			}
-			tokens += estimateTokensFromText(tool.name) + estimateTokensFromText(tool.description) + schemaTokens;
+	#prunesToolDescriptions(model: Model | undefined): boolean {
+		const setting = this.#settings ? lookup("inlineToolDescriptors")?.get(this.#settings) : undefined;
+		const mode = setting === "on" || setting === "off" || setting === "auto" ? setting : "auto";
+		return shouldInlineToolDescriptors(mode, model?.id);
+	}
+
+	/**
+	 * Extracts mounted bash tool command names ONLY from the host's first system prompt block,
+	 * strictly inside its `# Tool Commands` section (catalog bullets AND inline `## <name>` sections).
+	 * Never scans profile or later extension blocks. Used only before a real wire payload is observed.
+	 */
+	#mountedToolCommands(systemPrompt: readonly string[], active: ReadonlySet<string>): ReadonlySet<string> | undefined {
+		if (!active.has("bash") || systemPrompt.length === 0) return undefined;
+		const base = systemPrompt[0] ?? "";
+		const start = base.indexOf("\n# Tool Commands\n");
+		if (start < 0) return undefined;
+		const sectionStart = start + "\n# Tool Commands\n".length;
+		const nextH1 = base.indexOf("\n# ", sectionStart);
+		const section = nextH1 >= 0 ? base.slice(sectionStart, nextH1) : base.slice(sectionStart);
+		const mounted = new Set<string>();
+		for (const match of section.matchAll(/^- `([A-Za-z0-9_.-]+)` — /gm)) {
+			if (match[1]) mounted.add(match[1]);
 		}
-		return tokens;
+		for (const match of section.matchAll(/^## ([A-Za-z0-9_.-]+)\s*$/gm)) {
+			if (match[1] && active.has(match[1])) mounted.add(match[1]);
+		}
+		return mounted.size > 0 ? mounted : undefined;
+	}
+
+	/**
+	 * Extracts exact serialized tool fragments from a live provider payload (`before_provider_request`),
+	 * reflecting the host's real top-level wire roster (no mounted bash commands, with examples & pruning applied).
+	 */
+	#extractWireToolTokens(payload: unknown, model: Model | undefined): number | undefined {
+		if (!isRecord(payload)) return undefined;
+		if (model?.toolSchemasInContext === false) return 0;
+		let rawTools: unknown;
+		if (Array.isArray(payload.tools)) rawTools = payload.tools;
+		else if (isRecord(payload.config) && Array.isArray(payload.config.tools)) rawTools = payload.config.tools;
+		else if (isRecord(payload.toolConfig) && Array.isArray(payload.toolConfig.tools)) rawTools = payload.toolConfig.tools;
+		else return undefined;
+		const tools = rawTools as unknown[];
+		if (tools.length === 0) return 0;
+		const fragments: string[] = [];
+		let recognized = 0;
+		const pushJson = (value: unknown): void => {
+			if (value === undefined) return;
+			try {
+				const json = JSON.stringify(value);
+				if (json) fragments.push(json);
+			} catch {}
+		};
+		const pushTool = (name: unknown, description: unknown, schema: unknown, extra?: unknown): void => {
+			recognized++;
+			if (typeof name === "string" && name) fragments.push(name);
+			if (typeof description === "string" && description) fragments.push(description);
+			pushJson(schema);
+			pushJson(extra);
+		};
+		for (const entry of tools) {
+			if (!isRecord(entry)) continue;
+			if (isRecord(entry.function)) {
+				pushTool(entry.function.name, entry.function.description, entry.function.parameters);
+			} else if (isRecord(entry.toolSpec)) {
+				const schema = isRecord(entry.toolSpec.inputSchema) ? entry.toolSpec.inputSchema.json : entry.toolSpec.inputSchema;
+				pushTool(entry.toolSpec.name, entry.toolSpec.description, schema);
+			} else if (Array.isArray(entry.functionDeclarations)) {
+				for (const decl of entry.functionDeclarations) {
+					if (!isRecord(decl)) continue;
+					pushTool(decl.name, decl.description, decl.parametersJsonSchema ?? decl.parameters);
+				}
+			} else if (typeof entry.name === "string") {
+				// Covers Anthropic (`input_schema`), OpenAI Responses (`parameters`), and Codex/Responses custom grammar
+				// tools (`{ type: "custom", name, description, format: { type: "grammar", syntax, definition } }`).
+				pushTool(entry.name, entry.description, entry.input_schema ?? entry.parameters, entry.format);
+			} else if (typeof entry.type === "string" && entry.type === "computer") {
+				pushTool(entry.type, undefined, undefined);
+			}
+		}
+		if (recognized === 0) return undefined;
+		return fragments.length > 0 ? countTokensExact(fragments, model) : 0;
+	}
+
+	#fixedOverhead(systemPrompt: readonly string[], model: Model | undefined): FixedOverheadBreakdown {
+		const activeList = this.pi.getActiveTools();
+		const activeToolsKey = activeList.join("\u0000");
+		const systemKey = systemPrompt.join("\n\n");
+		const pruneDescriptions = this.#prunesToolDescriptions(model);
+		const wireTools = this.#wireToolCache;
+		if (
+			wireTools &&
+			wireTools.model === model &&
+			wireTools.activeToolsKey === activeToolsKey &&
+			wireTools.pruneDescriptions === pruneDescriptions
+		) {
+			const toolsWireKey = `wire:${wireTools.tokens}`;
+			const cached = this.#fixedOverheadCache;
+			if (
+				cached &&
+				cached.model === model &&
+				cached.systemKey === systemKey &&
+				cached.toolsWireKey === toolsWireKey &&
+				cached.pruneDescriptions === pruneDescriptions
+			) {
+				return cached.value;
+			}
+			const systemPromptTokens = systemKey ? countTokensExact(systemKey, model) : 0;
+			const value: FixedOverheadBreakdown = {
+				total: systemPromptTokens + wireTools.tokens,
+				systemPromptTokens,
+				toolSchemaTokens: wireTools.tokens,
+			};
+			this.#fixedOverheadCache = { model, systemKey, toolsWireKey, pruneDescriptions, value };
+			return value;
+		}
+		const active = new Set(activeList);
+		const mountedCommands = this.#mountedToolCommands(systemPrompt, active);
+		const fragments: string[] = [];
+		let opaqueCount = 0;
+		if (model?.toolSchemasInContext !== false) {
+			for (const tool of this.pi.getAllTools()) {
+				if (!active.has(tool.name) || mountedCommands?.has(tool.name)) continue;
+				const rendered = toolSchemaFragments(tool, { pruneDescriptions });
+				if (rendered.schemaError) opaqueCount++;
+				for (const frag of rendered.fragments) fragments.push(frag);
+			}
+		}
+		const toolsWireKey = `${opaqueCount}\u0000${fragments.join("\u0001")}`;
+		const cached = this.#fixedOverheadCache;
+		if (
+			cached &&
+			cached.model === model &&
+			cached.systemKey === systemKey &&
+			cached.toolsWireKey === toolsWireKey &&
+			cached.pruneDescriptions === pruneDescriptions
+		) {
+			return cached.value;
+		}
+		const systemPromptTokens = systemKey ? countTokensExact(systemKey, model) : 0;
+		const toolSchemaTokens =
+			(fragments.length > 0 ? countTokensExact(fragments, model) : 0) + opaqueCount * OPAQUE_TOOL_SCHEMA_TOKENS;
+		const value: FixedOverheadBreakdown = {
+			total: systemPromptTokens + toolSchemaTokens,
+			systemPromptTokens,
+			toolSchemaTokens,
+		};
+		this.#fixedOverheadCache = { model, systemKey, toolsWireKey, pruneDescriptions, value };
+		return value;
+	}
+
+	#resolveFixedOverhead(ctx: ExtensionContext, systemPromptOverride?: readonly string[]): FixedOverheadBreakdown {
+		if (systemPromptOverride) return this.#fixedOverhead(systemPromptOverride, ctx.model);
+		const system = ctx.getSystemPrompt();
+		if (!this.active) return this.#fixedOverhead(system, ctx.model);
+		const head = this.#headBlock(ctx).block;
+		// Strip any stale Autobio Head block (e.g. after a profile edit before the next prompt) so two Heads are never counted.
+		const base = system.filter(
+			block => block !== this.#appliedHead && !block.startsWith("# Autobiographical Context (omp-autobio)"),
+		);
+		return this.#fixedOverhead([...base, head], ctx.model);
+	}
+
+	#preparedMatchesSnapshot(
+		prepared: InFlightRequest,
+		sessionId: string,
+		snapshot: ActiveBranchSnapshot,
+	): boolean {
+		const liveSegs = snapshot.state.segments.map(s => s.id).join(",");
+		return (
+			prepared.sessionId === sessionId &&
+			!prepared.failedOpen &&
+			prepared.generation === this.#generation &&
+			prepared.prefixGeneration === snapshot.state.prefixGeneration &&
+			prepared.nextSeq === snapshot.state.nextSeq &&
+			prepared.segmentIds === liveSegs
+		);
 	}
 
 	/** Budget geometry and partition of the live branch; undefined without a model or a usable window. */
@@ -350,22 +607,43 @@ export class AutobioRuntime {
 		if (!model) return undefined;
 		const windowTokens = model.contextWindow ?? ctx.getContextUsage()?.contextWindow ?? 0;
 		if (!(windowTokens > 0) && this.config.budgetTokens === undefined) return undefined;
-		if (this.#fixedOverheadTokens === undefined) {
-			// Before the first prompt of this process the Head block is not part of the system prompt yet.
-			const system = ctx.getSystemPrompt();
-			const head = this.active ? this.#headBlock(ctx).block : undefined;
-			this.#fixedOverheadTokens = this.#fixedOverhead(head && !system.includes(head) ? [...system, head] : system);
-		}
+		const fixedOverhead = this.#resolveFixedOverhead(ctx);
 		const snapshot = this.snapshot(ctx);
-		const budgets = computeEffectiveBudgets(this.config, windowTokens, this.#fixedOverheadTokens);
-		const plan = partitionBranchForFold(snapshot, budgets);
-		return { snapshot, budgets, plan, compiledTokens: this.#fixedOverheadTokens + plan.totalMessageTokens };
+		const budgets = computeEffectiveBudgets(this.config, windowTokens, fixedOverhead.total);
+		const plan = partitionBranchForFold(snapshot, budgets, snapshot.state, model);
+		const headDigestMatches =
+			!this.active ||
+			(snapshot.state.lastSystemPromptDigest !== null && this.#headBlock(ctx).digest === snapshot.state.lastSystemPromptDigest);
+		// Exclude an unvalidated in-flight assistant reply (already persisted before `turn_end` while its
+		// tool runs) if its prepared view was stale, failed open, or spanned multiple provider attempts.
+		const inFlight = this.#inFlightRequest;
+		const sessionId = ctx.sessionManager.getSessionId();
+		const inFlightInvalid =
+			inFlight !== undefined &&
+			inFlight.sessionId === sessionId &&
+			(!this.#preparedMatchesSnapshot(inFlight, sessionId, snapshot) || inFlight.providerAttempts > 1);
+		const contextMeasurement = measureCompiledContext(snapshot, plan, fixedOverhead, model, {
+			fixedOverheadAtAnchor: entryId => this.#anchorFixedOverhead.get(entryId),
+			headDigestMatches,
+			...(inFlightInvalid ? { maxAnchorBranchIndex: inFlight.leafIndexBeforeRequest } : {}),
+		});
+		return {
+			snapshot,
+			budgets,
+			plan,
+			fixedOverhead,
+			compiledTokens: contextMeasurement.compiledTokens,
+			localCompiledTokens: contextMeasurement.localCompiledTokens,
+			tokenSource: contextMeasurement.tokenSource,
+			contextMeasurement,
+		};
 	}
 
 	status(ctx: ExtensionContext): RuntimeStatusSnapshot {
 		const measured = this.measure(ctx);
 		const profile = this.loadProfile(ctx);
-		const fixed = this.#fixedOverheadTokens ?? 0;
+		const fixed = measured?.fixedOverhead.total ?? this.#fixedOverheadCache?.value.total ?? 0;
+		const profileTokens = profile ? countTokensExact(profile.body, ctx.model) : 0;
 		return {
 			enabled: this.config.enabled,
 			active: this.active,
@@ -375,7 +653,7 @@ export class AutobioRuntime {
 						name: this.profileRef.name,
 						path: this.profileRef.path,
 						loaded: profile !== undefined,
-						tokens: profile?.estimatedTokens ?? 0,
+						tokens: profileTokens,
 						pendingCreation: profile === undefined,
 					}
 				: undefined,
@@ -383,6 +661,7 @@ export class AutobioRuntime {
 			transport: this.transport,
 			secretsPaused: this.active && this.secretsEnabled(),
 			foldingInFlight: this.fold.inFlight,
+			stagedFold: this.fold.stagedSummary,
 			unfitReason: this.unfitReason,
 			lastError: this.lastError,
 			budgets: measured?.budgets,
@@ -391,6 +670,8 @@ export class AutobioRuntime {
 			unfoldedMiddleTokens: measured?.plan.unfoldedMiddleTokens ?? 0,
 			tailTokens: measured?.plan.tailTokens ?? 0,
 			compiledTokens: measured?.compiledTokens ?? 0,
+			localCompiledTokens: measured?.localCompiledTokens ?? 0,
+			tokenSource: measured?.tokenSource ?? "tokenizer",
 			segmentCount: measured?.snapshot.state.segments.length ?? 0,
 			suppression: { ...this.telemetry, settingsOverridden: [...this.telemetry.settingsOverridden] },
 		};
@@ -566,7 +847,9 @@ export class AutobioRuntime {
 			// Everything left is the verbatim Tail (at least the newest turn), which is never folded.
 			this.unfitReason =
 				compiledTokens >= budgets.hardThresholdTokens
-					? `the verbatim Tail alone holds ~${plan.tailTokens} tokens (context ~${compiledTokens} of ${budgets.effectiveBudget}); it folds once newer turns exist, or raise budgetTokens`
+					? measured.localCompiledTokens >= budgets.hardThresholdTokens
+						? `the verbatim Tail alone holds ~${plan.tailTokens} tokens (context ${compiledTokens} of ${budgets.effectiveBudget}); it folds once newer turns exist, or raise budgetTokens`
+						: `nothing eligible left to fold (Tail ~${plan.tailTokens}, context ${compiledTokens} of ${budgets.effectiveBudget}); it folds once newer turns exist, or raise budgetTokens`
 					: undefined;
 			return;
 		}
@@ -652,7 +935,6 @@ export class AutobioRuntime {
 			}
 			const systemPrompt = [...event.systemPrompt, head.block];
 			this.#appliedHead = head.block;
-			this.#fixedOverheadTokens = this.#fixedOverhead(systemPrompt);
 			this.refreshWidget(ctx);
 			return { systemPrompt };
 		});
@@ -660,6 +942,7 @@ export class AutobioRuntime {
 		pi.on("agent_start", () => {
 			this.#runId++;
 			this.#loopOpen = false;
+			this.#lastTurnEnd = undefined;
 		});
 
 		pi.on("context", (event, ctx) => {
@@ -671,13 +954,49 @@ export class AutobioRuntime {
 					if (measured && measured.compiledTokens >= measured.budgets.hardThresholdTokens) this.publishStaged(ctx);
 				}
 			}
-			const compiled = compileContextView({ messages: event.messages, snapshot: this.snapshot(ctx), model: ctx.model });
+			const snapshot = this.snapshot(ctx);
+			const compiled = compileContextView({ messages: event.messages, snapshot, model: ctx.model });
+			const leafIndexBeforeRequest =
+				snapshot.leafEntryId !== null
+					? (snapshot.entryIndexById.get(snapshot.leafEntryId) ?? snapshot.activeStartIndex - 1)
+					: snapshot.activeStartIndex - 1;
+			// Record exact request provenance & final committed fixed overhead (after ALL before_agent_start hooks).
+			this.#inFlightRequest = {
+				sessionId: ctx.sessionManager.getSessionId(),
+				generation: this.#generation,
+				prefixGeneration: snapshot.state.prefixGeneration,
+				nextSeq: snapshot.state.nextSeq,
+				segmentIds: snapshot.state.segments.map(s => s.id).join(","),
+				failedOpen: compiled.failOpenReason !== undefined,
+				fixedOverhead: this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model).total,
+				leafIndexBeforeRequest,
+				providerAttempts: 0,
+			};
 			if (compiled.failOpenReason) this.#warnOnce(ctx, `context view left unchanged: ${compiled.failOpenReason}`);
 			return compiled.messages ? { messages: compiled.messages } : undefined;
 		});
 
 		pi.on("before_provider_request", (event, ctx) => {
 			this.#enforceSecretsPolicy();
+			const inFlight = this.#inFlightRequest;
+			if (inFlight && inFlight.sessionId === ctx.sessionManager.getSessionId()) {
+				inFlight.providerAttempts++;
+				// Capture exact top-level wire tool schema tokens from the real provider payload (no mounted bash commands).
+				const wireTokens = this.#extractWireToolTokens(event.payload, ctx.model);
+				if (wireTokens !== undefined) {
+					const activeToolsKey = this.pi.getActiveTools().join("\u0000");
+					const pruneDescriptions = this.#prunesToolDescriptions(ctx.model);
+					this.#wireToolCache = { model: ctx.model, activeToolsKey, pruneDescriptions, tokens: wireTokens };
+					this.#fixedOverheadCache = undefined;
+					inFlight.fixedOverhead = this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model).total;
+				} else if (this.#wireToolCache !== undefined) {
+					// Unrecognized wire payload: clear any cached wire count (e.g. an earlier empty `tools: []`)
+					// and fall back to local schema accounting for this request's baseline.
+					this.#wireToolCache = undefined;
+					this.#fixedOverheadCache = undefined;
+					inFlight.fixedOverhead = this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model).total;
+				}
+			}
 			if (!this.active) return;
 			const scrubbed = scrubProviderPayload(event.payload, ctx.model);
 			if (!scrubbed.changed) return;
@@ -695,8 +1014,75 @@ export class AutobioRuntime {
 		pi.on("turn_end", (event, ctx) => {
 			this.#turnRunId = this.#runId;
 			this.#loopOpen = event.toolResults.length > 0;
-			if (this.enter(ctx)) return;
+			const turnMsg = event.message as unknown;
+			this.#lastTurnEnd = {
+				runId: this.#runId,
+				stopReason: isRecord(turnMsg) && typeof turnMsg.stopReason === "string" ? turnMsg.stopReason : undefined,
+			};
+			const inactive = this.enter(ctx);
+			// Settle request provenance BEFORE checking `inactive`: a mid-stream reset + disable MUST still
+			// persist `anchorFenceEntryId` so re-enabling later cannot anchor restored raw history to stale usage.
+			const prepared = this.#inFlightRequest;
+			this.#inFlightRequest = undefined;
+			const sessionId = ctx.sessionManager.getSessionId();
+			if (prepared !== undefined && prepared.sessionId === sessionId) {
+				const snapshot = this.snapshot(ctx);
+				const lastAssistant = snapshot.records.findLast(rec => rec.role === "assistant");
+				if (lastAssistant && lastAssistant.entryId !== this.#lastSettledAssistantId) {
+					this.#lastSettledAssistantId = lastAssistant.entryId;
+					const usage = isRecord(lastAssistant.message) && isRecord(lastAssistant.message.usage) ? lastAssistant.message.usage : undefined;
+					const hasSingleReqContext = typeof usage?.contextTokens === "number" && usage.contextTokens > 0;
+					const multiAttemptAggregate = prepared.providerAttempts > 1 && !hasSingleReqContext;
+					const matchesPrepared =
+						!inactive &&
+						!multiAttemptAggregate &&
+						this.#preparedMatchesSnapshot(prepared, sessionId, snapshot);
+					if (matchesPrepared) {
+						this.#anchorFixedOverhead.set(lastAssistant.entryId, prepared.fixedOverhead);
+						if (this.#anchorFixedOverhead.size > 32) {
+							const oldest = this.#anchorFixedOverhead.keys().next().value;
+							if (oldest !== undefined) this.#anchorFixedOverhead.delete(oldest);
+						}
+					} else {
+						// Request was prepared under a different compiled view (failed open, mid-stream reset/disable,
+						// or multi-attempt thinking-loop spend without contextTokens): persist an anchor fence.
+						this.appendState({ ...snapshot.state, anchorFenceEntryId: lastAssistant.entryId });
+					}
+				}
+			}
+			if (inactive) return;
 			this.#maybeAutoFold(ctx);
+			// On signed/prefix-bound models in interactive TUI, if a staged fold cannot publish mid tool loop
+			// and occupancy reached the hard threshold, queue ONE stable persisted aside at this step boundary
+			// (never an ephemeral `context` injection, so subsequent signed replies keep their exact prefix).
+			if (
+				this.#loopOpen &&
+				!ctx.isIdle() &&
+				this.fold.hasStaged &&
+				this.#hardNudgeRunId !== this.#runId &&
+				ctx.mode === "tui" &&
+				ctx.agent.kind === "main"
+			) {
+				const measured = this.measure(ctx);
+				if (
+					measured &&
+					measured.compiledTokens >= measured.budgets.hardThresholdTokens &&
+					!openLoopSurvivesPrefixChange(measured.snapshot.records.map(r => r.message as AgentMessage), ctx.model)
+				) {
+					this.#hardNudgeRunId = this.#runId;
+					const staged = this.fold.stagedSummary;
+					const ids = staged?.segmentIds.length ? ` (${staged.segmentIds.join(", ")})` : "";
+					this.pi.sendMessage(
+						{
+							customType: AUTOBIO_NUDGE_CUSTOM_TYPE,
+							content: `[autobio] Context reached ${measured.compiledTokens} of ${measured.budgets.effectiveBudget} tokens (hard threshold ${measured.budgets.hardThresholdTokens}) with a staged fold ready${ids}, which cannot publish mid tool loop on this model. End your turn now with a brief status line and no tool calls — the staged fold will publish immediately and you will be automatically woken on the folded context to continue.`,
+							display: false,
+							attribution: "agent",
+						},
+						{ deliverAs: "aside" },
+					);
+				}
+			}
 			this.refreshWidget(ctx);
 		});
 
@@ -712,20 +1098,50 @@ export class AutobioRuntime {
 
 		pi.on("agent_end", async (event, ctx) => {
 			const inactive = this.enter(ctx);
-			// The host only notifies loop ends and does not wait for the handler, so a notice can land
-			// after the next loop has started. Such a late notice, like a pause the run continues from,
-			// carries `willContinue`; the loop counter and the idle check cover a host that omits it.
-			if (event.willContinue || this.#turnRunId !== this.#runId || !ctx.isIdle()) return;
+			if (this.#turnRunId !== this.#runId || !ctx.isIdle()) return;
+			// When paused specifically waiting on background work (`awaitingAsyncWork`), publish any staged
+			// fold now so the widget and transcript reflect it immediately, without waking (the job wakes it).
+			const awaitingAsyncWork = (event as { awaitingAsyncWork?: boolean }).awaitingAsyncWork === true;
+			if (event.willContinue) {
+				if (awaitingAsyncWork && !inactive) {
+					this.#loopOpen = false;
+					this.publishStaged(ctx);
+					this.refreshWidget(ctx);
+				}
+				return;
+			}
 			this.#loopOpen = false;
 			if (!inactive) {
+				const stagedBefore = this.fold.stagedSummary;
 				// Before any await: nothing may start a request between this check and the publication.
-				this.publishStaged(ctx);
+				const published = this.publishStaged(ctx);
 				this.#maybeAutoFold(ctx);
 				this.refreshWidget(ctx);
+				// In interactive TUI/Tern sessions, wake the main agent automatically right after a staged fold
+				// publishes on a clean stop so it can pause mid-task to apply staged folds without background jobs.
+				if (published && ctx.mode === "tui" && ctx.agent.kind === "main" && !ctx.hasPendingMessages()) {
+					const cleanStop = this.#lastTurnEnd?.runId === this.#runId && this.#lastTurnEnd.stopReason === "stop";
+					const lastTurn = cleanStop ? this.snapshot(ctx).turns.at(-1) : undefined;
+					const idleResumeTurn =
+						lastTurn !== undefined &&
+						lastTurn.entries[0]?.customType === AUTOBIO_RESUME_CUSTOM_TYPE &&
+						lastTurn.toolsUsed.length === 0;
+					if (cleanStop && !idleResumeTurn) {
+						const ids = stagedBefore?.segmentIds.length ? ` (${stagedBefore.segmentIds.join(", ")})` : "";
+						this.pi.sendMessage(
+							{
+								customType: AUTOBIO_RESUME_CUSTOM_TYPE,
+								content: `[autobio] Published staged memory${ids}. If you ended your turn to let the fold take effect, continue your task now; if no work remains, reply briefly or stop.`,
+								display: true,
+								attribution: "user",
+							},
+							{ triggerTurn: true },
+						);
+					}
+				}
 			}
 			await this.syncTools();
 		});
-
 		registerAutobioTools(pi, this);
 		registerAutobioCommands(pi, this);
 	}

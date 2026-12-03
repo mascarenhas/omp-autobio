@@ -368,7 +368,13 @@ export function registerAutobioTools(pi: ExtensionAPI, runtime: AutobioRuntime):
 	);
 	define<Record<string, never>>("autobio_timeline", z.object({}), "read", ctx => {
 		const measured = runtime.measure(ctx);
-		return ok(formatTimelineReport(runtime.snapshot(ctx), { budgets: measured?.budgets, status: runtime.status(ctx) }));
+		return ok(
+			formatTimelineReport(runtime.snapshot(ctx), {
+				budgets: measured?.budgets,
+				status: runtime.status(ctx),
+				model: ctx.model,
+			}),
+		);
 	});
 	define<SearchParams>(
 		"autobio_search",

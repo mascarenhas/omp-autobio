@@ -1,4 +1,4 @@
-// Full hook lifecycle against a fake host that mirrors omp 19.4.1 where its ordering matters:
+// Full hook lifecycle against a fake host that mirrors omp 19.4.2 where its ordering matters:
 // - the user message of a prompt is not on the branch yet when the prompt's first `context` fires;
 // - `ctx.newSession` emits `session_switch` BEFORE `setup(manager)` runs and resets widgets after it;
 // - there is no model-change event, only the live `ctx.model` getter.
@@ -13,6 +13,7 @@ import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { formatWidgetLine } from "../../src/commands.ts";
 import { CONFIG_ENTRY_TYPE, EXTENSION_NAME, STATE_ENTRY_TYPE } from "../../src/env.ts";
 import type { CompleteFn } from "../../src/fold.ts";
 import { type AutobioRuntime, installAutobio } from "../../src/index.ts";
@@ -114,6 +115,21 @@ class FakeSessionManager {
 		return this.#append({ type: "custom", customType, data });
 	}
 
+	appendCustomMessageEntry(
+		customType: string,
+		content: unknown,
+		display: boolean,
+		details?: unknown,
+		excludeFromContext?: boolean,
+	): string {
+		return this.#append({
+			type: "custom_message",
+			customType,
+			...(excludeFromContext ? { excludeFromContext: true } : {}),
+			data: { content, display, details },
+			message: { role: "custom", customType, content, display, details, ...(excludeFromContext ? { excludeFromContext: true } : {}) },
+		});
+	}
 	appendBoundary(type: "reset_boundary"): string {
 		return this.#append({ type });
 	}
@@ -161,6 +177,14 @@ interface ReplySpec {
 	thinking?: string;
 	signature?: string;
 	tools?: ToolCallSpec[];
+	/** Optional custom usage report attached to the persisted assistant message. */
+	usage?: Record<string, unknown>;
+	/** Explicit stopReason override (e.g. "aborted" or "error"). */
+	stopReason?: string;
+	/** Simulates an empty aborted/error reply (content: []). */
+	empty?: boolean;
+	/** Runs right after `context` hook and before the assistant reply lands (simulates mid-stream commands). */
+	beforeFinish?: (host: FakeHost) => Promise<void>;
 	/** Runs after this reply's `turn_end`, while the agent loop is still open. */
 	afterTurn?: (host: FakeHost) => Promise<void>;
 }
@@ -202,6 +226,14 @@ class FakeHost {
 	readonly handlers = new Map<string, Handler[]>();
 	readonly tools = new Map<string, Tool>();
 	readonly notices: { message: string; type: string }[] = [];
+	readonly sentMessages: {
+		customType?: string;
+		content: string;
+		display?: boolean;
+		excludeFromContext?: boolean;
+		details?: unknown;
+		options?: unknown;
+	}[] = [];
 	readonly widgets = new Map<string, readonly string[]>();
 	readonly userMessages: { content: string; options: unknown }[] = [];
 	readonly wire: WireRequest[] = [];
@@ -213,8 +245,17 @@ class FakeHost {
 	thinkingLevel: string | undefined;
 	kind: "main" | "sub";
 	hasUI: boolean;
+	modeOverride: "tui" | "print" | "json" | "rpc" | undefined;
+	/** Active system prompt committed after before_agent_start (mirrors AgentSession.getSystemPrompt()). */
+	committedSystemPrompt: string[] = [...BASE_SYSTEM];
+	/** Extra blocks simulating a later extension appending after Autobio's before_agent_start handler. */
+	postStartSystemBlocks: string[] = [];
+	/** Optional earlier context-hook mutator (e.g. redaction extension causing fail-open). */
+	preContextMutator: ((messages: Record<string, unknown>[]) => Record<string, unknown>[]) | undefined;
+	useRealToolSchemas = false;
 	/** What the `@smol` role resolves to. */
 	smol: Model | undefined;
+	pendingMessages = false;
 	idle = true;
 	newSessionMode: "ok" | "cancel" | "skip-setup" = "ok";
 	newSessionCalls = 0;
@@ -232,7 +273,8 @@ class FakeHost {
 	constructor(options: HostOptions) {
 		this.cwd = options.cwd;
 		this.sm = new FakeSessionManager(options.store ?? createStore(), options.sessionId);
-		this.settings = options.settings ?? Settings.isolated();
+		// omp 19.4.2 defaults secrets.enabled to "auto"; tests opt out explicitly unless testing secrets pause.
+		this.settings = options.settings ?? Settings.isolated({ "secrets.enabled": "off" });
 		this.model = "model" in options ? options.model : PERSONA;
 		this.kind = options.kind ?? "main";
 		this.hasUI = options.hasUI ?? true;
@@ -266,7 +308,39 @@ class FakeHost {
 			setActiveTools: async (names: string[]) => {
 				this.activeTools = [...names];
 			},
-			getAllTools: () => [...this.tools.values()].map(t => ({ name: t.name, description: t.description, parameters: {} })),
+			getAllTools: () => [...this.tools.values()].map(t => ({ name: t.name, description: t.description, parameters: this.useRealToolSchemas ? (t.parameters ?? {}) : {} })),
+			sendMessage: (
+				message: string | { customType?: string; content?: unknown; display?: boolean; excludeFromContext?: boolean; attribution?: string; details?: unknown },
+				sendOptions?: unknown,
+			) => {
+				const payload = typeof message === "string" ? { content: message } : message;
+				const content = typeof payload.content === "string" ? payload.content : JSON.stringify(payload.content ?? "");
+				this.sentMessages.push({
+					customType: payload.customType,
+					content,
+					display: payload.display,
+					excludeFromContext: payload.excludeFromContext,
+					details: payload.details,
+					options: sendOptions,
+				});
+				// Mirror real AgentSession: persist on branch so alignment and branch snapshot tests see it.
+				const entry: Record<string, unknown> = {
+					type: "custom_message",
+					customType: payload.customType ?? "custom-message",
+					content,
+					display: payload.display ?? true,
+					...(payload.attribution ? { attribution: payload.attribution } : {}),
+					...(payload.excludeFromContext ? { excludeFromContext: true } : {}),
+				};
+				const id = `e${++this.sm.store.nextEntry}`;
+				this.sm.data.entries.set(id, {
+					...entry,
+					id,
+					parentId: this.sm.data.leafId,
+					timestamp: new Date(this.sm.tick()).toISOString(),
+				} as Entry);
+				this.sm.data.leafId = id;
+			},
 			sendUserMessage: async (content: string, sendOptions?: unknown) => {
 				this.userMessages.push({ content, options: sendOptions });
 			},
@@ -293,7 +367,7 @@ class FakeHost {
 					else host.widgets.set(key, content);
 				},
 			},
-			mode: host.hasUI ? "tui" : "print",
+			mode: host.modeOverride ?? (host.hasUI ? "tui" : "print"),
 			hasUI: host.hasUI,
 			cwd: host.cwd,
 			sessionManager: host.sm,
@@ -307,7 +381,8 @@ class FakeHost {
 			},
 			agent: { kind: host.kind, id: host.kind === "main" ? "Main" : "0-Tan", name: host.kind, depth: 0 },
 			isIdle: () => host.idle,
-			getSystemPrompt: () => BASE_SYSTEM,
+			hasPendingMessages: () => host.pendingMessages,
+			getSystemPrompt: () => host.committedSystemPrompt,
 			getContextUsage: () => undefined,
 			// omp 19.4.1: session_switch fires before `setup`, and the TUI clears widgets after it.
 			newSession: async (options?: { setup?: (manager: FakeSessionManager) => Promise<void> }) => {
@@ -345,21 +420,40 @@ class FakeHost {
 		return this.widgets.get(EXTENSION_NAME)?.[0];
 	}
 
-	/** Messages the host would send: every message entry after the newest `/clear`, as persisted. */
+	/** Messages the host would send: every non-excluded message/custom_message entry after the newest `/clear`. */
 	#history(): Record<string, unknown>[] {
 		const branch = this.sm.getBranch();
 		const boundary = branch.findLastIndex(entry => entry.type === "reset_boundary");
-		return branch.slice(boundary + 1).flatMap(entry => (entry.type === "message" && entry.message ? [entry.message] : []));
+		return branch.slice(boundary + 1).flatMap(entry => {
+			if (entry.type === "message" && entry.message) return [entry.message];
+			if (entry.type === "custom_message") {
+				const fields = entry as unknown as Record<string, unknown>;
+				if (fields.excludeFromContext === true) return [];
+				return [
+					{
+						role: "custom",
+						customType: fields.customType,
+						content: fields.content,
+						display: fields.display,
+						...(typeof fields.attribution === "string" ? { attribution: fields.attribution } : {}),
+						timestamp: Date.parse(entry.timestamp),
+					},
+				];
+			}
+			return [];
+		});
 	}
 
 	#assistant(reply: ReplySpec, from: Model, stopReason: string): Record<string, unknown> {
 		const content: Record<string, unknown>[] = [];
-		if (reply.thinking) {
-			content.push({ type: "thinking", thinking: reply.thinking, ...(reply.signature ? { thinkingSignature: reply.signature } : {}) });
-		}
-		if (reply.text) content.push({ type: "text", text: reply.text });
-		for (const call of reply.tools ?? []) {
-			content.push({ type: "toolCall", id: `call-${++this.#callSeq}`, name: call.name, arguments: call.args ?? {} });
+		if (!reply.empty) {
+			if (reply.thinking) {
+				content.push({ type: "thinking", thinking: reply.thinking, ...(reply.signature ? { thinkingSignature: reply.signature } : {}) });
+			}
+			if (reply.text) content.push({ type: "text", text: reply.text });
+			for (const call of reply.tools ?? []) {
+				content.push({ type: "toolCall", id: `call-${++this.#callSeq}`, name: call.name, arguments: call.args ?? {} });
+			}
 		}
 		return {
 			role: "assistant",
@@ -367,7 +461,7 @@ class FakeHost {
 			api: from.api,
 			provider: from.provider,
 			model: from.id,
-			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+			usage: reply.usage ?? { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
 			stopReason,
 			timestamp: this.sm.tick(),
 		};
@@ -399,7 +493,8 @@ class FakeHost {
 		const prepared = (await this.emit("before_agent_start", { reason: "prompt", prompt: text, systemPrompt: BASE_SYSTEM })) as
 			| { systemPrompt?: string[] }
 			| undefined;
-		const system = prepared?.systemPrompt ?? BASE_SYSTEM;
+		const system = [...(prepared?.systemPrompt ?? BASE_SYSTEM), ...this.postStartSystemBlocks];
+		this.committedSystemPrompt = system;
 		this.idle = false;
 		await this.emit("agent_start");
 		let pendingUser: Record<string, unknown> | undefined = {
@@ -409,7 +504,8 @@ class FakeHost {
 			timestamp: this.sm.tick(),
 		};
 		for (const [turnIndex, reply] of replies.entries()) {
-			const input = structuredClone([...this.#history(), ...(pendingUser ? [pendingUser] : [])]);
+			const rawInput = structuredClone([...this.#history(), ...(pendingUser ? [pendingUser] : [])]);
+			const input = this.preContextMutator ? this.preContextMutator(rawInput) : rawInput;
 			const contextResult = (await this.emit("context", { messages: input })) as { messages?: Record<string, unknown>[] } | undefined;
 			const messages = contextResult?.messages ?? input;
 			const rawPayload = { model: this.model?.id, messages, ...this.payloadExtras };
@@ -418,7 +514,8 @@ class FakeHost {
 			// The prompt reaches the session log only once its first request is on its way.
 			if (pendingUser) this.sm.appendMessage(pendingUser);
 			pendingUser = undefined;
-			const assistant = this.#assistant(reply, this.model!, reply.tools?.length ? "toolUse" : "stop");
+			await reply.beforeFinish?.(this);
+			const assistant = this.#assistant(reply, this.model!, reply.stopReason ?? (reply.tools?.length ? "toolUse" : "stop"));
 			this.sm.appendMessage(assistant);
 			const toolResults: Record<string, unknown>[] = [];
 			for (const block of assistant.content as { type: string; id: string; name: string; arguments: Record<string, unknown> }[]) {
@@ -746,7 +843,13 @@ describe("/autobio start", () => {
 		expect(h.notices.at(-1)?.type).toBe("error");
 		await h.command("start");
 		expect(h.newSessionCalls).toBe(0);
-		expect(h.notices.at(-1)?.message).toContain("vega: vega persona");
+		expect(h.sentMessages.at(-1)).toMatchObject({
+			customType: "autobio-profiles",
+			display: true,
+			excludeFromContext: true,
+			options: { triggerTurn: false },
+		});
+		expect(h.sentMessages.at(-1)!.content).toContain("**vega:** vega persona");
 	});
 });
 
@@ -1073,18 +1176,20 @@ describe("folding", () => {
 		for (let turn = 1; turn <= 3; turn++) await h.prompt(turnText(turn), [{ text: "ok" }]);
 		await h.command("fold");
 		expect(h.foldCalls).toEqual([]);
-		expect(h.notices.at(-1)!.message).toContain("below the soft threshold");
+		expect(h.sentMessages.at(-1)).toMatchObject({ customType: "autobio-fold", display: true, excludeFromContext: true });
+		expect(h.sentMessages.at(-1)!.content).toContain("below the soft threshold");
 
 		await h.command("fold --force");
 		expect(h.foldCalls).toHaveLength(1);
 		expect(h.segments().map(s => [s.id, s.startTurn, s.endTurn])).toEqual([["L1-001", 1, 2]]);
-		expect(h.notices.at(-1)!.message).toStartWith("Folded into L1-001 (turns 1–2).");
-		expect(h.notices.at(-1)!.message).not.toContain("when the current turn ends");
+		expect(h.sentMessages.at(-1)!.content).toStartWith("Folded into L1-001 (turns 1–2).");
+		expect(h.sentMessages.at(-1)!.content).not.toContain("when the current turn ends");
 
 		await h.command("inspect");
-		expect(h.notices.at(-1)!.message).toContain("L1-001 · L1 · turns 1–2");
+		expect(h.sentMessages.at(-1)).toMatchObject({ customType: "autobio-inspect", display: true, excludeFromContext: true });
+		expect(h.sentMessages.at(-1)!.content).toContain("L1-001 · L1 · turns 1–2");
 		await h.command("inspect L1-001");
-		expect(h.notices.at(-1)!.message).toContain("MEM-T1 MEM-T2");
+		expect(h.sentMessages.at(-1)!.content).toContain("MEM-T1 MEM-T2");
 
 		await h.command("reset-state");
 		expect(h.segments()).toEqual([]);
@@ -1126,7 +1231,7 @@ describe("folding", () => {
 		expect(h.foldCalls).toHaveLength(1);
 		// A value above the configured Tail is clamped to it: nothing lies outside that Tail yet.
 		await h.command("fold --tail 999999");
-		expect(h.notices.at(-1)!.message).toStartWith("Fold noop:");
+		expect(h.sentMessages.at(-1)!.content).toStartWith("Fold noop:");
 		await h.command("fold --tail 0");
 		expect(h.segments().map(s => [s.id, s.startTurn, s.endTurn])).toEqual([
 			["L1-001", 1, 3],
@@ -1200,8 +1305,7 @@ describe("folding", () => {
 
 		test("secrets.enabled turned on: the fold is aborted at the next hook and never committed", async () => {
 			const { h, session, release } = await hostWithFoldInFlight();
-			lookup("secrets.enabled")!.override(h.settings, true);
-			// Any hook notices; here, the provider request of the next prompt.
+			lookup("secrets.enabled")!.override(h.settings, "on");
 			await h.prompt("after the policy change", [{ text: "ok" }]);
 			const cancelled = h.runtime.fold.inFlight;
 			expect(cancelled).toBe(false);
@@ -1215,7 +1319,7 @@ describe("folding", () => {
 	});
 
 	test("secrets.enabled: the view and suppression stay, folds and scouts fail closed", async () => {
-		const settings = Settings.isolated({ "secrets.enabled": true });
+		const settings = Settings.isolated({ "secrets.enabled": "auto" });
 		const h = await host(workspace(FOLDING_CONFIG), { settings });
 		expect(h.runtime.active).toBe(true);
 		for (let turn = 1; turn <= 9; turn++) await h.prompt(turnText(turn), [{ text: "ok" }]);
@@ -1226,9 +1330,8 @@ describe("folding", () => {
 
 		await h.command("fold --force");
 		expect(h.foldCalls).toEqual([]);
-		expect(h.notices.at(-1)).toMatchObject({ type: "warning" });
-		expect(h.notices.at(-1)!.message).toStartWith("Fold blocked:");
-
+		expect(h.sentMessages.at(-1)).toMatchObject({ customType: "autobio-fold", display: true, excludeFromContext: true });
+		expect(h.sentMessages.at(-1)!.content).toStartWith("Fold blocked:");
 		await h.prompt("use tools", [
 			{ tools: [{ name: "autobio_fold", args: { force: true } }, { name: "autobio_scout", args: { query: "where is CANARY-T2" } }, { name: "autobio_search", args: { query: "CANARY-T2" } }] },
 			{ text: "ok" },
@@ -1264,7 +1367,8 @@ describe("folding", () => {
 		const [request] = await h.prompt(turnText(3), [{ text: "ok" }]);
 		expect(request!.text).toContain("GIANT");
 		await h.command("fold --force");
-		expect(h.notices.at(-1)!.message).toStartWith("Fold unfit:");
+		expect(h.sentMessages.at(-1)).toMatchObject({ customType: "autobio-fold", display: true, excludeFromContext: true });
+		expect(h.sentMessages.at(-1)!.content).toStartWith("Fold unfit:");
 	});
 
 	test("signed reasoning: pre-fold Tail turns lose it, post-fold tool loops replay it by reference", async () => {
@@ -1340,20 +1444,57 @@ describe("folding", () => {
 			return { h, loop, reasoning: steps.map((_, step) => `STEP-REASONING-${step}`), stagedAfterReply, crossedHard };
 		}
 
-		test("signed loop: the prefix never changes under it, even past the hard threshold; it is scrubbed once closed", async () => {
+		test("signed loop: the prefix never changes under it, even past the hard threshold; delivers one prefix-stable aside and auto-wakes once published", async () => {
 			const { h, loop, reasoning, crossedHard } = await longLoop(SIGNED, true);
 			expect(crossedHard).toBe(true);
 			for (const request of loop) expect(request.text).not.toContain(MEMORY_MARKER);
 			expect(canaries(loop.at(-1)!.text).slice(0, 3)).toEqual([1, 2, 3]);
 			expect(thinkingBlocks(loop.at(-1)!)).toEqual(reasoning);
-			// Activated when the loop closed.
+			// Once past hard threshold with a staged fold on a signed model, ONE persisted aside nudge is delivered
+			// at a step boundary, and every subsequent request keeps the previous request as an EXACT prefix.
+			const nudges = h.sentMessages.filter(m => m.customType === "autobio-nudge");
+			expect(nudges).toHaveLength(1);
+			expect(nudges[0]).toMatchObject({ customType: "autobio-nudge", display: false, options: { deliverAs: "aside" } });
+			expect(loop.some(r => r.text.includes("End your turn now") && r.text.includes("L1-001"))).toBe(true);
+			for (let i = 1; i < loop.length; i++) {
+				const prev = loop[i - 1]!.messages;
+				expect(loop[i]!.messages.slice(0, prev.length)).toEqual(prev);
+			}
+			// Activated when the loop closed cleanly, and in interactive TUI mode an autobio-resume wake is queued automatically.
 			expect(h.segments().map(segment => segment.id)).toEqual(["L1-001"]);
+			expect(h.sentMessages.at(-1)).toMatchObject({
+				customType: "autobio-resume",
+				display: true,
+				options: { triggerTurn: true },
+			});
+			expect(h.sentMessages.at(-1)!.content).toContain("Published staged memory (L1-001)");
 			const [next] = await h.prompt("after the loop", [{ text: "ok" }]);
 			expect(next!.text).toContain(`${MEMORY_MARKER}L1-001`);
 			expect(canaries(next!.text).filter(turn => turn <= 3)).toEqual([]);
 			// The loop's signed blocks were issued behind the old prefix: none is replayed behind the new one.
 			expect(thinkingBlocks(next!)).toEqual([]);
 			expect(next!.text).toContain("CANARY-T100");
+		});
+
+		test("empty abort at run end publishes a staged fold without triggering auto-wake even when previous branch reply was stop", async () => {
+			const h = await host(workspace({ ...FOLDING_CONFIG, budgetTokens: 20_000, autoThresholdRatio: 0.9, tailTokens: 400 }), { model: SIGNED });
+			await h.prompt(turnText(1), [{ text: "ok 1" }]);
+			await h.prompt(turnText(2), [{ text: "ok 2" }]);
+			// Previous branch reply (turn 2) ended with `stop`. While turn 3 streams, an operator fold stages
+			// (`h.idle` is false), then the operator interrupts with an empty aborted reply. Auto-wake MUST check
+			// the current run's terminal `turn_end.message.stopReason` ("aborted"), NOT turn 2's replayable `stop`.
+			await h.prompt("turn 3 interrupted", [
+				{
+					empty: true,
+					stopReason: "aborted",
+					beforeFinish: async fh => {
+						await fh.command("fold --force");
+						expect(fh.runtime.fold.hasStaged).toBe(true);
+					},
+				},
+			]);
+			expect(h.segments().map(segment => segment.id)).toEqual(["L1-001"]);
+			expect(h.sentMessages.filter(m => m.customType === "autobio-resume")).toEqual([]);
 		});
 
 		test("unsigned chat-completions loop: the fold waits, then activates mid loop before the hard threshold is crossed", async () => {
@@ -1374,7 +1515,7 @@ describe("folding", () => {
 
 		test("secrets.enabled turning on while the fold waits to activate drops it", async () => {
 			const { h, loop } = await longLoop(SIGNED, true, staged => {
-				lookup("secrets.enabled")!.override(staged.settings, true);
+				lookup("secrets.enabled")!.override(staged.settings, "on");
 			});
 			for (const request of loop) expect(request.text).not.toContain(MEMORY_MARKER);
 			expect(h.runtime.fold.hasStaged).toBe(false);
@@ -1548,16 +1689,29 @@ describe("retrieval tools and reports", () => {
 		const h = await host(ws);
 		await h.prompt("hello");
 		await h.command("");
-		const status = h.notices.at(-1)!.message;
-		expect(status).toContain("omp-autobio: active");
-		expect(status).toContain("model: mock/persona");
-		expect(status).toContain(`profile: vega at ${join(ws.agentDir, "agents", "vega.md")}`);
-		expect(status).toContain("11 host setting(s) overridden");
+		const statusMsg = h.sentMessages.at(-1)!;
+		expect(statusMsg).toMatchObject({
+			customType: "autobio-status",
+			display: true,
+			excludeFromContext: true,
+			options: { triggerTurn: false },
+		});
+		expect(statusMsg.content).toContain("**omp-autobio:** active");
+		expect(statusMsg.content).toContain("`mock/persona`");
+		expect(statusMsg.content).toContain(`vega at ${join(ws.agentDir, "agents", "vega.md")}`);
+		expect(statusMsg.content).toContain("11 host setting(s) overridden");
+		// A persistent report block must NEVER enter snapshot records or leak into the next model prompt.
+		expect(h.runtime.snapshot(h.ctx()).records.every(r => r.customType !== "autobio-status")).toBe(true);
 		await h.command("config");
-		expect(h.notices.at(-1)!.message).toContain('"enabled": true');
-		expect(h.notices.at(-1)!.message).toContain(`workspace:${join(ws.cwd, ".omp", "autobio.json")}`);
+		expect(h.sentMessages.at(-1)).toMatchObject({ customType: "autobio-config", display: true, excludeFromContext: true });
+		expect(h.sentMessages.at(-1)!.content).toContain('"enabled": true');
+		expect(h.sentMessages.at(-1)!.content).toContain(`workspace:${join(ws.cwd, ".omp", "autobio.json")}`);
 		await h.command("profile");
-		expect(h.notices.at(-1)!.message).toContain("I am Vega. PROFILE-ONE.");
+		expect(h.sentMessages.at(-1)).toMatchObject({ customType: "autobio-profile", display: true, excludeFromContext: true });
+		expect(h.sentMessages.at(-1)!.content).toContain("I am Vega. PROFILE-ONE.");
+		const [afterReports] = await h.prompt("continue after reports", [{ text: "ok" }]);
+		expect(afterReports!.text).not.toContain("autobio-status");
+		expect(afterReports!.text).not.toContain("11 host setting(s) overridden");
 		await h.command("frobnicate");
 		expect(h.notices.at(-1)).toMatchObject({ type: "warning" });
 		expect(h.notices.at(-1)!.message).toContain('Unknown subcommand "frobnicate"');
@@ -1731,5 +1885,275 @@ describe("retrieval tools and reports", () => {
 		await h.runtime.fold.whenIdle();
 		expect(h.foldCalls.length).toBe(callsAfterFirst);
 		expect(callsAfterFirst - callsAfterInitial).toBeLessThanOrEqual(1);
+	});
+
+	test("staged-fold visibility: widget, /autobio status, and autobio_timeline expose staged segments until agent_end publishes them", async () => {
+		const h = await host(workspace(FOLDING_CONFIG), { model: SIGNED });
+		const gate = Promise.withResolvers<void>();
+		h.foldGate = gate.promise;
+		for (let turn = 1; h.foldCalls.length === 0; turn++) await h.prompt(turnText(turn), [{ text: "ok" }]);
+		expect(h.widget).toContain("[folding...]");
+
+		// Keep session busy so the completed fold stages instead of publishing immediately.
+		h.idle = false;
+		await h.emit("agent_start");
+		gate.resolve();
+		await h.runtime.fold.whenIdle();
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		expect(h.widget).toContain("[+1 staged]");
+		expect(h.widget).not.toContain("[folding...]");
+
+		await h.command("status");
+		const stagedStatus = h.sentMessages.at(-1)!.content;
+		expect(stagedStatus).toContain("staged (+1 segment(s): L1-001");
+		expect(stagedStatus).toContain("takes effect when the current turn ends");
+
+		const tlTool = h.tools.get("autobio_timeline")!;
+		const tl = (await tlTool.execute("t-staged", {}, undefined, undefined, h.ctx())) as { content: { text: string }[] };
+		const tlText = tl.content.map(c => c.text).join("");
+		expect(tlText).toContain("Staged fold (publishes at turn end, or sooner at the hard threshold): +1 segment(s) (L1-001)");
+		expect(tlText).toContain("staged fold ready (publishes at turn end)");
+
+		// Once the active turn ends, staged fold publishes and the staged badge clears.
+		h.idle = true;
+		await h.emit("turn_end", { turnIndex: 0, message: {}, toolResults: [] });
+		await h.emit("agent_end", { messages: [] });
+		expect(h.segments().map(s => s.id)).toEqual(["L1-001"]);
+		expect(h.widget).toContain("1 seg");
+		expect(h.widget).not.toContain("staged");
+	});
+
+	test("provider-anchored occupancy drives widget/status/auto-fold trigger and resets across fold publication", async () => {
+		const h = await host(workspace({ ...FOLDING_CONFIG, budgetTokens: 10_000, autoThresholdRatio: 0.75, tailTokens: 500 }));
+		await h.prompt(turnText(1), [{ text: "ok 1" }]);
+		await h.prompt(turnText(2), [{ text: "ok 2" }]);
+		// Inject a real provider usage report on the latest assistant showing 8,000 billed prompt tokens
+		// (above the 7,500 auto threshold even though local tokenizer count is only ~2k).
+		const entries = [...h.sm.data.entries.values()];
+		const lastAssistant = entries.findLast(e => e.type === "message" && e.message?.role === "assistant")!;
+		lastAssistant.message!.usage = {
+			input: 2_000,
+			output: 100,
+			cacheRead: 6_000,
+			cacheWrite: 0,
+			totalTokens: 8_100,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const st = h.runtime.status(h.ctx());
+		expect(st.tokenSource).toBe("provider-anchored");
+		expect(st.compiledTokens).toBeGreaterThanOrEqual(8_000);
+		expect(h.widget).not.toContain("~8k/10k");
+		await h.command("status");
+		expect(h.sentMessages.at(-1)!.content).toContain("provider-anchored; tokenizer est ~");
+
+		// turn_end sees the provider-anchored 8k >= 7.5k auto threshold and launches the background fold!
+		await h.emit("turn_end", { turnIndex: 0, message: {}, toolResults: [] });
+		await h.runtime.fold.whenIdle();
+		expect(h.foldCalls).toHaveLength(1);
+		expect(h.segments().map(s => s.id)).toEqual(["L1-001"]);
+		// Right after fold publication, the pre-fold 8k anchor is invalidated and status falls back to tokenizer.
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+		expect(h.runtime.status(h.ctx()).compiledTokens).toBeLessThan(3_000);
+	});
+
+	test("Foundation Head includes turn-end publication guidance, Gemini prunes schemas, and mounted tool commands are excluded", async () => {
+		const gemini = {
+			id: "gemini-4-neon",
+			name: "gemini-4-neon",
+			provider: "google",
+			api: "google-generative-ai",
+			tokenizer: "gemini4",
+			contextWindow: 1_000_000,
+			maxTokens: 16_000,
+		} as unknown as Model;
+		const ws = workspace({ enabled: true });
+		const hAuto = await host(ws, { model: gemini, settings: Settings.isolated({ "secrets.enabled": "off", inlineToolDescriptors: "auto" }) });
+		const hOff = await host(ws, { model: gemini, settings: Settings.isolated({ "secrets.enabled": "off", inlineToolDescriptors: "off" }) });
+		hAuto.useRealToolSchemas = true;
+		hOff.useRealToolSchemas = true;
+		const [req] = await hAuto.prompt("hello", [{ text: "hi" }]);
+		expect(req!.system[1]).toContain("end your turn when waiting on background work");
+		// Real autobio_* tool schemas have descriptions; Gemini inlineToolDescriptors: "auto" strips them.
+		const autoOverhead = hAuto.runtime.measure(hAuto.ctx())!.fixedOverhead;
+		const offOverhead = hOff.runtime.measure(hOff.ctx())!.fixedOverhead;
+		expect(autoOverhead.toolSchemaTokens).toBeLessThan(offOverhead.toolSchemaTokens);
+		// Mounted bash tool commands (both catalog bullets AND inline `## <name>` sections) in systemPrompt[0]
+		// are excluded from top-level toolSchemaTokens, while bullets inside a later profile block are NOT.
+		hOff.committedSystemPrompt = [
+			`${hOff.committedSystemPrompt[0]}\n# Tool Commands\n## autobio_read\n\nread help\n\n## More commands (help on demand)\n- \`autobio_search\` — search raw history\n# Next Section\n`,
+			...hOff.committedSystemPrompt.slice(1),
+		];
+		const withMounted = hOff.runtime.measure(hOff.ctx())!.fixedOverhead;
+		expect(withMounted.toolSchemaTokens).toBeLessThan(offOverhead.toolSchemaTokens);
+		// A real `before_provider_request` wire payload with `tools` sets exact top-level wire tool schema tokens.
+		hOff.payloadExtras = { tools: [{ name: "only_wire_tool", description: "short", input_schema: { type: "object" } }] };
+		await hOff.prompt("wire roster probe", [{ text: "ok" }]);
+		const fromWire = hOff.runtime.measure(hOff.ctx())!.fixedOverhead;
+		expect(fromWire.toolSchemaTokens).toBeLessThan(withMounted.toolSchemaTokens);
+		// Codex/Responses custom grammar tools (`format.definition`) MUST be priced in wire tool schema tokens.
+		hOff.payloadExtras = {
+			tools: [
+				{
+					type: "custom",
+					name: "edit",
+					description: "freeform edit",
+					format: { type: "grammar", syntax: "lark", definition: "start: /[a-z0-9_]+/ NEWLINE\n".repeat(40) },
+				},
+			],
+		};
+		await hOff.prompt("codex grammar probe", [{ text: "ok" }]);
+		const fromGrammar = hOff.runtime.measure(hOff.ctx())!.fixedOverhead;
+		expect(fromGrammar.toolSchemaTokens).toBeGreaterThan(fromWire.toolSchemaTokens + 80);
+		// Transitioning directly from `tools: []` (cached 0) to an unrecognized nonempty wire roster WITHOUT
+		// rehydrating MUST clear the stale wire cache and fall back to local schema accounting (> 0).
+		hOff.payloadExtras = { tools: [] };
+		await hOff.prompt("empty roster probe", [{ text: "ok" }]);
+		expect(hOff.runtime.measure(hOff.ctx())!.fixedOverhead.toolSchemaTokens).toBe(0);
+		hOff.payloadExtras = { tools: [{ unknownWireFormat: true }] };
+		await hOff.prompt("unknown roster probe", [{ text: "ok" }]);
+		const fromUnknown = hOff.runtime.measure(hOff.ctx())!.fixedOverhead;
+		expect(fromUnknown.toolSchemaTokens).toBeGreaterThan(0);
+	});
+
+	test("mid-stream reset-state + disable, mid-turn fold before turn_end, fail-open, and multi-attempt spend all fence persistently", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 20_000, autoThresholdRatio: 0.9, tailTokens: 400 });
+		const h = await host(ws);
+		await h.prompt(turnText(1), [{ text: "ok 1" }]);
+		await h.prompt(turnText(2), [{ text: "ok 2" }]);
+		await h.command("fold --force");
+		expect(h.segments()).toHaveLength(1);
+
+		// Case 1: Mid-stream reset-state + disable before turn_end -> turn_end STILL fences while disabled!
+		// Re-enabling afterwards without sending a prompt MUST NOT anchor restored raw history to stale 1,200 usage.
+		await h.prompt("turn 3", [
+			{
+				text: "reply prepared before reset+disable",
+				usage: { input: 1_200, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 1_220, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				beforeFinish: async fh => {
+					await fh.command("reset-state");
+					await fh.command("disable");
+				},
+			},
+		]);
+		await h.command("enable");
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+		await h.runtime.rehydrate(h.ctx());
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+
+		// Case 2: Mid-turn tool call (`autobio_timeline`) BEFORE `turn_end` sees the unvalidated
+		// in-flight assistant excluded from measurement after a mid-stream reset-state.
+		await h.command("fold --force");
+		expect(h.segments()).toHaveLength(1);
+		const priorToolResults = h.toolResults.length;
+		await h.prompt("turn 4", [
+			{
+				tools: [{ name: "autobio_timeline" }],
+				usage: { input: 1_200, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 1_220, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				beforeFinish: async fh => {
+					await fh.command("reset-state");
+				},
+			},
+			{ text: "done" },
+		]);
+		// Inspect the ACTUAL output produced by `autobio_timeline` during tool execution (BEFORE `turn_end` ran!).
+		const midTurnTimeline = h.toolResults[priorToolResults]!;
+		expect(midTurnTimeline.name).toBe("autobio_timeline");
+		expect(midTurnTimeline.text).toContain("tokenizer estimate)");
+		expect(midTurnTimeline.text).not.toContain("provider-anchored");
+		// Case 3: Fail-open context hook persists anchorFenceEntryId across rehydrate.
+		await h.command("fold --force");
+		expect(h.segments()).toHaveLength(1);
+		h.preContextMutator = msgs => msgs.slice(1);
+		await h.prompt("turn 5", [
+			{
+				text: "fail-open reply",
+				usage: { input: 9_000, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 9_020, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			},
+		]);
+		h.preContextMutator = undefined;
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+		await h.runtime.rehydrate(h.ctx());
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+
+		// Case 4: Multi-attempt thinking-loop spend BELOW window with NO thinking block (providerAttempts === 2)
+		// is fenced persistently because `before_provider_request` fired twice within one turn without contextTokens.
+		await h.prompt("turn 6", [
+			{
+				text: "multi-attempt plain reply",
+				usage: { input: 14_000, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 14_050, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				beforeFinish: async fh => {
+					// Second provider attempt inside the same turn (simulates thinking-loop continuation).
+					await fh.emit("before_provider_request", { payload: { model: fh.model?.id, messages: [] } });
+				},
+			},
+		]);
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+		await h.runtime.rehydrate(h.ctx());
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+	});
+
+	test("final-request fixed overhead avoids double-counting later extensions and profile edits avoid double-Head counting", async () => {
+		const ws = workspace({ enabled: true, agentProfile: "vega" });
+		writeProfile(ws, "vega", "Initial Vega identity.");
+		const h = await host(ws);
+		// Simulate a later before_agent_start extension appending a large system block (~3k tokens).
+		const bigBlock = "Extra extension instruction block. ".repeat(400);
+		h.postStartSystemBlocks = [bigBlock];
+		await h.prompt("turn 1", [
+			{
+				text: "ok",
+				usage: { input: 5_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 5_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			},
+		]);
+		const after = h.runtime.measure(h.ctx())!;
+		expect(after.tokenSource).toBe("provider-anchored");
+		// deltaFixed MUST be 0 (not +3k double-count!) because context hook measured the final merged system prompt.
+		const lastRec = after.snapshot.records.at(-1)!;
+		expect(after.compiledTokens).toBe(5_000 + lastRec.estimatedTokens);
+
+		// Editing the profile before the next prompt replaces the old Head cleanly (never counts both Heads).
+		const beforeEditFixed = after.fixedOverhead.systemPromptTokens;
+		writeProfile(ws, "vega", "Updated Vega identity.");
+		const afterEditFixed = h.runtime.measure(h.ctx())!.fixedOverhead.systemPromptTokens;
+		expect(Math.abs(afterEditFixed - beforeEditFixed)).toBeLessThan(20);
+		// And the stale pre-edit provider anchor is invalidated immediately because headDigestMatches is false.
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+	});
+
+	test("RPC mode honors stderr contract for /autobio reports even with hasUI: true, and halving-only staged folds report condensation", async () => {
+		const ws = workspace(FOLDING_CONFIG);
+		const h = await host(ws, { hasUI: true });
+		h.modeOverride = "rpc";
+		const stderrChunks: string[] = [];
+		const origWrite = process.stderr.write.bind(process.stderr);
+		process.stderr.write = ((chunk: string | Uint8Array) => {
+			stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+			return true;
+		}) as typeof process.stderr.write;
+		try {
+			const beforeCards = h.sentMessages.length;
+			await h.command("status");
+			expect(h.sentMessages.length).toBe(beforeCards);
+			expect(stderrChunks.join("")).toContain("omp-autobio: active");
+		} finally {
+			process.stderr.write = origWrite;
+		}
+
+		// Halving-only staged fold (net segment delta <= 0) shows [condensed staged] instead of [+1 staged].
+		const condensedLine = formatWidgetLine({
+			...h.runtime.status(h.ctx()),
+			segmentCount: 3,
+			stagedFold: {
+				kind: "background",
+				addedSegmentCount: 1,
+				netSegmentDelta: -2,
+				halvingSteps: 1,
+				segmentIds: ["L2-004"],
+				tokensBefore: 4_000,
+				tokensAfter: 2_000,
+			},
+		});
+		expect(condensedLine).toContain("[condensed staged]");
+		expect(condensedLine).not.toContain("[+1 staged]");
 	});
 });

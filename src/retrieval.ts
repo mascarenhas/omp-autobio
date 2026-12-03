@@ -1,5 +1,5 @@
 import { type ApiKey, type AssistantMessage, completeSimple, type Model } from "@oh-my-pi/pi-ai";
-import { findSegmentForEntry, partitionBranchForFold } from "./branch.ts";
+import { estimateMemorySegmentTokens, findSegmentForEntry, partitionBranchForFold } from "./branch.ts";
 import { checkTransportSupport, formatModelKey, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
 import type { CompleteFn } from "./fold.ts";
 import {
@@ -107,6 +107,8 @@ export interface TimelineOptions {
 	budgets?: EffectiveBudgets;
 	/** Live runtime status (profile, transport, suppression telemetry). */
 	status?: RuntimeStatusSnapshot;
+	/** Active model, used to price persisted Middle segments in the active model's token units. */
+	model?: Model;
 }
 
 function describeTurns(turns: TurnUnit[]): string {
@@ -119,13 +121,14 @@ function describeTurns(turns: TurnUnit[]): string {
 	return `${span} (${turns.length} turn${turns.length === 1 ? "" : "s"}, ~${tokens} tok, entries ${first.startEntryId}..${last.endEntryId})`;
 }
 
-function describeSegment(segment: FoldSegment): string {
+function describeSegment(segment: FoldSegment, model?: Model): string {
+	const tok = model ? estimateMemorySegmentTokens(segment, model) : segment.summaryTokens;
 	const parts = [
 		segment.id,
 		`L${segment.level}`,
 		`turns ${segment.startTurn}–${segment.endTurn}`,
 		`${isoSeconds(segment.startTimestamp).slice(0, 10)}..${isoSeconds(segment.endTimestamp).slice(0, 10)}`,
-		`${segment.summaryTokens} tok (raw ~${segment.rawTokens})`,
+		`${tok} tok (raw ~${segment.rawTokens})`,
 		`entries ${segment.startEntryId}..${segment.endEntryId}`,
 	];
 	if (segment.toolsUsed.length > 0) parts.push(`tools: ${segment.toolsUsed.join(", ")}`);
@@ -135,7 +138,7 @@ function describeSegment(segment: FoldSegment): string {
 
 /** Map of Foundation Head, folded Middle, unfolded Middle and Tail, with budget and suppression status. */
 export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: TimelineOptions = {}): string {
-	const { budgets, status } = options;
+	const { budgets, status, model } = options;
 	const { state, turns, records } = snapshot;
 	const lines: string[] = ["# Autobio timeline"];
 	let region = `Active region: ${records.length} entries in ${turns.length} turns`;
@@ -159,7 +162,7 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 			: "no bound profile";
 		lines.push(`System prompt + tools + core identity: ~${status.headTokens} tok · ${profileText}`);
 	}
-	const plan = budgets ? partitionBranchForFold(snapshot, budgets) : undefined;
+	const plan = budgets ? partitionBranchForFold(snapshot, budgets, state, model) : undefined;
 	if (plan) {
 		lines.push(`Locked opening turns: ${describeTurns(plan.headTurns)}`);
 	} else {
@@ -169,7 +172,7 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 	let middleTokens = 0;
 	let rawTokens = 0;
 	for (const segment of state.segments) {
-		middleTokens += segment.summaryTokens;
+		middleTokens += model ? estimateMemorySegmentTokens(segment, model) : segment.summaryTokens;
 		rawTokens += segment.rawTokens;
 	}
 	const budgetNote = budgets ? ` of ${budgets.middleBudgetTokens} budget` : "";
@@ -177,7 +180,7 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 		"",
 		`## Middle (autobiographical memories): ${state.segments.length} segment(s), ${middleTokens} tok${budgetNote}, replacing ~${rawTokens} raw tok`,
 	);
-	for (const segment of state.segments) lines.push(`- ${describeSegment(segment)}`);
+	for (const segment of state.segments) lines.push(`- ${describeSegment(segment, model)}`);
 	if (plan) {
 		lines.push(`Unfolded Middle (verbatim, next to fold): ${describeTurns(plan.unfoldedMiddleTurns)}`);
 		lines.push("", "## Tail (verbatim)", describeTurns(plan.tailTurns));
@@ -189,9 +192,14 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 
 	lines.push("", "## Status");
 	if (plan && budgets) {
-		const compiled = budgets.fixedOverheadTokens + plan.totalMessageTokens;
+		const localCompiled = status?.localCompiledTokens ?? budgets.fixedOverheadTokens + plan.totalMessageTokens;
+		const compiled = status?.compiledTokens ?? localCompiled;
 		const percent = budgets.effectiveBudget > 0 ? Math.round((compiled / budgets.effectiveBudget) * 100) : 0;
-		lines.push(`Compiled context: ~${compiled} tok of ${budgets.effectiveBudget} (${percent}%)`);
+		const detail =
+			status?.tokenSource === "provider-anchored"
+				? `${compiled} tok of ${budgets.effectiveBudget} (${percent}%, provider-anchored; tokenizer est ~${localCompiled} tok)`
+				: `~${compiled} tok of ${budgets.effectiveBudget} (${percent}%, tokenizer estimate)`;
+		lines.push(`Compiled context: ${detail}`);
 	}
 	const { stats } = state;
 	lines.push(
@@ -199,6 +207,21 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 			? `Folds: ${stats.foldCount} L1 pass(es), ${stats.halvingCount} halving merge(s); last ${isoSeconds(stats.lastFoldAt)} (${stats.lastFoldTokensBefore} → ${stats.lastFoldTokensAfter} tok); prefix generation ${state.prefixGeneration}`
 			: "Folds: none yet",
 	);
+	if (status?.stagedFold) {
+		const staged = status.stagedFold;
+		const ids = staged.segmentIds.length ? ` (${staged.segmentIds.join(", ")})` : "";
+		const size =
+			staged.tokensBefore !== undefined && staged.tokensAfter !== undefined
+				? `, ~${staged.tokensBefore} → ~${staged.tokensAfter} tok`
+				: "";
+		const summary =
+			staged.halvingSteps > 0 && staged.netSegmentDelta <= 0
+				? `${staged.halvingSteps} halving merge(s), net ${staged.netSegmentDelta} segment(s)`
+				: `+${staged.addedSegmentCount} segment(s)${staged.halvingSteps > 0 ? `, ${staged.halvingSteps} halving merge(s)` : ""}`;
+		lines.push(
+			`Staged fold (publishes at turn end, or sooner at the hard threshold): ${summary}${ids}${size} — end your turn to apply`,
+		);
+	}
 	if (state.lastRolloverNote) {
 		lines.push(`Rollover note (${isoSeconds(state.lastRolloverNote.createdAt)}): ${state.lastRolloverNote.text}`);
 	}
@@ -210,6 +233,7 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 		];
 		if (status.secretsPaused) flags.push("secrets-paused (fold and scout fail closed)");
 		if (status.foldingInFlight) flags.push("folding in flight");
+		else if (status.stagedFold) flags.push("staged fold ready (publishes at turn end)");
 		if (status.unfitReason) flags.push(`unfit: ${status.unfitReason}`);
 		if (status.lastError) flags.push(`last error: ${status.lastError}`);
 		lines.push(`Runtime: ${flags.join(" · ")}`);

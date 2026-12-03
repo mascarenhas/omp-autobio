@@ -1,40 +1,20 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model, OpenAIResponsesHistoryPayload, UserMessage } from "@oh-my-pi/pi-ai";
+import type { Model, UserMessage } from "@oh-my-pi/pi-ai";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { estimateMessageTokens, isEmptyFailedAssistant, isRecord, isValidAutobioState } from "./branch.ts";
+import {
+	carriesReasoningFloor,
+	dropEncryptedResponsesReasoning,
+	estimateMemorySegmentTokens,
+	isEmptyFailedAssistant,
+	isRecord,
+	isValidAutobioState,
+	renderMemorySegmentText,
+	scrubPreChangeAssistant,
+} from "./branch.ts";
+import { AUTOBIO_RESUME_CUSTOM_TYPE } from "./env.ts";
 import type { ActiveBranchSnapshot, AutobioStateV1, BranchMessageRecord, FoldSegment } from "./types.ts";
 
-function isoDay(timestamp: number): string | undefined {
-	return Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp).toISOString().slice(0, 10) : undefined;
-}
-
-/**
- * The text a folded segment shows the model: a one-line provenance header, a note on where the
- * verbatim history went, then the summary untouched. Deterministic, so the block is byte-stable
- * across requests.
- */
-export function renderMemorySegmentText(segment: FoldSegment): string {
-	const header = [`Autobiographical Memory ${segment.id}`, `L${segment.level}`];
-	header.push(
-		segment.startTurn === segment.endTurn
-			? `turn ${segment.startTurn}`
-			: `turns ${segment.startTurn}–${segment.endTurn}`,
-	);
-	const startDay = isoDay(segment.startTimestamp);
-	const endDay = isoDay(segment.endTimestamp);
-	if (startDay && endDay) header.push(startDay === endDay ? startDay : `${startDay}..${endDay}`);
-	if (segment.toolsUsed.length > 0) header.push(`tools: ${segment.toolsUsed.join(", ")}`);
-	return `[${header.join(" · ")}]
-(First-person recollection authored by your same model; verbatim history remains accessible via autobio_search / autobio_read / autobio_scout.)
-
-${segment.summary.trim()}`;
-}
-
-/** Display-grade token cost of the segment as it sits in the compiled context, framing included. */
-export function estimateMemorySegmentTokens(segment: FoldSegment): number {
-	return estimateMessageTokens({ role: "user", content: renderMemorySegmentText(segment) });
-}
-
+export { estimateMemorySegmentTokens, renderMemorySegmentText };
 export interface CompileContextOptions {
 	/** `event.messages` of the `context` hook; never mutated. */
 	messages: AgentMessage[];
@@ -168,9 +148,12 @@ function isHostOmittedAssistant(message: Record<string, unknown>): boolean {
 	return message.role === "assistant" && (Boolean(message.retryRecovery) || isEmptyFailedAssistant(message));
 }
 
-/** Custom messages the host counts as prompts the user wrote (`/skill:` invocations, collab peers). */
-const USER_PROMPT_CUSTOM_TYPES: Record<string, true> = { "skill-prompt": true, "collab-prompt": true };
-
+/** Custom messages the host counts as prompts the user wrote (`/skill:` invocations, collab peers, autobio resume). */
+const USER_PROMPT_CUSTOM_TYPES: Record<string, true> = {
+	"skill-prompt": true,
+	"collab-prompt": true,
+	[AUTOBIO_RESUME_CUSTOM_TYPE]: true,
+};
 /** A message that starts a new turn of the user's, closing whatever tool loop came before it. */
 function closesOpenLoop(message: AgentMessage): boolean {
 	if (message.role === "user") return true;
@@ -182,119 +165,9 @@ function closesOpenLoop(message: AgentMessage): boolean {
 	);
 }
 
-const SIGNED_THINKING_APIS: Record<string, true> = {
-	"anthropic-messages": true,
-	"bedrock-converse-stream": true,
-	"google-generative-ai": true,
-	"google-vertex": true,
-	"google-interactions": true,
-};
-const RESPONSES_APIS: Record<string, true> = {
-	"openai-responses": true,
-	"openai-codex-responses": true,
-	"azure-openai-responses": true,
-};
-
-/** `content` whose thinking blocks carry no signature; on Responses that signature embeds the reasoning item. */
-function withoutThinkingSignatures(content: AssistantMessage["content"]): AssistantMessage["content"] {
-	if (!content.some(block => block.type === "thinking" && block.thinkingSignature !== undefined)) return content;
-	return content.map(block => {
-		if (block.type !== "thinking" || block.thinkingSignature === undefined) return block;
-		const { thinkingSignature: _stale, ...rest } = block;
-		return rest;
-	});
-}
-
-/**
- * A turn from before a prefix change, without the reasoning state that was bound to the old prefix.
- *
- * - Anthropic, Bedrock, Google, and a prefix-binding model's own turns: signed and redacted thinking
- *   go; Google tool-call thought signatures and the native Gemini replay that would restore them go.
- * - Responses family: both carriers of server-issued reasoning go. Thinking blocks lose the
- *   signature that embeds their reasoning item, and the native history payload is dropped so the
- *   turn is rebuilt from its visible content. A payload marking an encrypted-reasoning floor keeps
- *   the marker (earlier turns still must not replay refused blobs) but none of its items.
- * - Chat-completions reasoning is plain text those providers require back; it stays.
- *
- * Returns `message` itself when it carries none of that, and undefined when nothing visible remains.
- */
-function scrubPreChangeAssistant(message: AssistantMessage, model: Model | undefined): AssistantMessage | undefined {
-	const api: string = message.api;
-	const responses = Object.hasOwn(RESPONSES_APIS, api);
-	const stripSigned =
-		Object.hasOwn(SIGNED_THINKING_APIS, api) ||
-		(model?.thinking?.prefixBinding === true && message.provider === model.provider);
-
-	let content = message.content;
-	if (stripSigned) {
-		const kept = content.filter(
-			block => block.type !== "redactedThinking" && !(block.type === "thinking" && block.thinkingSignature),
-		);
-		if (kept.length !== content.length) content = kept;
-	} else if (responses) {
-		content = withoutThinkingSignatures(content);
-	}
-	if (api.startsWith("google-") && content.some(block => block.type === "toolCall" && block.thoughtSignature !== undefined)) {
-		content = content.map(block => {
-			if (block.type !== "toolCall" || block.thoughtSignature === undefined) return block;
-			const { thoughtSignature: _stale, ...rest } = block;
-			return rest;
-		});
-	}
-
-	const payload = message.providerPayload;
-	let nextPayload = payload;
-	if (payload?.type === "openaiResponsesHistory" && responses) {
-		// An item-less incremental payload replays nothing and routes the turn through the host's
-		// reasoning-free fallback, while its floor flag keeps protecting the turns before it.
-		const floorOnly: OpenAIResponsesHistoryPayload = {
-			type: "openaiResponsesHistory",
-			provider: payload.provider,
-			dt: true,
-			items: [],
-			encryptedReasoningFloor: true,
-		};
-		nextPayload = payload.encryptedReasoningFloor === true ? floorOnly : undefined;
-	} else if (payload?.type === "geminiNativeContent" && content !== message.content) {
-		nextPayload = undefined;
-	}
-
-	if (content === message.content && nextPayload === payload) return message;
-	// A turn with nothing visible was only ever reasoning for the old prefix. If it carried a
-	// floor, the caller re-applies that floor to the turns before it.
-	if (content.length === 0) return undefined;
-	const scrubbed: AssistantMessage = { ...message, content };
-	if (nextPayload === undefined) delete scrubbed.providerPayload;
-	else scrubbed.providerPayload = nextPayload;
-	return scrubbed;
-}
-
-/** Whether the host's Responses encoder reads this turn as the encrypted-reasoning floor. */
-function carriesReasoningFloor(message: AgentMessage | undefined): boolean {
-	if (message?.role !== "assistant") return false;
-	const payload = message.providerPayload;
-	return payload?.type === "openaiResponsesHistory" && payload.encryptedReasoningFloor === true;
-}
-
-/**
- * What the host's encoder does to a Responses turn that precedes the floor: no reasoning item
- * embedded in a thinking signature, no encrypted reasoning among its native items.
- */
-function dropEncryptedResponsesReasoning(message: AssistantMessage): AssistantMessage {
-	if (!Object.hasOwn(RESPONSES_APIS, message.api)) return message;
-	const content = withoutThinkingSignatures(message.content);
-	const payload = message.providerPayload;
-	let items: Array<Record<string, unknown>> | undefined;
-	if (payload?.type === "openaiResponsesHistory" && Array.isArray(payload.items)) {
-		const kept = payload.items.filter(item => !(item.type === "reasoning" && typeof item.encrypted_content === "string"));
-		if (kept.length !== payload.items.length) items = kept;
-	}
-	if (content === message.content && !items) return message;
-	const cleared: AssistantMessage = { ...message, content };
-	if (payload?.type === "openaiResponsesHistory" && items) cleared.providerPayload = { ...payload, items };
-	return cleared;
-}
-
+// Pre-change assistant scrubbing (`scrubPreChangeAssistant`, `carriesReasoningFloor`,
+// `dropEncryptedResponsesReasoning`) is shared from `./branch.ts` so local token accounting
+// matches `compileContextView` identically.
 function failOpen(reason: string): CompileContextResult {
 	return { changed: false, replacedSegmentIds: [], scrubbedAssistants: 0, failOpenReason: reason };
 }

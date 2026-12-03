@@ -531,6 +531,8 @@ autolearn:
   autoContinue: false
 memory:
   backend: "off"
+secrets:
+  enabled: off
 retry:
   maxRetries: 2
   modelFallback: false

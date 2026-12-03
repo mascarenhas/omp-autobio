@@ -1,11 +1,32 @@
-import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { Api, Model } from "@oh-my-pi/pi-ai";
-import { CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "./env.ts";
+import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { calculatePromptTokens, getAnthropicCompactionPayload, isTranscriptUsageAnchor } from "@oh-my-pi/pi-agent-core/compaction";
+import { type Api, type AssistantMessage, type Model, type OpenAIResponsesHistoryPayload, reachesBudgetedHost } from "@oh-my-pi/pi-ai";
+import { resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
+import {
+	type BuildSessionContextOptions,
+	buildSessionContext,
+	getReadableCompactionEntry,
+} from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { AUTOBIO_NUDGE_CUSTOM_TYPE, AUTOBIO_RESUME_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "./env.ts";
+
+type SessionEntry = Parameters<typeof buildSessionContext>[0][number];
+
+export interface SnapshotBuildOptions {
+	/** Live SessionManager's context builder (automatically resolves externalized `blob:sha256:` frames). */
+	buildSessionContext?: (options?: BuildSessionContextOptions) => { messages: AgentMessage[] };
+	/** Optional frame resolver when building without a live SessionManager instance. */
+	resolveFrameData?: BuildSessionContextOptions["resolveFrameData"];
+	/** Optional override for snapcompact frame byte budget; defaults to the active model's budget. */
+	maxFrameDataBytes?: number;
+	/** Retained user-prompt token budget (`compaction.v2RetainedMessageBudget`). */
+	retainedMessageTokenBudget?: number;
+}
 import type {
 	ActiveBranchSnapshot,
 	AutobioSessionConfigEntry,
 	AutobioStateV1,
 	BranchMessageRecord,
+	ContextTokenSource,
 	EffectiveBudgets,
 	FoldSegment,
 	PartitionPlan,
@@ -44,22 +65,29 @@ export function estimateTokensFromText(text: string): number {
 	return Math.ceil(text.length / CHARS_PER_TOKEN);
 }
 
-/** One host tokenizer per catalog tokenizer family; text counts depend on nothing else of the model. */
-const tokenizers = new Map<string, Tokenizer>();
+/** One host tokenizer per Model object (preserves per-message WeakMap caches and replay rules). */
+const tokenizersByModel = new WeakMap<Model<Api>, Tokenizer>();
+/** Fallback tokenizer cache by family name for callers that only have a transient model literal. */
+const defaultTokenizer = new Tokenizer();
+
+/** Host tokenizer for `model` (o200k when none is given), cached per model identity. */
+export function tokenizerForModel(model?: Model<Api>): Tokenizer {
+	if (!model) return defaultTokenizer;
+	let tokenizer = tokenizersByModel.get(model);
+	if (!tokenizer) {
+		tokenizer = new Tokenizer(model);
+		tokenizersByModel.set(model, tokenizer);
+	}
+	return tokenizer;
+}
 
 /**
  * Token count of `text` under `model`'s own tokenizer, as the host counts it (o200k when the model
  * names none). Use this wherever a count admits or refuses something. Exact for every family but
  * Gemini 4, where the host itself only has a calibrated estimate.
  */
-export function countTokensExact(text: string, model?: Model<Api>): number {
-	const family = model?.tokenizer ?? "";
-	let tokenizer = tokenizers.get(family);
-	if (!tokenizer) {
-		tokenizer = new Tokenizer(model);
-		tokenizers.set(family, tokenizer);
-	}
-	return tokenizer.countTokens(text, "strict");
+export function countTokensExact(text: string | string[], model?: Model<Api>): number {
+	return tokenizerForModel(model).countTokens(text, "strict");
 }
 
 export function estimateTokensFromUnknown(value: unknown): number {
@@ -110,9 +138,8 @@ function contentChars(content: unknown): number {
 	return chars;
 }
 
-/** Token estimate of one agent message as it reaches the model (opaque signatures and metadata excluded). */
-export function estimateMessageTokens(message: unknown): number {
-	if (!isRecord(message)) return estimateTokensFromUnknown(message);
+/** Legacy chars/4 fallback for non-AgentMessage values or malformed objects that cannot be tokenized natively. */
+function estimateMessageTokensChars4(message: Record<string, unknown>): number {
 	let chars: number;
 	if (message.role === "branchSummary" || message.role === "compactionSummary") {
 		chars = typeof message.summary === "string" ? message.summary.length : 0;
@@ -122,6 +149,55 @@ export function estimateMessageTokens(message: unknown): number {
 		chars = jsonLength(message);
 	}
 	return Math.ceil(chars / CHARS_PER_TOKEN) + MESSAGE_OVERHEAD_TOKENS;
+}
+
+/** Known AgentMessage roles that the host's native `Tokenizer.countMessage` handles. */
+const TOKENIZABLE_ROLES: Record<string, true> = {
+	user: true,
+	developer: true,
+	assistant: true,
+	toolResult: true,
+	custom: true,
+	hookMessage: true,
+	branchSummary: true,
+	compactionSummary: true,
+	bashExecution: true,
+	pythonExecution: true,
+	fileMention: true,
+};
+
+const ZERO_USAGE = Object.freeze({
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+});
+
+/**
+ * Token count of one agent message under `model`'s native host tokenizer (`Tokenizer.countMessage`).
+ * When `model` is omitted and `options` is omitted, opaque reasoning signatures are excluded because
+ * replay billing depends on the target model; when `model` is given, the model's real replay rules apply.
+ */
+export function estimateMessageTokens(
+	message: unknown,
+	model?: Model<Api>,
+	options?: { excludeEncryptedReasoning?: boolean },
+): number {
+	if (!isRecord(message)) return estimateTokensFromUnknown(message);
+	if (typeof message.role !== "string" || !Object.hasOwn(TOKENIZABLE_ROLES, message.role)) {
+		return estimateMessageTokensChars4(message);
+	}
+	// Minimal/synthetic assistant fixtures without `usage` would crash Claude's outputFloor read in Tokenizer.
+	const normalized =
+		message.role === "assistant" && !isRecord(message.usage) ? { ...message, usage: ZERO_USAGE } : message;
+	const excludeEncryptedReasoning = options?.excludeEncryptedReasoning ?? (model === undefined);
+	try {
+		return tokenizerForModel(model).countMessage(normalized as unknown as AgentMessage, { excludeEncryptedReasoning });
+	} catch {
+		return estimateMessageTokensChars4(message);
+	}
 }
 
 /** Searchable text of one message: prose, tool calls as `[tool_call name] {args}`, tool results; no thinking. */
@@ -213,7 +289,14 @@ function entryMessage(
 			entryType: "custom_message",
 			role: "custom",
 			customType,
-			message: { role: "custom", customType, content: fields.content, display: fields.display, timestamp },
+			message: {
+				role: "custom",
+				customType,
+				content: fields.content,
+				display: fields.display,
+				...(typeof fields.attribution === "string" ? { attribution: fields.attribution } : {}),
+				timestamp,
+			},
 			timestamp,
 		};
 	}
@@ -297,7 +380,7 @@ export function isValidAutobioState(
 	for (const field of ["headEndEntryId", "commitLeafEntryId"]) {
 		if (state[field] !== null && typeof state[field] !== "string") return false;
 	}
-	for (const field of ["prefixCommitLeafEntryId", "lastSystemPromptDigest"]) {
+	for (const field of ["prefixCommitLeafEntryId", "anchorFenceEntryId", "lastSystemPromptDigest"]) {
 		if (state[field] !== undefined && state[field] !== null && typeof state[field] !== "string") return false;
 	}
 	const note = state.lastRolloverNote;
@@ -351,29 +434,39 @@ function isValidSessionConfigEntry(data: unknown): data is AutobioSessionConfigE
 /** Index where the model-visible region of `branch` begins, mirroring the host's `/clear` and compaction rules. */
 function findActiveStart(
 	branch: readonly BranchEntryLike[],
-): Pick<ActiveBranchSnapshot, "activeStartIndex" | "boundaryReason" | "boundaryEntryId"> & { resetIndex: number } {
+	model?: Model<Api>,
+): Pick<ActiveBranchSnapshot, "activeStartIndex" | "boundaryReason" | "boundaryEntryId" | "compactionIndex"> & {
+	resetIndex: number;
+	compactionEntry?: Record<string, unknown> & BranchEntryLike;
+} {
 	let resetIndex = -1;
-	let compactionIndex = -1;
 	for (let i = 0; i < branch.length; i++) {
-		const type = branch[i]!.type;
-		if (type === "reset_boundary") resetIndex = i;
-		else if (type === "compaction") compactionIndex = i;
+		if (branch[i]!.type === "reset_boundary") resetIndex = i;
 	}
-	// The later of the two wins: a `/clear` after a compaction elides the compaction and its kept tail too.
-	if (resetIndex > compactionIndex) {
-		return {
-			activeStartIndex: resetIndex + 1,
-			boundaryReason: "reset_boundary",
-			boundaryEntryId: branch[resetIndex]!.id,
-			resetIndex,
-		};
+	// Only consider compactions AFTER the newest `/clear`; filter by `model` readability so an unreadable
+	// remote compaction (e.g. after switching models) falls back to the previous readable boundary/history.
+	const afterReset = branch.slice(resetIndex + 1);
+	const readable = getReadableCompactionEntry(afterReset as unknown as SessionEntry[], model);
+	const compactionIndex = readable ? branch.lastIndexOf(readable as unknown as BranchEntryLike) : -1;
+	if (compactionIndex < 0) {
+		if (resetIndex >= 0) {
+			return {
+				activeStartIndex: resetIndex + 1,
+				boundaryReason: "reset_boundary",
+				boundaryEntryId: branch[resetIndex]!.id,
+				compactionIndex: -1,
+				resetIndex,
+			};
+		}
+		return { activeStartIndex: 0, compactionIndex: -1, resetIndex };
 	}
-	if (compactionIndex < 0) return { activeStartIndex: 0, resetIndex };
 	const compaction = branch[compactionIndex] as unknown as Record<string, unknown> & BranchEntryLike;
 	let activeStartIndex = compactionIndex + 1;
 	// A remote compaction replays provider items in place of the kept turns, so those never reach the context.
 	const replacesKeptTurns =
 		isRecord(compaction.preserveData) && isRecord(compaction.preserveData[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY]);
+	const hasAnthropicCompaction =
+		isRecord(compaction.preserveData) && getAnthropicCompactionPayload(compaction.preserveData) !== undefined;
 	if (!replacesKeptTurns && typeof compaction.firstKeptEntryId === "string" && compaction.firstKeptEntryId) {
 		for (let i = resetIndex + 1; i < compactionIndex; i++) {
 			if (branch[i]!.id === compaction.firstKeptEntryId) {
@@ -381,8 +474,26 @@ function findActiveStart(
 				break;
 			}
 		}
+	} else if (
+		(replacesKeptTurns || (hasAnthropicCompaction && compaction.firstKeptEntryId === "")) &&
+		typeof compaction.providerReplayThroughEntryId === "string" &&
+		compaction.providerReplayThroughEntryId
+	) {
+		for (let i = resetIndex + 1; i < compactionIndex; i++) {
+			if (branch[i]!.id === compaction.providerReplayThroughEntryId) {
+				activeStartIndex = i + 1;
+				break;
+			}
+		}
 	}
-	return { activeStartIndex, boundaryReason: "native_compaction", boundaryEntryId: compaction.id, resetIndex };
+	return {
+		activeStartIndex,
+		boundaryReason: "native_compaction",
+		boundaryEntryId: compaction.id,
+		compactionIndex,
+		compactionEntry: compaction,
+		resetIndex,
+	};
 }
 
 /**
@@ -443,6 +554,8 @@ function groupTurnUnits(records: readonly BranchMessageRecord[]): TurnUnit[] {
 		} else if (record.role === "toolResult") {
 			hasReply = true;
 			if (typeof message.toolCallId === "string") pendingToolCalls.delete(message.toolCallId);
+		} else if (record.role === "custom" && record.customType === AUTOBIO_NUDGE_CUSTOM_TYPE) {
+			// Persisted step-boundary aside stays inside the active open turn unit rather than splitting it.
 		} else if (hasReply && pendingToolCalls.size === 0) {
 			flush();
 		}
@@ -453,12 +566,67 @@ function groupTurnUnits(records: readonly BranchMessageRecord[]): TurnUnit[] {
 }
 
 /**
- * Projects the raw branch (root to leaf) onto the region the model can see: fenced after the newest
- * `/clear` or at the retained region of a later native compaction, without entries the host never
- * sends, grouped into turn units, with the newest autobio state and session config still valid there.
+ * Prices the host's injected native compaction summary message (including snapcompact archive blocks,
+ * resolved blob images under the model's frame budget, retained user prompts, and provider payloads)
+ * by delegating to `buildSessionContext` with the same options the host uses.
  */
-export function buildActiveBranchSnapshot(branch: readonly BranchEntryLike[]): ActiveBranchSnapshot {
-	const { activeStartIndex, boundaryReason, boundaryEntryId, resetIndex } = findActiveStart(branch);
+function estimateCompactionSummaryTokens(
+	branch: readonly BranchEntryLike[],
+	compactionEntry: (Record<string, unknown> & BranchEntryLike) | undefined,
+	model?: Model<Api>,
+	options?: SnapshotBuildOptions,
+): number {
+	if (!compactionEntry) return 0;
+	try {
+		const inlineBudget = model ? resolveInlineImageByteBudget(model, reachesBudgetedHost(model)) : undefined;
+		const maxFrameDataBytes =
+			options?.maxFrameDataBytes ?? (inlineBudget === undefined ? undefined : Math.floor(inlineBudget / 2));
+		const ctxOptions: BuildSessionContextOptions = {
+			...(model ? { model } : {}),
+			...(options?.resolveFrameData ? { resolveFrameData: options.resolveFrameData } : {}),
+			...(maxFrameDataBytes !== undefined ? { maxFrameDataBytes } : {}),
+			...(options?.retainedMessageTokenBudget !== undefined
+				? { retainedMessageTokenBudget: options.retainedMessageTokenBudget }
+				: {}),
+		};
+		let built: { messages: AgentMessage[] };
+		if (options?.buildSessionContext) {
+			built = options.buildSessionContext(ctxOptions);
+		} else {
+			const linked = branch.map((entry, idx) => {
+				const raw = entry as unknown as Record<string, unknown>;
+				if ("parentId" in raw) return entry as unknown as SessionEntry;
+				return { ...raw, parentId: idx === 0 ? null : branch[idx - 1]!.id } as unknown as SessionEntry;
+			});
+			built = buildSessionContext(linked, linked.at(-1)?.id ?? null, undefined, ctxOptions);
+		}
+		const summaryMsg = built.messages.find(msg => msg.role === "compactionSummary");
+		if (summaryMsg) return estimateMessageTokens(summaryMsg, model);
+	} catch {
+		// Minimal or synthetic test entries without full SessionEntry fields fall back below.
+	}
+	if (typeof compactionEntry.summary === "string" && compactionEntry.summary.length > 0) {
+		return estimateMessageTokens(
+			{
+				role: "compactionSummary",
+				summary: compactionEntry.summary,
+				tokensBefore: typeof compactionEntry.tokensBefore === "number" ? compactionEntry.tokensBefore : 0,
+				timestamp: entryTime(compactionEntry),
+			},
+			model,
+		);
+	}
+	return 0;
+}
+
+export function buildActiveBranchSnapshot(
+	branch: readonly BranchEntryLike[],
+	model?: Model<Api>,
+	options?: SnapshotBuildOptions,
+): ActiveBranchSnapshot {
+	const { activeStartIndex, boundaryReason, boundaryEntryId, compactionIndex, compactionEntry, resetIndex } =
+		findActiveStart(branch, model);
+	const compactionSummaryTokens = estimateCompactionSummaryTokens(branch, compactionEntry, model, options);
 	const entryIndexById = new Map<string, number>();
 	const records: BranchMessageRecord[] = [];
 	for (let i = activeStartIndex; i < branch.length; i++) {
@@ -471,12 +639,11 @@ export function buildActiveBranchSnapshot(branch: readonly BranchEntryLike[]): A
 			entryId: entry.id,
 			branchIndex: i,
 			...replay,
-			estimatedTokens: estimateMessageTokens(message),
+			estimatedTokens: estimateMessageTokens(message, model),
 			toolsUsed: toolCallNames(message),
 			plainText: extractPlainText(message),
 		});
 	}
-
 	const turns = groupTurnUnits(records);
 	const turnByEntryId = new Map<string, number>();
 	for (const turn of turns) {
@@ -500,6 +667,8 @@ export function buildActiveBranchSnapshot(branch: readonly BranchEntryLike[]): A
 		activeStartIndex,
 		boundaryReason,
 		boundaryEntryId,
+		compactionIndex,
+		compactionSummaryTokens,
 		entryIndexById,
 		leafEntryId: branch.length > 0 ? branch[branch.length - 1]!.id : null,
 		records,
@@ -520,6 +689,7 @@ export function partitionBranchForFold(
 	snapshot: ActiveBranchSnapshot,
 	budgets: EffectiveBudgets,
 	state: AutobioStateV1 = snapshot.state,
+	model?: Model<Api>,
 ): PartitionPlan {
 	const { turns, entryIndexById } = snapshot;
 	const indexOf = (entryId: string) => entryIndexById.get(entryId) ?? -1;
@@ -559,7 +729,10 @@ export function partitionBranchForFold(
 	const tailTurns = turns.slice(tailStart);
 	const sumTokens = (units: readonly TurnUnit[]) => units.reduce((sum, unit) => sum + unit.estimatedTokens, 0);
 	const headTokens = sumTokens(headTurns);
-	const middleSegmentTokens = state.segments.reduce((sum, segment) => sum + segment.summaryTokens, 0);
+	const middleSegmentTokens = state.segments.reduce(
+		(sum, segment) => sum + (model ? estimateMemorySegmentTokens(segment, model) : segment.summaryTokens),
+		0,
+	);
 	const unfoldedMiddleTokens = sumTokens(unfoldedMiddleTurns);
 	return {
 		headTurns,
@@ -572,6 +745,436 @@ export function partitionBranchForFold(
 		unfoldedMiddleTokens,
 		tailTokens,
 		totalMessageTokens: headTokens + middleSegmentTokens + unfoldedMiddleTokens + tailTokens,
+	};
+}
+
+export interface FixedOverheadBreakdown {
+	total: number;
+	systemPromptTokens: number;
+	toolSchemaTokens: number;
+}
+
+export interface CompiledContextMeasurement {
+	/** Authoritative compiled context tokens for the next request (provider-anchored when valid, else tokenizer). */
+	compiledTokens: number;
+	/** Local tokenizer-only sum of fixed overhead + compiled messages (after pre-change reasoning scrub). */
+	localCompiledTokens: number;
+	/** Whether `compiledTokens` is anchored to a post-rewrite provider usage report or purely tokenizer-estimated. */
+	tokenSource: ContextTokenSource;
+	/** Provider-anchored compiled context size, when a valid post-rewrite anchor exists. */
+	providerAnchoredTokens?: number;
+	/** Entry ID of the anchoring assistant message, when anchored. */
+	anchorEntryId?: string;
+	/** Local tokens removed by pre-change reasoning scrubbing on verbatim assistant messages. */
+	scrubbedPreChangeTokens: number;
+}
+
+function isoDay(timestamp: number): string | undefined {
+	return Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp).toISOString().slice(0, 10) : undefined;
+}
+
+/**
+ * The text a folded segment shows the model: a one-line provenance header, a note on where the
+ * verbatim history went, then the summary untouched. Deterministic, so the block is byte-stable
+ * across requests.
+ */
+export function renderMemorySegmentText(segment: FoldSegment): string {
+	const header = [`Autobiographical Memory ${segment.id}`, `L${segment.level}`];
+	header.push(
+		segment.startTurn === segment.endTurn
+			? `turn ${segment.startTurn}`
+			: `turns ${segment.startTurn}–${segment.endTurn}`,
+	);
+	const startDay = isoDay(segment.startTimestamp);
+	const endDay = isoDay(segment.endTimestamp);
+	if (startDay && endDay) header.push(startDay === endDay ? startDay : `${startDay}..${endDay}`);
+	if (segment.toolsUsed.length > 0) header.push(`tools: ${segment.toolsUsed.join(", ")}`);
+	return `[${header.join(" · ")}]
+(First-person recollection authored by your same model; verbatim history remains accessible via autobio_search / autobio_read / autobio_scout.)
+
+${segment.summary.trim()}`;
+}
+
+const segmentTokensByModel = new WeakMap<FoldSegment, WeakMap<Model<Api>, number>>();
+const defaultSegmentTokens = new WeakMap<FoldSegment, number>();
+
+/** Token cost of the memory segment as it sits in the compiled context, framing included; cached per segment & model. */
+export function estimateMemorySegmentTokens(segment: FoldSegment, model?: Model<Api>): number {
+	if (model) {
+		const byModel = segmentTokensByModel.get(segment);
+		const cached = byModel?.get(model);
+		if (cached !== undefined) return cached;
+		const tokens = estimateMessageTokens({ role: "user", content: renderMemorySegmentText(segment), timestamp: 0 }, model);
+		if (byModel) byModel.set(model, tokens);
+		else segmentTokensByModel.set(segment, new WeakMap([[model, tokens]]));
+		return tokens;
+	}
+	const cached = defaultSegmentTokens.get(segment);
+	if (cached !== undefined) return cached;
+	const tokens = estimateMessageTokens({ role: "user", content: renderMemorySegmentText(segment), timestamp: 0 });
+	defaultSegmentTokens.set(segment, tokens);
+	return tokens;
+}
+
+export const SIGNED_THINKING_APIS: Readonly<Record<string, true>> = {
+	"anthropic-messages": true,
+	"bedrock-converse-stream": true,
+	"google-generative-ai": true,
+	"google-vertex": true,
+	"google-interactions": true,
+};
+export const RESPONSES_APIS: Readonly<Record<string, true>> = {
+	"openai-responses": true,
+	"openai-codex-responses": true,
+	"azure-openai-responses": true,
+};
+
+/** `content` whose thinking blocks carry no signature; on Responses that signature embeds the reasoning item. */
+function withoutThinkingSignatures(content: AssistantMessage["content"]): AssistantMessage["content"] {
+	if (!content.some(block => block.type === "thinking" && block.thinkingSignature !== undefined)) return content;
+	return content.map(block => {
+		if (block.type !== "thinking" || block.thinkingSignature === undefined) return block;
+		const { thinkingSignature: _stale, ...rest } = block;
+		return rest;
+	});
+}
+
+/**
+ * A turn from before a prefix change, without the reasoning state that was bound to the old prefix.
+ * Shared by `compileContextView` (`align.ts`) and `measureCompiledContext` so local token accounting
+ * prices the exact projected wire assistant rather than an approximation.
+ *
+ * Returns `message` itself when it carries none of that, and undefined when nothing visible remains.
+ */
+export function scrubPreChangeAssistant(
+	message: AssistantMessage,
+	model: Model<Api> | undefined,
+): AssistantMessage | undefined {
+	const api: string = message.api;
+	const responses = Object.hasOwn(RESPONSES_APIS, api);
+	const stripSigned =
+		Object.hasOwn(SIGNED_THINKING_APIS, api) ||
+		(model?.thinking?.prefixBinding === true && message.provider === model.provider);
+
+	let content = message.content;
+	if (stripSigned) {
+		const kept = content.filter(
+			block => block.type !== "redactedThinking" && !(block.type === "thinking" && block.thinkingSignature),
+		);
+		if (kept.length !== content.length) content = kept;
+	} else if (responses) {
+		content = withoutThinkingSignatures(content);
+	}
+	if (api.startsWith("google-") && content.some(block => block.type === "toolCall" && block.thoughtSignature !== undefined)) {
+		content = content.map(block => {
+			if (block.type !== "toolCall" || block.thoughtSignature === undefined) return block;
+			const { thoughtSignature: _stale, ...rest } = block;
+			return rest;
+		});
+	}
+
+	const payload = message.providerPayload;
+	let nextPayload = payload;
+	if (payload?.type === "openaiResponsesHistory" && responses) {
+		const floorOnly: OpenAIResponsesHistoryPayload = {
+			type: "openaiResponsesHistory",
+			provider: payload.provider,
+			dt: true,
+			items: [],
+			encryptedReasoningFloor: true,
+		};
+		nextPayload = payload.encryptedReasoningFloor === true ? floorOnly : undefined;
+	} else if (payload?.type === "geminiNativeContent" && content !== message.content) {
+		nextPayload = undefined;
+	}
+
+	if (content === message.content && nextPayload === payload) return message;
+	if (content.length === 0) return undefined;
+	const scrubbed: AssistantMessage = { ...message, content };
+	if (nextPayload === undefined) delete scrubbed.providerPayload;
+	else scrubbed.providerPayload = nextPayload;
+	return scrubbed;
+}
+
+/** Whether the host's Responses encoder reads this turn as the encrypted-reasoning floor. */
+export function carriesReasoningFloor(message: AgentMessage | undefined): boolean {
+	if (message?.role !== "assistant") return false;
+	const payload = message.providerPayload;
+	return payload?.type === "openaiResponsesHistory" && payload.encryptedReasoningFloor === true;
+}
+
+/**
+ * What the host's encoder does to a Responses turn that precedes the floor: no reasoning item
+ * embedded in a thinking signature, no encrypted reasoning among its native items.
+ */
+export function dropEncryptedResponsesReasoning(message: AssistantMessage): AssistantMessage {
+	if (!Object.hasOwn(RESPONSES_APIS, message.api)) return message;
+	const content = withoutThinkingSignatures(message.content);
+	const payload = message.providerPayload;
+	let items: Array<Record<string, unknown>> | undefined;
+	if (payload?.type === "openaiResponsesHistory" && Array.isArray(payload.items)) {
+		const kept = payload.items.filter(item => !(item.type === "reasoning" && typeof item.encrypted_content === "string"));
+		if (kept.length !== payload.items.length) items = kept;
+	}
+	if (content === message.content && !items) return message;
+	const cleared: AssistantMessage = { ...message, content };
+	if (payload?.type === "openaiResponsesHistory" && items) cleared.providerPayload = { ...payload, items };
+	return cleared;
+}
+
+/** Custom messages the host counts as user prompts closing an open tool loop (mirrors `align.ts`). */
+const USER_TURN_CUSTOM_TYPES: Record<string, true> = {
+	"skill-prompt": true,
+	"collab-prompt": true,
+	[AUTOBIO_RESUME_CUSTOM_TYPE]: true,
+};
+
+function recordClosesOpenLoop(record: BranchMessageRecord): boolean {
+	if (record.role === "user") return true;
+	if (record.role !== "custom" || !record.customType || !Object.hasOwn(USER_TURN_CUSTOM_TYPES, record.customType)) {
+		return false;
+	}
+	return isRecord(record.message) && record.message.attribution === "user" && record.message.excludeFromContext !== true;
+}
+
+function matchesAnchorModel(assistant: AssistantMessage, model: Model<Api> | undefined): boolean {
+	if (!model) return true;
+	return assistant.provider === model.provider && assistant.model === model.id && assistant.api === model.api;
+}
+
+/**
+ * Detects a thinking-loop cut+continuation reply whose `usage` sums two attempts (`pi-ai/utils/thinking-loop.ts`
+ * `foldCut` / `addUsage`) without a single-request `contextTokens` field.
+ */
+function looksLikeMultiAttemptUsage(
+	assistant: AssistantMessage,
+	providerBase: number,
+	hasContextTokens: boolean,
+	model: Model<Api> | undefined,
+): boolean {
+	if (hasContextTokens) return false;
+	// A single accepted prompt cannot exceed the model's own context window; summed spend from two attempts can.
+	if (model?.contextWindow && model.contextWindow > 0 && providerBase > model.contextWindow) return true;
+	// `foldCut` prepends an unsigned `thinking` block from the cut attempt ahead of the continuation's content.
+	if (Object.hasOwn(SIGNED_THINKING_APIS, assistant.api) && Array.isArray(assistant.content) && assistant.content.length >= 2) {
+		const first = assistant.content[0];
+		const second = assistant.content[1];
+		if (
+			first?.type === "thinking" &&
+			!first.thinkingSignature &&
+			second?.type === "thinking" &&
+			typeof second.thinkingSignature === "string" &&
+			second.thinkingSignature.length > 0
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Estimates a projected (post-scrub) assistant message, dropping Responses `usage.reasoningTokens` when its payload was stripped. */
+function estimateProjectedAssistantTokens(
+	original: AssistantMessage,
+	projected: AssistantMessage | undefined,
+	model: Model<Api> | undefined,
+): number {
+	if (!projected) return 0;
+	const responsesStripped =
+		Object.hasOwn(RESPONSES_APIS, original.api) &&
+		projected !== original &&
+		(projected.providerPayload === undefined ||
+			(projected.providerPayload.type === "openaiResponsesHistory" &&
+				(!Array.isArray(projected.providerPayload.items) ||
+					!projected.providerPayload.items.some(item => item.type === "reasoning" && typeof item.encrypted_content === "string"))));
+	if (responsesStripped && projected.usage && projected.usage.reasoningTokens) {
+		const { reasoningTokens: _dropped, ...restUsage } = projected.usage;
+		return estimateMessageTokens({ ...projected, usage: restUsage }, model);
+	}
+	return estimateMessageTokens(projected, model);
+}
+
+/**
+ * Computes the compiled context token count for the next request, combining:
+ * 1. Local model-tokenizer accounting (fixed overhead + native compaction summary + compiled segments
+ *    + verbatim turns minus the exact tokens removed by pre-change assistant scrubbing), and
+ * 2. Provider-anchored accounting when a settled assistant turn exists STRICTLY AFTER the latest
+ *    fold commit, Head/prefix change, anchor fence, native compaction, and folded segment on the
+ *    same model/wire (and is not invalidated by a later tool-result prune, multi-attempt thinking-loop
+ *    summing, or an implausibly tiny proxy report).
+ */
+export function measureCompiledContext(
+	snapshot: ActiveBranchSnapshot,
+	plan: PartitionPlan,
+	fixedOverhead: FixedOverheadBreakdown,
+	model?: Model<Api>,
+	options?: {
+		/** Known final-request local fixed-overhead total when `anchorEntryId` ran (for exact in-session deltas). */
+		fixedOverheadAtAnchor?: (entryId: string) => number | undefined;
+		/** False when the live Foundation Head digest differs from `state.lastSystemPromptDigest` (disqualifies older anchors). */
+		headDigestMatches?: boolean;
+		/** Upper bound on branchIndex for eligible anchors (excludes unvalidated in-flight replies before `turn_end`). */
+		maxAnchorBranchIndex?: number;
+	},
+): CompiledContextMeasurement {
+	const { records, state, entryIndexById } = snapshot;
+	const indexOf = (entryId: string | null | undefined): number => (entryId ? (entryIndexById.get(entryId) ?? -1) : -1);
+	const foldCommitIdx = indexOf(state.commitLeafEntryId);
+	const prefixCommitIdx = indexOf(state.prefixCommitLeafEntryId);
+	const anchorFenceIdx = indexOf(state.anchorFenceEntryId);
+	const headEndIdx = indexOf(state.headEndEntryId);
+	const lastSegment = state.segments[state.segments.length - 1];
+	const lastSegmentEndIdx = lastSegment ? indexOf(lastSegment.endEntryId) : -1;
+	const rewriteIdx = Math.max(
+		foldCommitIdx,
+		prefixCommitIdx,
+		anchorFenceIdx,
+		lastSegmentEndIdx,
+		snapshot.compactionIndex,
+	);
+
+	// Exact local pre-change reasoning scrub projection mirroring `compileContextView` (`align.ts`).
+	let openLoopStart = records.length - 1;
+	while (openLoopStart >= 0 && !recordClosesOpenLoop(records[openLoopStart]!)) openLoopStart--;
+	const openLoopStartBranchIdx = openLoopStart >= 0 ? records[openLoopStart]!.branchIndex : -1;
+	let scrubbedPreChangeTokens = 0;
+	if (prefixCommitIdx >= 0 || foldCommitIdx >= 0 || state.segments.length > 0) {
+		const folded = new Set<number>();
+		for (const seg of state.segments) {
+			const lo = indexOf(seg.startEntryId);
+			const hi = indexOf(seg.endEntryId);
+			if (lo >= 0 && hi >= lo) for (let b = lo; b <= hi; b++) folded.add(b);
+		}
+		const kept: (AgentMessage | undefined)[] = new Array(records.length);
+		for (let i = 0; i < records.length; i++) {
+			const record = records[i]!;
+			if (folded.has(record.branchIndex)) continue;
+			const msg = record.message as AgentMessage;
+			kept[i] = msg;
+			if (record.role !== "assistant") continue;
+			const preChange =
+				record.branchIndex <= prefixCommitIdx ||
+				(record.branchIndex <= foldCommitIdx && record.branchIndex > headEndIdx);
+			if (!preChange || record.branchIndex > openLoopStartBranchIdx) continue;
+			kept[i] = scrubPreChangeAssistant(msg as AssistantMessage, model);
+		}
+		let floorIndex = records.length - 1;
+		while (floorIndex >= 0 && !carriesReasoningFloor(records[floorIndex]!.message as AgentMessage)) floorIndex--;
+		if (floorIndex > 0 && !carriesReasoningFloor(kept[floorIndex])) {
+			for (let i = 0; i < floorIndex; i++) {
+				const msg = kept[i];
+				if (msg?.role !== "assistant") continue;
+				kept[i] = dropEncryptedResponsesReasoning(msg);
+			}
+		}
+		for (let i = 0; i < records.length; i++) {
+			const record = records[i]!;
+			if (folded.has(record.branchIndex) || record.role !== "assistant") continue;
+			const projected = kept[i] as AssistantMessage | undefined;
+			if (projected === record.message) continue;
+			const projectedTokens = estimateProjectedAssistantTokens(record.message as AssistantMessage, projected, model);
+			if (projectedTokens < record.estimatedTokens) scrubbedPreChangeTokens += record.estimatedTokens - projectedTokens;
+		}
+	}
+	const localCompiledTokens = Math.max(
+		0,
+		fixedOverhead.total + snapshot.compactionSummaryTokens + plan.totalMessageTokens - scrubbedPreChangeTokens,
+	);
+
+	// Find newest tool-result prune timestamp (a prune invalidates earlier provider usage anchors).
+	let newestPrunedAt = Number.NEGATIVE_INFINITY;
+	for (const record of records) {
+		if (record.role === "toolResult" && isRecord(record.message) && typeof record.message.prunedAt === "number") {
+			newestPrunedAt = Math.max(newestPrunedAt, record.message.prunedAt);
+		}
+	}
+	if (options?.headDigestMatches === false) {
+		return {
+			compiledTokens: localCompiledTokens,
+			localCompiledTokens,
+			tokenSource: "tokenizer",
+			scrubbedPreChangeTokens,
+		};
+	}
+
+	// Conservation floor: every real full-prompt report includes the system prompt (input + cacheRead + cacheWrite).
+	// Reject implausibly tiny proxy stubs (e.g. `{ input: 1 }` or uncached-only reports missing cacheRead).
+	const minPlausiblePrompt = Math.max(1, Math.floor(fixedOverhead.systemPromptTokens * 0.5));
+
+	const maxAnchorIdx = options?.maxAnchorBranchIndex;
+	for (let i = records.length - 1; i >= 0; i--) {
+		const record = records[i]!;
+		if (record.branchIndex <= rewriteIdx) break;
+		if (maxAnchorIdx !== undefined && record.branchIndex > maxAnchorIdx) continue;
+		if (record.role !== "assistant" || !isRecord(record.message)) continue;
+		const candidate = record.message as unknown as AgentMessage;
+		if (!isTranscriptUsageAnchor(candidate)) continue;
+		if (!matchesAnchorModel(candidate, model)) continue;
+		if (record.timestamp <= newestPrunedAt) continue;
+		const ctxSnap = isRecord(candidate.contextSnapshot) ? candidate.contextSnapshot : undefined;
+		const snapPrompt =
+			typeof ctxSnap?.promptTokens === "number" && Number.isFinite(ctxSnap.promptTokens) && ctxSnap.promptTokens > 0
+				? ctxSnap.promptTokens
+				: undefined;
+		const rewriteRemoved =
+			typeof ctxSnap?.historyRewriteTokensRemoved === "number" &&
+			Number.isFinite(ctxSnap.historyRewriteTokensRemoved) &&
+			ctxSnap.historyRewriteTokensRemoved > 0
+				? ctxSnap.historyRewriteTokensRemoved
+				: 0;
+		const usage = candidate.usage;
+		const hasContextTokens = typeof usage.contextTokens === "number" && usage.contextTokens > 0;
+		const promptFieldsSum = usage.input + usage.cacheRead + usage.cacheWrite;
+		const baseRaw = snapPrompt ?? calculatePromptTokens(usage);
+		const providerBase = Math.max(0, baseRaw - rewriteRemoved);
+		if (providerBase < minPlausiblePrompt) continue;
+		if (looksLikeMultiAttemptUsage(candidate, providerBase, hasContextTokens, model)) continue;
+
+		// `input + cacheRead + cacheWrite` counts strictly the prompt sent BEFORE this assistant reply;
+		// the next request will replay this assistant record too. `usage.contextTokens` or `totalTokens`
+		// fallback already covers the turn's output, so start the local tail after this record.
+		const promptOnly = !hasContextTokens && promptFieldsSum > 0;
+		const tailStart = promptOnly ? i : i + 1;
+		let postAnchorTokens = 0;
+		for (let j = tailStart; j < records.length; j++) {
+			postAnchorTokens += records[j]!.estimatedTokens;
+		}
+		const anchorFixed = options?.fixedOverheadAtAnchor?.(record.entryId);
+		const snapNonMsg =
+			typeof ctxSnap?.nonMessageTokens === "number" && Number.isFinite(ctxSnap.nonMessageTokens) && ctxSnap.nonMessageTokens >= 0
+				? ctxSnap.nonMessageTokens
+				: undefined;
+		const snapToolSchemas =
+			typeof ctxSnap?.toolSchemaTokens === "number" && Number.isFinite(ctxSnap.toolSchemaTokens) && ctxSnap.toolSchemaTokens >= 0
+				? ctxSnap.toolSchemaTokens
+				: undefined;
+		let deltaFixed = 0;
+		if (anchorFixed !== undefined) {
+			deltaFixed = fixedOverhead.total - anchorFixed;
+		} else if (snapNonMsg !== undefined) {
+			// Reconcile cross-restart system/tool overhead changes using host's persisted non-message snapshot.
+			deltaFixed =
+				snapToolSchemas === undefined
+					? Math.max(0, fixedOverhead.total - snapNonMsg)
+					: Math.max(0, fixedOverhead.systemPromptTokens - Math.max(0, snapNonMsg - snapToolSchemas)) +
+						fixedOverhead.toolSchemaTokens -
+						snapToolSchemas;
+		}
+		const providerAnchoredTokens = Math.max(0, providerBase + deltaFixed) + postAnchorTokens;
+		return {
+			compiledTokens: providerAnchoredTokens,
+			localCompiledTokens,
+			tokenSource: "provider-anchored",
+			providerAnchoredTokens,
+			anchorEntryId: record.entryId,
+			scrubbedPreChangeTokens,
+		};
+	}
+
+	return {
+		compiledTokens: localCompiledTokens,
+		localCompiledTokens,
+		tokenSource: "tokenizer",
+		scrubbedPreChangeTokens,
 	};
 }
 

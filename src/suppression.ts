@@ -52,11 +52,16 @@ function ownOverride(overrides: unknown, segments: readonly string[]): unknown {
 /**
  * Whether the host obfuscates secrets before provider requests. Side inference bypasses that
  * boundary, so the answer is `true` (fail closed) whenever the setting cannot be read.
+ *
+ * omp 19.4.2 changed `secrets.enabled` from a boolean (`false` / `true`) to a three-state enum
+ * (`"off" | "auto" | "on"`, default `"auto"`). Only explicit `false` or `"off"` disables
+ * obfuscation; every other value fails closed.
  */
 export function isSecretsObfuscationEnabled(settings: Settings | undefined = findScopedSettings()): boolean {
 	const setting = lookup(SECRETS_ENABLED_SETTING_ID);
 	if (!settings || !setting) return true;
-	return setting.get(settings) !== false;
+	const value = setting.get(settings);
+	return value !== false && value !== "off";
 }
 
 /**

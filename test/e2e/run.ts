@@ -186,7 +186,7 @@ function filler(turn: number, chars: number): string {
 }
 
 function turnPrompt(turn: number, extra = ""): string {
-	return `Turn ${turn}. Remember the code NEEDLE-T${turn}. ${extra}${filler(turn, 2_600)}`;
+	return `Turn ${turn}. Remember the code NEEDLE-T${turn}. ${extra}${filler(turn, 3_600)}`;
 }
 
 function needles(text: string): string[] {
@@ -308,15 +308,17 @@ const foldsResume: Scenario = {
 	title: "Auto L1, agent fold with note, command fold with L2 halving, zero hindsight, resume across processes, all tools, payload scrubbing",
 	async run(c, k) {
 		writeProfile(join(c.agent, "agents", "vega.md"), "vega", "I am Vega. PROFILE-NEEDLE-ONE.");
-		// Geometry with a ~2.7k Head and ~680-token turns, each boundary a few hundred tokens clear:
-		// auto threshold 5.8k (crossed by turn 5, not 4), Tail 900 (one turn), Middle ~1k (two memories).
+		// Geometry with a ~2.24k Head and ~855-token turns (real o200k wire counts), each boundary clear:
+		// auto threshold 6,336 (crossed by turn 5 at ~6.6k, not turn 4 at ~5.7k or turn 9 retrieval at ~6.1k),
+		// Tail 1,100 (one turn), Middle ~1,076 (two ~450-token memories fit; three trigger L2 halving).
 		writeWorkspaceConfig(c, {
 			enabled: true,
 			agentProfile: "vega",
-			budgetTokens: 8_400,
-			tailTokens: 900,
-			softThresholdRatio: 0.6,
-			autoThresholdRatio: 0.69,
+			budgetTokens: 9_600,
+			tailTokens: 1_100,
+			softThresholdRatio: 0.56,
+			autoThresholdRatio: 0.66,
+			targetRatio: 0.46,
 			minSummaryTokens: 100,
 			maxSummaryTokens: 400,
 			scoutModel: "mock/scout",
@@ -563,8 +565,8 @@ async function runScenario(scenario: Scenario, keep: boolean): Promise<{ ok: boo
 	};
 	mkdirSync(c.repo, { recursive: true });
 	mkdirSync(c.agent, { recursive: true });
-	// Fast, bounded retries and no usage-reset waits in the isolated agent dir.
-	writeFileSync(join(c.agent, "config.yml"), "retry:\n  maxRetries: 1\n  baseDelayMs: 20\n  maxDelayMs: 50\n  waitForUsageReset: false\n");
+	// Fast, bounded retries, no usage-reset waits, and explicit secrets.enabled: off (omp 19.4.2 defaults to "auto").
+	writeFileSync(join(c.agent, "config.yml"), "secrets:\n  enabled: off\nretry:\n  maxRetries: 1\n  baseDelayMs: 20\n  maxDelayMs: 50\n  waitForUsageReset: false\n");
 	const k = new Checks();
 	const started = performance.now();
 	try {

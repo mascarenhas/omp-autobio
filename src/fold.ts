@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	type ApiKey,
 	type AssistantMessage,
@@ -17,6 +18,7 @@ import {
 	DEFAULT_MAX_TOOL_RESULT_CHARS,
 	type FoldRequest,
 	renderTurnAsQuotedTranscript,
+	TURN_RENDER_LADDER,
 	validateSummaryResponse,
 } from "./prompts.ts";
 import type {
@@ -59,29 +61,37 @@ export interface FoldContextDeps {
 	tailTokens?: number;
 	/** Static persona label for the neutral framing; defaults to `config.personaName`. */
 	personaName?: string;
+	/** Content-keyed single-segment fingerprints (`denseSingleSegmentKey`) that hit this model's density floor once committed. */
+	exhaustedSingleSegments?: Set<string>;
 	reasoning?: SimpleStreamOptions["reasoning"];
 	now?: () => number;
 }
 
+/** Content- and identity-bound cache key for a single-segment density-floor refusal on one model. */
+export function denseSingleSegmentKey(
+	segment: Pick<FoldSegment, "id" | "startEntryId" | "endEntryId" | "summary">,
+	modelKey: string,
+): string {
+	const hash = createHash("sha256")
+		.update(segment.id)
+		.update("\0")
+		.update(segment.startEntryId)
+		.update("\0")
+		.update(segment.endEntryId)
+		.update("\0")
+		.update(segment.summary)
+		.digest("hex")
+		.slice(0, 16);
+	return `${segment.id}:${segment.startEntryId}:${segment.endEntryId}:${hash}:${modelKey}`;
+}
+
 /** Share of the effective budget one side request (input + output reserve) may occupy. */
-const PREFLIGHT_RATIO = 0.9;
+export const PREFLIGHT_RATIO = 0.9;
 /** Extra wire output headroom on reasoning models whose thinking tokens share `maxTokens` with the summary. */
-const FOLD_REASONING_HEADROOM_TOKENS = 12_288;
+export const FOLD_REASONING_HEADROOM_TOKENS = 12_288;
 /** Minimum proportional token reduction required to commit a single-segment (no-merge) re-condensation. */
 const SINGLE_SEGMENT_MIN_REDUCTION_RATIO = 0.2;
-/**
- * Tool-result and reasoning bounds tried, in order, when a single turn unit does not fit at the default bound.
- * User/assistant prose is never truncated; transient intermediate `[my reasoning]` blocks shrink alongside tool
- * payloads and are omitted on the tightest rescue rungs so multi-tool reasoning turns do not wedge folding.
- */
-const TURN_RENDER_LADDER: ReadonlyArray<{ maxToolResultChars: number; maxThinkingChars: number }> = [
-	{ maxToolResultChars: DEFAULT_MAX_TOOL_RESULT_CHARS, maxThinkingChars: DEFAULT_MAX_THINKING_CHARS },
-	{ maxToolResultChars: 2_000, maxThinkingChars: 1_000 },
-	{ maxToolResultChars: 1_000, maxThinkingChars: 500 },
-	{ maxToolResultChars: 500, maxThinkingChars: 0 },
-	{ maxToolResultChars: 250, maxThinkingChars: 0 },
-];
-const SECRETS_BLOCKED_REASON =
+export const SECRETS_BLOCKED_REASON =
 	"secrets.enabled is on: a fold would send raw history outside the host's secret obfuscation, so folding is paused";
 
 type StepFailure = { status: "unfit" | "error" | "blocked" | "aborted" | "stale"; reason: string };
@@ -162,11 +172,13 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		baseState,
 		capturedModel,
 	);
-	const turns = plan.unfoldedMiddleTurns;
 	const segmentCost = (segment: FoldSegment): number => estimateMemorySegmentTokens(segment, capturedModel);
 	const baseMiddleTokens = plan.existingSegments.reduce((sum, segment) => sum + segmentCost(segment), 0);
 	let segments = plan.existingSegments;
 	let nextSeq = baseState.nextSeq;
+	const indexOfEntry = (entryId: string): number => base.entryIndexById.get(entryId) ?? -1;
+	const pinnedBeforeIndex = (beforeIdx: number): TurnUnit[] =>
+		plan.pinnedTurns.filter(pin => indexOfEntry(pin.endEntryId) < beforeIdx);
 
 	const outputReserve = (targetTokens: number): number => {
 		const wanted = Math.ceil(targetTokens * 1.5) + 256;
@@ -193,7 +205,8 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 					...sideCallReasoningOptions(capturedModel, deps.reasoning),
 					// Last gate before bytes leave the process: provider-slot and credential waits can outlive the check above.
 					beforeDispatch: () => {
-						if (deps.isSecretsEnabled()) throw new Error(SECRETS_BLOCKED_REASON);
+						const blocked = interruption();
+						if (blocked) throw new Error(blocked.reason);
 					},
 				},
 			);
@@ -226,18 +239,21 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	 * whose whole request (input + output reserve) stays within the request limit, both by exact token count.
 	 */
 	const fitL1Slice = (
+		run: readonly TurnUnit[],
 		offset: number,
+		priorPinnedTurns: TurnUnit[],
+		priorRetainedTurns: TurnUnit[],
 	): { request: FoldRequest; sliceTurns: TurnUnit[]; rawTokens: number; maxTokens: number } | StepFailure => {
 		let obstacle = "";
 		for (const { maxToolResultChars, maxThinkingChars } of TURN_RENDER_LADDER) {
 			// Tighter bounds exist only to rescue a lone turn unit; user and assistant prose are never truncated.
 			const isDefaultBound =
 				maxToolResultChars === DEFAULT_MAX_TOOL_RESULT_CHARS && maxThinkingChars === DEFAULT_MAX_THINKING_CHARS;
-			const maxCount = isDefaultBound ? turns.length - offset : 1;
+			const maxCount = isDefaultBound ? run.length - offset : 1;
 			let count = 0;
 			let passTokens = 0;
 			while (count < maxCount) {
-				const tokens = renderedTurnTokens(turns[offset + count]!, maxToolResultChars, maxThinkingChars);
+				const tokens = renderedTurnTokens(run[offset + count]!, maxToolResultChars, maxThinkingChars);
 				if (passTokens + tokens > config.maxInputTokensPerPass) break;
 				passTokens += tokens;
 				count++;
@@ -247,7 +263,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 				continue;
 			}
 			for (;;) {
-				const sliceTurns = turns.slice(offset, offset + count);
+				const sliceTurns = run.slice(offset, offset + count);
 				let rawTokens = 0;
 				for (const turn of sliceTurns) rawTokens += turn.estimatedTokens;
 				const proportional = Math.floor(rawTokens * config.l1CompressionRatio);
@@ -258,6 +274,8 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 					sliceTurns,
 					headTurns: plan.headTurns,
 					priorSegments: segments,
+					priorPinnedTurns,
+					priorRetainedTurns,
 					targetTokens,
 					personaName,
 					customTemplate: config.prompts?.l1,
@@ -273,7 +291,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 				if (count === 1) break;
 				while (count > 1 && excess > 0) {
 					count--;
-					excess -= renderedTurnTokens(turns[offset + count]!, maxToolResultChars, maxThinkingChars);
+					excess -= renderedTurnTokens(run[offset + count]!, maxToolResultChars, maxThinkingChars);
 				}
 			}
 			obstacle =
@@ -281,7 +299,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 				`${requestLimit} tokens (90% of the ${budgets.effectiveBudget}-token effective budget); raise budgetTokens, switch to a ` +
 				"larger-window model, or lower headConversationTokens";
 		}
-		const turn = turns[offset]!;
+		const turn = run[offset]!;
 		return {
 			status: "unfit",
 			reason: `turn ${turn.turn} (entry ${turn.startEntryId}, ~${turn.estimatedTokens} raw tokens) cannot be folded even alone with tool results cut to ${TURN_RENDER_LADDER.at(-1)!.maxToolResultChars} chars and reasoning omitted: ${obstacle}`,
@@ -292,67 +310,146 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	let l1Passes = 0;
 	let foldedRawTokens = 0;
 	let foldedTurns = 0;
+	const skippedPrePinTurns: TurnUnit[] = [];
+	/** Smallest pre-pin suffix worth attempting to compress (below this, memory framing alone exceeds the raw turns). */
+	const minPrePinCompressibleTokens = Math.max(120, Math.min(200, Math.floor(config.minSummaryTokens * 0.5)));
+	/** Upper bound on a pre-pin suffix left verbatim if compressing it could not shrink below its raw size. */
+	const maxUnshrinkableResidueTokens = Math.max(minPrePinCompressibleTokens, config.minSummaryTokens * 2);
+	const pinStartIndices = plan.pinnedTurns.map(pin => indexOfEntry(pin.startEntryId)).filter(idx => idx >= 0);
 
-	// Stage 1: fold the unfolded Middle into the fewest contiguous L1 slices.
-	for (let offset = 0; offset < turns.length; ) {
-		const fit = fitL1Slice(offset);
-		if ("status" in fit) {
-			failure = fit;
-			break;
-		}
-		const outcome = await summarize(fit.request, fit.maxTokens);
-		if ("status" in outcome) {
-			failure = outcome;
-			break;
-		}
-		const first = fit.sliceTurns[0]!;
-		const last = fit.sliceTurns.at(-1)!;
-		const segment: FoldSegment = {
-			id: `L1-${String(nextSeq).padStart(3, "0")}`,
-			level: 1,
-			startEntryId: first.startEntryId,
-			endEntryId: last.endEntryId,
-			startTurn: first.turn,
-			endTurn: last.turn,
-			startTimestamp: first.startTimestamp,
-			endTimestamp: last.endTimestamp,
-			rawTokens: fit.rawTokens,
-			summaryTokens: 0,
-			toolsUsed: mergeToolsUsed(fit.sliceTurns),
-			authoredByModel: modelKey,
-			...(outcome.servedModel ? { servedModel: outcome.servedModel } : {}),
-			summary: outcome.summary,
-			createdAt: now(),
-		};
-		segment.summaryTokens = estimateMemorySegmentTokens(segment, capturedModel);
-		if (segment.summaryTokens >= fit.rawTokens) {
-			failure = {
-				status: "error",
-				reason: `memory of turns ${first.turn}–${last.turn} (${segment.summaryTokens} tokens) is not smaller than the ${fit.rawTokens} raw tokens it would replace`,
+	// Stage 1: fold each contiguous unfolded run separated by pinned barriers, strictly left-to-right.
+	// Pre-pin runs never see pins or turns after them (zero hindsight).
+	for (let runIdx = 0; runIdx < plan.unfoldedMiddleRuns.length && !failure; runIdx++) {
+		const run = plan.unfoldedMiddleRuns[runIdx]!;
+		const runEndIdx = indexOfEntry(run.at(-1)!.endEntryId);
+		const followedByPin = pinStartIndices.some(p => p > runEndIdx);
+		const runStartIdx = indexOfEntry(run[0]!.startEntryId);
+		const priorPinnedTurns = pinnedBeforeIndex(runStartIdx);
+		const priorRetainedTurns = [...plan.retainedVerbatimTurns, ...skippedPrePinTurns].filter(
+			turn => indexOfEntry(turn.endEntryId) < runStartIdx,
+		);
+		for (let offset = 0; offset < run.length; ) {
+			if (followedByPin) {
+				let remainingTokens = 0;
+				for (let k = offset; k < run.length; k++) remainingTokens += run[k]!.estimatedTokens;
+				if (remainingTokens < minPrePinCompressibleTokens) {
+					skippedPrePinTurns.push(...run.slice(offset));
+					break;
+				}
+			}
+			const fit = fitL1Slice(run, offset, priorPinnedTurns, priorRetainedTurns);
+			if ("status" in fit) {
+				failure = fit;
+				break;
+			}
+			const outcome = await summarize(fit.request, fit.maxTokens);
+			if ("status" in outcome) {
+				failure = outcome;
+				break;
+			}
+			const first = fit.sliceTurns[0]!;
+			const last = fit.sliceTurns.at(-1)!;
+			const segment: FoldSegment = {
+				id: `L1-${String(nextSeq).padStart(3, "0")}`,
+				level: 1,
+				startEntryId: first.startEntryId,
+				endEntryId: last.endEntryId,
+				startTurn: first.turn,
+				endTurn: last.turn,
+				startTimestamp: first.startTimestamp,
+				endTimestamp: last.endTimestamp,
+				rawTokens: fit.rawTokens,
+				summaryTokens: 0,
+				toolsUsed: mergeToolsUsed(fit.sliceTurns),
+				authoredByModel: modelKey,
+				...(outcome.servedModel ? { servedModel: outcome.servedModel } : {}),
+				summary: outcome.summary,
+				createdAt: now(),
 			};
-			break;
+			segment.summaryTokens = estimateMemorySegmentTokens(segment, capturedModel);
+			if (segment.summaryTokens >= fit.rawTokens) {
+				// If a short remaining suffix right before a pinned barrier could not shrink below its raw size,
+				// leave those few turns verbatim before the pin instead of discarding earlier valid slices or wedging post-pin work.
+				const isFinalSuffixBeforePin = followedByPin && offset + fit.sliceTurns.length === run.length;
+				if (isFinalSuffixBeforePin && fit.rawTokens <= maxUnshrinkableResidueTokens) {
+					skippedPrePinTurns.push(...fit.sliceTurns);
+					break;
+				}
+				failure = {
+					status: "error",
+					reason: `memory of turns ${first.turn}–${last.turn} (${segment.summaryTokens} tokens) is not smaller than the ${fit.rawTokens} raw tokens it would replace`,
+				};
+				break;
+			}
+			segments = [...segments, segment];
+			nextSeq++;
+			l1Passes++;
+			foldedRawTokens += fit.rawTokens;
+			foldedTurns += fit.sliceTurns.length;
+			offset += fit.sliceTurns.length;
 		}
-		segments = [...segments, segment];
-		nextSeq++;
-		l1Passes++;
-		foldedRawTokens += fit.rawTokens;
-		foldedTurns += fit.sliceTurns.length;
-		offset += fit.sliceTurns.length;
 	}
+	// Stage 2: stepwise halving within contiguous segment runs separated by pinned barriers or retained verbatim turns.
+	// Never merges across a pinned or verbatim turn; when the oldest run hits its density floor, moves to the next run.
+	const partitionSegmentRuns = (segs: readonly FoldSegment[]): Array<{ offset: number; segs: FoldSegment[] }> => {
+		if (segs.length === 0) return [];
+		const turnIndices = base.turns.map(turn => indexOfEntry(turn.startEntryId)).filter(idx => idx >= 0);
+		const runs: Array<{ offset: number; segs: FoldSegment[] }> = [];
+		let start = 0;
+		for (let i = 1; i < segs.length; i++) {
+			const prevEnd = indexOfEntry(segs[i - 1]!.endEntryId);
+			const currStart = indexOfEntry(segs[i]!.startEntryId);
+			const crossesTurn = turnIndices.some(t => t > prevEnd && t < currStart);
+			if (crossesTurn) {
+				runs.push({ offset: start, segs: segs.slice(start, i) });
+				start = i;
+			}
+		}
+		runs.push({ offset: start, segs: segs.slice(start) });
+		return runs;
+	};
 
-	// Stage 2: stepwise halving of the oldest segments while the compiled Middle exceeds its budget.
-	// Always reprice segments under `capturedModel` so resumed v0.1.0 segments or model switches use active units.
+	const newSkippedTokens = skippedPrePinTurns.reduce((sum, turn) => sum + turn.estimatedTokens, 0);
+	const stage2MiddleBudget = Math.max(config.minSummaryTokens, budgets.middleBudgetTokens - newSkippedTokens);
+	const baseSegments = new Set(plan.existingSegments);
+	const denseSingleSegments = deps.exhaustedSingleSegments;
+	const committedDenseKeys = new Set<string>();
+	const provisionalDenseKeys = new Set<string>();
 	let halvingSteps = 0;
-	while (!failure && halvingSteps < config.maxHalvingSteps) {
-		const middleTokens = segments.reduce((sum, segment) => sum + segmentCost(segment), 0);
-		if (middleTokens <= budgets.middleBudgetTokens) break;
-		const minCount = Math.min(2, segments.length);
+	let halvingAttempts = 0;
+	const exhaustedRunStarts = new Set<string>();
+	const runIsExhausted = (segs: readonly FoldSegment[]): boolean =>
+		exhaustedRunStarts.has(segs[0]!.startEntryId) ||
+		(segs.length === 1 && denseSingleSegments?.has(denseSingleSegmentKey(segs[0]!, modelKey)) === true);
+	const runCanAttemptHalving = (segs: readonly FoldSegment[]): boolean => {
+		if (segs.length === 0 || runIsExhausted(segs)) return false;
+		const runTokens = segs.reduce((sum, segment) => sum + segmentCost(segment), 0);
+		const minCount = Math.min(2, segs.length);
 		let count = 0;
 		let selectedTokens = 0;
-		while (count < segments.length && (count < minCount || selectedTokens * 2 < middleTokens)) {
-			selectedTokens += segmentCost(segments[count]!);
+		while (count < segs.length && (count < minCount || selectedTokens * 2 < runTokens)) {
+			selectedTokens += segmentCost(segs[count]!);
 			count++;
 		}
+		return Math.max(config.minSummaryTokens, Math.floor(selectedTokens * 0.5)) < selectedTokens;
+	};
+	while (!failure && halvingAttempts < config.maxHalvingSteps) {
+		const middleTokens = segments.reduce((sum, segment) => sum + segmentCost(segment), 0);
+		if (middleTokens <= stage2MiddleBudget) break;
+		const runs = partitionSegmentRuns(segments);
+		const chosen = runs.find(run => !runIsExhausted(run.segs));
+		if (!chosen) break;
+		const runSegs = chosen.segs;
+		const runKey = runSegs[0]!.startEntryId;
+		const runTokens = runSegs.reduce((sum, segment) => sum + segmentCost(segment), 0);
+		const minCount = Math.min(2, runSegs.length);
+		let count = 0;
+		let selectedTokens = 0;
+		while (count < runSegs.length && (count < minCount || selectedTokens * 2 < runTokens)) {
+			selectedTokens += segmentCost(runSegs[count]!);
+			count++;
+		}
+		const priorPinnedTurns = pinnedBeforeIndex(indexOfEntry(runSegs[0]!.startEntryId));
 		let fit: { request: FoldRequest; maxTokens: number; nextLevel: number } | undefined;
 		let atFloor = false;
 		for (;;) {
@@ -362,11 +459,12 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 				break;
 			}
 			let nextLevel = 2;
-			for (let i = 0; i < count; i++) nextLevel = Math.max(nextLevel, segments[i]!.level + 1);
+			for (let i = 0; i < count; i++) nextLevel = Math.max(nextLevel, runSegs[i]!.level + 1);
 			const visibleMax = outputReserve(targetTokens);
 			const request = buildHalvingFoldRequest({
-				segmentsToMerge: segments.slice(0, count),
+				segmentsToMerge: runSegs.slice(0, count),
 				headTurns: plan.headTurns,
+				priorPinnedTurns,
 				targetTokens,
 				nextLevel,
 				personaName,
@@ -380,26 +478,30 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			}
 			if (count === minCount) break;
 			count--;
-			selectedTokens -= segmentCost(segments[count]!);
+			selectedTokens -= segmentCost(runSegs[count]!);
 		}
-		// The oldest segments are already at the minimum summary size: nothing left to halve.
-		if (atFloor) break;
+		// This run is already at its minimum summary size: mark exhausted and try any later run.
+		if (atFloor) {
+			exhaustedRunStarts.add(runKey);
+			continue;
+		}
 		if (!fit) {
 			failure = {
 				status: "unfit",
 				reason:
-					`Middle (${middleTokens} tokens) exceeds its ${budgets.middleBudgetTokens}-token budget, but merging the oldest ` +
+					`Middle (${middleTokens} tokens) exceeds its ${stage2MiddleBudget}-token budget, but merging the oldest ` +
 					`${count} segment(s) with the Head and output reserve exceeds ${requestLimit} tokens (90% of the effective budget). ` +
 					"Raise budgetTokens or switch to a larger-window model.",
 			};
 			break;
 		}
+		halvingAttempts++;
 		const outcome = await summarize(fit.request, fit.maxTokens);
 		if ("status" in outcome) {
 			failure = outcome;
 			break;
 		}
-		const merging = segments.slice(0, count);
+		const merging = runSegs.slice(0, count);
 		const first = merging[0]!;
 		const last = merging.at(-1)!;
 		let rawTokens = 0;
@@ -426,9 +528,14 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		if (count === 1) {
 			const maxAccepted = Math.min(selectedTokens - 1, Math.floor(selectedTokens * (1 - SINGLE_SEGMENT_MIN_REDUCTION_RATIO)));
 			if (merged.summaryTokens > maxAccepted) {
-				// Single-segment re-condensation hit the model's prose density floor: stop Stage 2 cleanly
-				// rather than churning levels on micro-rephrases or discarding valid earlier passes.
-				break;
+				// Single-segment re-condensation hit the model's prose density floor: skip it for the rest of this
+				// cycle, and stage its content-bound key for promotion only once confirmed committed (never before CAS
+				// or publication, so dropped staged segments cannot poison a reused ID).
+				exhaustedRunStarts.add(runKey);
+				const key = denseSingleSegmentKey(runSegs[0]!, modelKey);
+				if (baseSegments.has(runSegs[0]!)) committedDenseKeys.add(key);
+				else provisionalDenseKeys.add(key);
+				continue;
 			}
 		} else if (merged.summaryTokens >= selectedTokens) {
 			failure = {
@@ -437,23 +544,33 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			};
 			break;
 		}
-		segments = [merged, ...segments.slice(count)];
+		segments = [...segments.slice(0, chosen.offset), merged, ...segments.slice(chosen.offset + count)];
 		nextSeq++;
 		halvingSteps++;
 	}
-
 	// The cycle is atomic: a refused, failed, cancelled or stale step discards every pass before it. Only
 	// `unfit` is a boundary rather than a failure — what was folded before the unfoldable unit is kept.
 	if (failure && failure.status !== "unfit") return { result: failure, baseState };
 	if (l1Passes === 0 && halvingSteps === 0) {
 		if (failure) return { result: failure, baseState };
-		const reason =
-			baseMiddleTokens > budgets.middleBudgetTokens
-				? `nothing to fold; Middle (${baseMiddleTokens} tokens) is over its ${budgets.middleBudgetTokens}-token budget but cannot be halved further`
-				: "nothing to fold and Middle fits its budget";
-		return { result: { status: "noop", reason }, baseState };
+		if (committedDenseKeys.size > 0 && !interruption() && sameFoldRevision(deps.getSnapshot().state, baseState)) {
+			for (const key of committedDenseKeys) denseSingleSegments?.add(key);
+		}
+		const currentMiddleTokens = segments.reduce((sum, segment) => sum + segmentCost(segment), 0);
+		const deferred =
+			config.maxHalvingSteps > 0 &&
+			currentMiddleTokens > stage2MiddleBudget &&
+			halvingAttempts >= config.maxHalvingSteps &&
+			partitionSegmentRuns(segments).some(run => runCanAttemptHalving(run.segs));
+		const reason = deferred
+			? `halving step limit (${config.maxHalvingSteps}) reached for this cycle; additional segment runs remain reducible on the next fold`
+			: config.maxHalvingSteps === 0 && currentMiddleTokens > stage2MiddleBudget
+				? `nothing to fold; Middle (${baseMiddleTokens} tokens) is over its ${budgets.middleBudgetTokens}-token budget and Stage 2 halving is disabled (maxHalvingSteps=0)`
+				: baseMiddleTokens > budgets.middleBudgetTokens
+					? `nothing to fold; Middle (${baseMiddleTokens} tokens) is over its ${budgets.middleBudgetTokens}-token budget but cannot be halved further`
+					: "nothing to fold and Middle fits its budget";
+		return { result: { status: "noop", reason, ...(deferred ? { deferred: true } : {}) }, baseState };
 	}
-
 	// Stage 3: CAS against the live session before proposing the new state.
 	const stale = (reason: string): FoldOutcome => ({ result: { status: "stale", reason }, baseState });
 	const interruptedAtCommit = interruption();
@@ -492,8 +609,9 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	if (!isValidAutobioState(state, live.entryIndexById, live.turns)) {
 		return stale("live branch no longer contains the folded span on turn boundaries, in order");
 	}
-
-	const baseSegments = new Set(plan.existingSegments);
+	for (const key of committedDenseKeys) denseSingleSegments?.add(key);
+	const retainedSegmentKeys = new Set(segments.map(segment => denseSingleSegmentKey(segment, modelKey)));
+	const newlyDenseProvisional = [...provisionalDenseKeys].filter(key => retainedSegmentKeys.has(key));
 	let reason = `folded ${foldedTurns} turn(s) into ${l1Passes} L1 segment(s)`;
 	if (halvingSteps > 0) reason += `, ${halvingSteps} halving merge(s)`;
 	if (failure) reason += `; stopped at an unfoldable unit: ${failure.reason}`;
@@ -501,6 +619,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		result: {
 			status: "folded",
 			reason,
+			...(newlyDenseProvisional.length > 0 ? { denseSingleSegments: newlyDenseProvisional } : {}),
 			state,
 			addedSegments: segments.filter(segment => !baseSegments.has(segment)),
 			halvingSteps,

@@ -1,6 +1,6 @@
 # `omp-autobio`
 
-Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.4.1`).
+Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.4.2`).
 
 Instead of clearing sessions or replacing history with a third-person compaction summary, `omp-autobio` keeps one continuous, lossless JSONL trajectory and compiles each model request into three regions: a slow-changing **Foundation Head**, a first-person **Autobiographical Middle** written by the active model itself, and a verbatim **Tail**.
 
@@ -36,12 +36,12 @@ Compiled request view (ephemeral, rebuilt in the `context` hook)
 - **Lossless JSONL history:** `omp-autobio` never writes a native `type: "compaction"` entry and disables host auto-compaction and destructive pruning while active. Raw turns remain intact across `/resume`, `/branch`, and `/tree`.
 - **Same-model voice:** Fold summaries are always written by the exact active session model object (`ctx.model`). If that model cannot run, the fold aborts without silently substituting another model.
 - **Zero hindsight bias:** A fold call sees only a neutral first-person framing (with an optional static persona label), optional locked Head turns, earlier segments, and the raw span or older segments being folded. It never sees the Tail, newer segments, live `context_notes`, the mutable Core Identity Profile body, or an `autobio_fold` rollover `note`.
-- **Preflighted, atomic, CAS-committed swaps:** Final fold admission uses the model-aware host `Tokenizer` (`countTokensExact`, falling back to `o200k` when unnamed) against `maxInputTokensPerPass` and 90% of `effectiveBudget` (`input + output reserve`), while budget planning and status display use fast `chars/4` estimates. Fold cycles are atomic: any `error`, `blocked`, `aborted`, or `stale` step rolls back the entire cycle (only `unfit` preserves earlier valid passes). Finished folds activate at the next prompt boundary; mid tool loop a staged fold activates early at `hardThresholdTokens` only for unsigned `openai-completions` loops (Anthropic, Bedrock, Google, Responses, and any `prefixBinding` model always wait for the loop to close).
+- **Preflighted, atomic, CAS-committed swaps:** Context measurement anchors to valid post-fold provider usage when available and falls back to the model-aware host `Tokenizer` (`countTokensExact`, falling back to `o200k` when unnamed), which also gates fold admission against `maxInputTokensPerPass` and 90% of `effectiveBudget` (`input + output reserve`). Fold cycles are atomic: any `error`, `blocked`, `aborted`, or `stale` step rolls back the entire cycle (only `unfit` preserves earlier valid passes). Finished folds activate at the next prompt boundary; mid tool loop a staged fold activates early at `hardThresholdTokens` only for unsigned `openai-completions` loops (Anthropic, Bedrock, Google, Responses, and any `prefixBinding` model always wait for the loop to close).
+- **Pinned fold barriers (`autobio-pin`), read-only inherited profiles (`profileReadOnly`), and read-only range summarization (`omp-autobio:summarize-range`):** External extensions (such as `omp-agy-swarm` for cache-preserving forks) can append a `custom_message` with `customType: "autobio-pin"` to pin an immutable marker inside the trajectory. Folding and halving treat pinned turns as hard barriers—never folding across them or swallowing them—while still folding runs before and after each pin. Setting `profileReadOnly: true` lets a fork inherit a parent's Core Identity Profile byte-for-byte without being able to mutate the parent's file on disk. Emitting `omp-autobio:summarize-range` on the session's `EventBus` (or calling `runRangeSummary`) produces a self-contained first-person summary of `[fromEntryId..toEntryId]` (default: latest `autobio-pin` to leaf) compressed to `budgetTokens` without mutating session state.
 
 ## Installation and enabling
 
-Requires [`omp` `19.4.1`](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.1) and Bun.
-
+Requires [`omp` `19.4.2`](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.2) and Bun.
 Run directly from a local checkout:
 
 ```bash
@@ -138,7 +138,7 @@ All 6 tools register with `loadMode: "essential"` and `defaultInactive: true`. T
 
 | Tool | Approval | Parameters | Defaults / Limits | Behavior |
 |---|---|---|---|---|
-| `autobio_profile` | `read` / `write` | `action` (`"read" \| "write"`, req), `body?`, `description?`, `expectedHash?` | Body ceiling: 35% of `effectiveBudget` (`countTokensExact`) | Reads or atomically replaces the bound Core Identity Profile file on disk (affecting all sessions bound to it from their next prompt). Preserves frontmatter and leading HTML comments. Writes require `expectedHash` when the file exists; unparseable files under an active `/autobio migrate --overwrite` grant expose only `malformed: true` + `contentHash`. |
+| `autobio_profile` | `read` / `write` | `action` (`"read" \| "write"`, req), `body?`, `description?`, `expectedHash?` | Body ceiling: 35% of `effectiveBudget` (`countTokensExact`) | Reads or atomically replaces the bound Core Identity Profile file on disk (affecting all sessions bound to it from their next prompt). Preserves frontmatter and leading HTML comments. Writes require `expectedHash` when the file exists; unparseable files under an active `/autobio migrate --overwrite` grant expose only `malformed: true` + `contentHash`. When `profileReadOnly: true` is set (e.g. an inherited fork profile), reads succeed with `readOnly: true` and writes fail cleanly until `/autobio attach` or `/autobio detach` switches profiles. |
 | `autobio_timeline` | `read` | *(none)* | — | Reports active region bounds, Foundation Head size, every Middle segment, unfolded Middle, Tail, compiled occupancy, budgets, and suppression telemetry. |
 | `autobio_search` | `read` | `query` (req), `regex?`, `caseSensitive?`, `role?` (`"any" \| "user" \| "assistant" \| "toolResult"`), `fromTurn?`, `toTurn?`, `limit?` | `regex: false`, `caseSensitive: false`, `limit: 20` (cap `100`), 1,500 ms regex Worker timeout, 500-char regex cap | Deterministic full-text or regex search across the fenced raw branch (including folded turns). Regex runs off-thread in a Bun `Worker` with a 1,500 ms hard timeout behind a single per-process slot reserved synchronously before launch and released only on worker `close` (so regex scans run one at a time per process; literal searches run inline and unrestricted) and rejects backreferences and nested quantifiers. Returns `entryId`, turn, timestamp, role, `segmentId`, and snippet. |
 | `autobio_read` | `read` | `segmentId?`, `fromEntryId?`, `toEntryId?`, `fromTurn?`, `toTurn?`, `cursor?`, `maxChars?` | `maxChars: 12000` (min `400`, cap `40000`) | Verbatim paginated read of raw history. `cursor` (`"idx:offset"`) supports intra-entry pagination across huge entries without truncating; pass it with the same selection. |
@@ -228,6 +228,7 @@ Example `~/.omp/agent/omp-autobio/config.json`:
 | `personaName` | `string` | *(omitted)* | Static persona label in neutral fold framing (defaults to bound `agentProfile` name). |
 | `prompts` | `{ l1?: string; halve?: string }` | *(omitted)* | Custom fold instruction templates (`{{targetTokens}}`, `{{targetWords}}`, `{{personaName}}`, `{{startTurn}}`, `{{endTurn}}`; `halve` adds `{{nextLevel}}`, `{{segmentIds}}`, `{{count}}`). |
 | `enableInSubagents` | `boolean` | `false` | Allow activation in subagent sessions (`ctx.agent.kind !== "main"`). |
+| `profileReadOnly` | `boolean` | `false` | Allow `autobio_profile` reads while refusing `autobio_profile` writes (used by forked sessions inheriting a parent's Core Identity Profile; cleared by `/autobio attach`, `/autobio migrate`, or `/autobio detach`). |
 
 ### Suppressed host settings
 
@@ -286,4 +287,4 @@ Options:
 | `--report <path>` | *(none)* | Write the JSON audit report to `<path>`. |
 | `--keep-tmp` | `false` | Keep the scratch directory after a passing run (failing runs always keep it). |
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the full internal architecture and `omp` 19.4.1 hook grounding.
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the full internal architecture and `omp` 19.4.2 hook grounding.

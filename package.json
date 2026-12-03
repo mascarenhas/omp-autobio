@@ -1,6 +1,6 @@
 {
   "name": "omp-autobio",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "private": false,
   "type": "module",
   "description": "Autobiographical context compression extension for oh-my-pi (omp): pinned head, same-model folded middle without hindsight bias, verbatim recent tail, and lossless raw history retrieval with parallel scouts.",
@@ -31,6 +31,7 @@
     "test:e2e": "bun test/e2e/run.ts",
     "test:all": "bun run typecheck && bun run test && bun run test:e2e",
     "test:paid": "bun test/e2e/paid-deepseek.ts --paid",
+    "test:paid:pins": "bun test/e2e/paid-pins-merge.ts --paid",
     "bump-omp": "bun scripts/bump-omp.ts"
   }
 }

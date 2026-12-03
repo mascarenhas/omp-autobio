@@ -19,6 +19,7 @@ import { compileContextView } from "./align.ts";
 import {
 	buildActiveBranchSnapshot,
 	type CompiledContextMeasurement,
+	computeNonFoldableTokens,
 	countTokensExact,
 	type FixedOverheadBreakdown,
 	type HeadAnchorStatus,
@@ -37,13 +38,16 @@ import {
 } from "./config.ts";
 import {
 	AUTOBIO_NUDGE_CUSTOM_TYPE,
+	AUTOBIO_PIN_CUSTOM_TYPE,
 	AUTOBIO_RESUME_CUSTOM_TYPE,
 	CONFIG_ENTRY_TYPE,
 	EXTENSION_NAME,
 	STATE_ENTRY_TYPE,
+	SUMMARIZE_RANGE_EVENT,
 	SUPPORTED_HOST,
 } from "./env.ts";
 import { type CompleteFn, type FoldContextDeps, SingleFlightFoldController } from "./fold.ts";
+import { runRangeSummary } from "./merge.ts";
 import { loadAgentProfile, renderAutobioHeadBlock, resolveAgentDir, resolveAgentProfileRef } from "./profile.ts";
 import {
 	applySessionSuppression,
@@ -64,10 +68,15 @@ import type {
 	LoadedAgentProfile,
 	PartitionPlan,
 	RuntimeStatusSnapshot,
+	SummarizeRangeEventPayload,
+	SummarizeRangeOptions,
+	SummarizeRangeResult,
 	SuppressionTelemetry,
 	TransportSupport,
 } from "./types.ts";
 
+export { AUTOBIO_PIN_CUSTOM_TYPE, SUMMARIZE_RANGE_EVENT, runRangeSummary };
+export type { SummarizeRangeEventPayload, SummarizeRangeOptions, SummarizeRangeResult };
 /** Seams for tests; production uses the host's scoped settings, `process.env` and pi-ai. */
 export interface AutobioDeps {
 	/** Side-inference completion for folds and scouts (default: pi-ai `completeSimple`). */
@@ -123,11 +132,35 @@ const OPAQUE_TOOL_SCHEMA_TOKENS = 150;
  * (signed or encrypted reasoning, native replay payloads) a tool loop is tied to the prefix it began under.
  */
 const UNBOUND_REASONING_APIS: Record<string, true> = { "openai-completions": true };
+const HEAD_BLOCK_PREFIX = "# Autobiographical Context (omp-autobio)";
+
+function isAutobioHeadBlock(block: string): boolean {
+	return block.startsWith(HEAD_BLOCK_PREFIX);
+}
 
 /**
- * Whether the tool loop still open at the end of `messages` can be sent behind a rewritten prefix:
- * the model does not bind reasoning to its prefix, and every reply since the last user message
- * came from an API that carries none.
+ * Inserts or replaces the Autobio Head block in-place so forked sessions inheriting a parent's
+ * `systemPrompt` verbatim keep exact block order and byte-identical KV cache prefixes without
+ * duplicating the Head block.
+ */
+function mergeHeadIntoSystemPrompt(
+	systemPrompt: readonly string[],
+	headBlock: string,
+): { systemPrompt: string[]; changed: boolean } {
+	const idx = systemPrompt.findIndex(isAutobioHeadBlock);
+	if (idx < 0) return { systemPrompt: [...systemPrompt, headBlock], changed: true };
+	let changed = systemPrompt[idx] !== headBlock;
+	const next: string[] = [];
+	for (let i = 0; i < systemPrompt.length; i++) {
+		const part = systemPrompt[i]!;
+		if (i === idx) next.push(headBlock);
+		else if (isAutobioHeadBlock(part)) changed = true;
+		else next.push(part);
+	}
+	return { systemPrompt: next, changed };
+}
+
+/**
  */
 function openLoopSurvivesPrefixChange(messages: readonly AgentMessage[], model: Model | undefined): boolean {
 	if (!model || model.thinking?.prefixBinding === true || !Object.hasOwn(UNBOUND_REASONING_APIS, model.api)) return false;
@@ -208,6 +241,9 @@ export class AutobioRuntime {
 	#snapshotCache:
 		| { sessionId: string; leafId: string | null; model: Model | undefined; pruneMark: number; retainedBudget: number | undefined; snapshot: ActiveBranchSnapshot }
 		| undefined;
+	#unsubscribeEvents: (() => void) | undefined;
+	readonly #activeRangeSummaries = new Set<AbortController>();
+	readonly #denseSingleSegments = new Set<string>();
 	readonly #warned = new Set<string>();
 
 	constructor(pi: ExtensionAPI, deps: AutobioDeps = {}) {
@@ -233,7 +269,9 @@ export class AutobioRuntime {
 
 	/** Side inference running or waiting to activate must not outlive the host's secret policy turning on. */
 	#enforceSecretsPolicy(): void {
-		if ((this.fold.inFlight || this.fold.hasStaged) && this.secretsEnabled()) this.fold.invalidate();
+		if (!this.secretsEnabled()) return;
+		if (this.fold.inFlight || this.fold.hasStaged) this.fold.invalidate();
+		this.#abortRangeSummaries();
 	}
 
 	/** Records the operator's `/autobio migrate --overwrite` for the unparseable file at `path` while it has `contentHash`. */
@@ -282,7 +320,15 @@ export class AutobioRuntime {
 						anchorFixedOverhead: new Map(this.#anchorFixedOverhead),
 					}
 				: undefined;
-		const entry: AutobioSessionConfigEntry = { ...this.#sessionEntry, ...patch, version: 1 };
+		const mergedOverrides = patch.overrides
+			? { ...this.#sessionEntry?.overrides, ...patch.overrides }
+			: this.#sessionEntry?.overrides;
+		const entry: AutobioSessionConfigEntry = {
+			...this.#sessionEntry,
+			...patch,
+			...(mergedOverrides !== undefined ? { overrides: mergedOverrides } : {}),
+			version: 1,
+		};
 		this.pi.appendEntry(CONFIG_ENTRY_TYPE, entry);
 		await this.rehydrate(ctx);
 		if (preserveRun && this.active) {
@@ -294,8 +340,14 @@ export class AutobioRuntime {
 		}
 	}
 
+	#abortRangeSummaries(): void {
+		for (const ac of this.#activeRangeSummaries) ac.abort();
+		this.#activeRangeSummaries.clear();
+	}
+
 	/** Carries the session's enablement and profile binding across `/clear`, which fences older entries. */
 	async onSessionClear(ctx: ExtensionContext): Promise<void> {
+		this.#abortRangeSummaries();
 		const carried = this.#sessionEntry;
 		this.#snapshotCache = undefined;
 		if (carried && !this.snapshot(ctx).sessionConfigEntry) this.pi.appendEntry(CONFIG_ENTRY_TYPE, carried);
@@ -305,6 +357,7 @@ export class AutobioRuntime {
 	#reconfigure(ctx: ExtensionContext): void {
 		this.#generation++;
 		this.fold.invalidate();
+		this.#abortRangeSummaries();
 		this.#snapshotCache = undefined;
 		this.#fixedOverheadCache = undefined;
 		this.#wireToolCache = undefined;
@@ -322,6 +375,7 @@ export class AutobioRuntime {
 		this.#overwriteGrant = undefined;
 		this.#autoRetryNotBefore = 0;
 		this.#autoHalveExhaustedKey = undefined;
+		this.#denseSingleSegments.clear();
 		this.unfitReason = undefined;
 		this.lastError = undefined;
 		this.#configured = true;
@@ -606,11 +660,8 @@ export class AutobioRuntime {
 		const system = ctx.getSystemPrompt();
 		if (!this.active) return this.#fixedOverhead(system, ctx.model);
 		const head = this.#headLockedToRun() ? this.#appliedHead! : this.#headBlock(ctx).block;
-		// Strip any stale Autobio Head block (e.g. after a profile edit before the next prompt) so two Heads are never counted.
-		const base = system.filter(
-			block => block !== this.#appliedHead && !block.startsWith("# Autobiographical Context (omp-autobio)"),
-		);
-		return this.#fixedOverhead([...base, head], ctx.model);
+		// Replace any stale Autobio Head block in-place (preserving block order) so two Heads are never counted.
+		return this.#fixedOverhead(mergeHeadIntoSystemPrompt(system, head).systemPrompt, ctx.model);
 	}
 
 	#preparedMatchesSnapshot(
@@ -637,7 +688,7 @@ export class AutobioRuntime {
 		if (!(windowTokens > 0) && this.config.budgetTokens === undefined) return undefined;
 		const fixedOverhead = this.#resolveFixedOverhead(ctx);
 		const snapshot = this.snapshot(ctx);
-		const budgets = computeEffectiveBudgets(this.config, windowTokens, fixedOverhead.total);
+		const budgets = computeEffectiveBudgets(this.config, windowTokens, fixedOverhead.total, computeNonFoldableTokens(snapshot));
 		const plan = partitionBranchForFold(snapshot, budgets, snapshot.state, model);
 		const headLockedToRun = this.#headLockedToRun();
 		const liveHead = headLockedToRun ? undefined : this.#headBlock(ctx);
@@ -691,6 +742,7 @@ export class AutobioRuntime {
 						loaded: profile !== undefined,
 						tokens: profileTokens,
 						pendingCreation: profile === undefined,
+						...(this.config.profileReadOnly ? { readOnly: true } : {}),
 					}
 				: undefined,
 			modelId: ctx.model ? formatModelKey(ctx.model) : undefined,
@@ -703,11 +755,15 @@ export class AutobioRuntime {
 			budgets: measured?.budgets,
 			headTokens: fixed + Math.max(0, (measured?.plan.headTokens ?? 0) - (measured?.contextMeasurement.scrubbedHeadTokens ?? 0)),
 			compactionSummaryTokens: measured?.snapshot.compactionSummaryTokens ?? 0,
+			pinnedTokens: Math.max(0, (measured?.plan.pinnedTokens ?? 0) - (measured?.contextMeasurement.scrubbedPinnedTokens ?? 0)),
+			pinnedCount: measured?.plan.pinnedTurns.length ?? 0,
 			middleTokens: measured?.plan.middleSegmentTokens ?? 0,
 			unfoldedMiddleTokens: measured?.plan.unfoldedMiddleTokens ?? 0,
+			retainedVerbatimTokens: measured?.plan.retainedVerbatimTokens ?? 0,
 			tailTokens: measured?.plan.tailTokens ?? 0,
 			scrubbedPreChangeTokens: measured?.contextMeasurement.scrubbedPreChangeTokens ?? 0,
 			scrubbedHeadTokens: measured?.contextMeasurement.scrubbedHeadTokens ?? 0,
+			scrubbedPinnedTokens: measured?.contextMeasurement.scrubbedPinnedTokens ?? 0,
 			scrubbedVerbatimTokens: measured?.contextMeasurement.scrubbedVerbatimTokens ?? 0,
 			compiledTokens: measured?.compiledTokens ?? 0,
 			localCompiledTokens: measured?.localCompiledTokens ?? 0,
@@ -732,6 +788,9 @@ export class AutobioRuntime {
 		const live = this.snapshot(ctx).state;
 		this.#generation++;
 		this.fold.invalidate();
+		this.#abortRangeSummaries();
+		this.#denseSingleSegments.clear();
+		this.#autoHalveExhaustedKey = undefined;
 		this.unfitReason = undefined;
 		this.lastError = undefined;
 		this.appendState({
@@ -761,6 +820,7 @@ export class AutobioRuntime {
 		});
 		if (!staged) return false;
 		this.appendState(staged.state);
+		for (const key of staged.denseSingleSegments ?? []) this.#denseSingleSegments.add(key);
 		return true;
 	}
 
@@ -780,6 +840,7 @@ export class AutobioRuntime {
 			note: options.note,
 			tailTokens: options.tailTokens,
 			personaName: this.config.personaName ?? this.profileRef?.name,
+			exhaustedSingleSegments: this.#denseSingleSegments,
 			now: this.deps.now,
 		};
 	}
@@ -874,6 +935,42 @@ export class AutobioRuntime {
 		return { result, deferred };
 	}
 
+	/**
+	 * Read-only autobiographical summary of `[fromEntryId..toEntryId]` (default: latest `autobio-pin`
+	 * to leaf, or full active branch) compressed to `options.budgetTokens` by the active session model.
+	 * Never mutates fold state or transcript; safe for non-destructive fork merges.
+	 */
+	async summarizeRange(ctx: ExtensionContext, options: SummarizeRangeOptions): Promise<SummarizeRangeResult> {
+		if (options.signal?.aborted) return { status: "aborted", reason: "range summary aborted" };
+		const refusal = this.enter(ctx);
+		if (refusal) return { status: "blocked", reason: refusal };
+		const measured = this.measure(ctx);
+		if (!measured) return { status: "blocked", reason: "no active model or context window" };
+		const ac = new AbortController();
+		const onCallerAbort = (): void => ac.abort();
+		options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+		this.#activeRangeSummaries.add(ac);
+		try {
+			return await runRangeSummary({
+				sessionId: ctx.sessionManager.getSessionId(),
+				sessionGeneration: this.#generation,
+				getSessionGeneration: () => this.#generation,
+				getModel: () => ctx.model,
+				getSnapshot: () => this.snapshot(ctx),
+				config: this.config,
+				budgets: measured.budgets,
+				isSecretsEnabled: () => this.secretsEnabled(),
+				getApiKeyResolver: (model, sessionId) => ctx.modelRegistry.resolver(model, sessionId),
+				options: { ...options, signal: ac.signal },
+				completeFn: this.deps.complete,
+				personaName: options.personaName ?? this.config.personaName ?? this.profileRef?.name,
+			});
+		} finally {
+			this.#activeRangeSummaries.delete(ac);
+			options.signal?.removeEventListener("abort", onCallerAbort);
+		}
+	}
+
 	#maybeAutoFold(ctx: ExtensionContext): void {
 		if (!this.active || this.fold.inFlight || this.fold.hasStaged || this.secretsEnabled()) return;
 		const now = (this.deps.now ?? Date.now)();
@@ -906,7 +1003,7 @@ export class AutobioRuntime {
 			if (result.status === "aborted" && this.fold.inFlight) return;
 			this.#recordFoldOutcome(result);
 			if (result.status === "folded") this.#autoHalveExhaustedKey = undefined;
-			else if (halveOnlyKey !== undefined && (result.status === "noop" || result.status === "unfit")) {
+			else if (halveOnlyKey !== undefined && (result.status === "unfit" || (result.status === "noop" && !result.deferred))) {
 				this.#autoHalveExhaustedKey = halveOnlyKey;
 			}
 			if (result.status === "error") this.#autoRetryNotBefore = (this.deps.now ?? Date.now)() + AUTO_FOLD_RETRY_MS;
@@ -939,11 +1036,26 @@ export class AutobioRuntime {
 		pi.on("session_clear", (_event, ctx) => this.onSessionClear(ctx));
 
 		pi.on("session_shutdown", async (_event, ctx) => {
+			this.#unsubscribeEvents?.();
+			this.#unsubscribeEvents = undefined;
+			this.#abortRangeSummaries();
 			await this.#awaitFold(SHUTDOWN_FOLD_WAIT_MS);
 			if (this.active) this.publishStaged(ctx);
 			this.fold.invalidate();
 			this.#suppression?.restore();
 			this.#suppression = undefined;
+		});
+
+		this.#unsubscribeEvents = pi.events?.on(SUMMARIZE_RANGE_EVENT, data => {
+			if (!isRecord(data) || data.version !== 1 || typeof data.respond !== "function") return;
+			const payload = data as unknown as SummarizeRangeEventPayload;
+			const ctx = this.#ctx;
+			if (!ctx) {
+				payload.respond(Promise.resolve({ status: "blocked", reason: "omp-autobio session has not started" }));
+				return;
+			}
+			if (typeof payload.sessionId === "string" && payload.sessionId !== ctx.sessionManager.getSessionId()) return;
+			payload.respond(this.summarizeRange(ctx, (payload.options ?? {}) as SummarizeRangeOptions));
 		});
 
 		pi.on("before_agent_start", async (event, ctx) => {
@@ -952,7 +1064,8 @@ export class AutobioRuntime {
 			const inactive = this.enter(ctx);
 			if (this.#loopOpen && this.#appliedHead !== undefined && !inactive) {
 				// A queued batch dequeued mid tool loop: the open loop keeps the prefix it was generated against.
-				return { systemPrompt: [...event.systemPrompt, this.#appliedHead] };
+				const merged = mergeHeadIntoSystemPrompt(event.systemPrompt, this.#appliedHead);
+				return merged.changed ? { systemPrompt: merged.systemPrompt } : undefined;
 			}
 			await this.syncTools();
 			if (inactive) {
@@ -962,6 +1075,10 @@ export class AutobioRuntime {
 				const state = this.snapshot(ctx).state;
 				if (state.lastSystemPromptDigest) {
 					this.appendState({ ...state, lastSystemPromptDigest: null, lastHeadTokens: null, lastHeadModelKey: null });
+				}
+				// If an inherited systemPrompt still carried an Autobio Head block (e.g. a fork later disabled), strip it.
+				if (event.systemPrompt.some(isAutobioHeadBlock)) {
+					return { systemPrompt: event.systemPrompt.filter(block => !isAutobioHeadBlock(block)) };
 				}
 				return;
 			}
@@ -992,11 +1109,11 @@ export class AutobioRuntime {
 					lastHeadModelKey: liveHeadModelKey,
 				});
 			}
-			const systemPrompt = [...event.systemPrompt, head.block];
+			const merged = mergeHeadIntoSystemPrompt(event.systemPrompt, head.block);
 			this.#appliedHead = head.block;
 			this.#runLockedToAppliedHead = true;
 			this.refreshWidget(ctx);
-			return { systemPrompt };
+			return merged.changed ? { systemPrompt: merged.systemPrompt } : undefined;
 		});
 
 		pi.on("agent_start", () => {

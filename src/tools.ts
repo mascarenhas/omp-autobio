@@ -147,22 +147,37 @@ async function profileOp(runtime: AutobioRuntime, ctx: ExtensionContext, p: Prof
 		}
 		replaceableHash = authorized;
 	}
+	const readOnly = runtime.config.profileReadOnly;
 	if (p.action === "read") {
 		if (replaceableHash) {
 			return ok(
 				`The file at ${ref.path} is not a valid agent profile; its content is not shown. The operator authorized replacing it: write with expectedHash ${replaceableHash}.`,
-				{ name: ref.name, path: ref.path, malformed: true, contentHash: replaceableHash },
+				{ name: ref.name, path: ref.path, malformed: true, contentHash: replaceableHash, readOnly },
 			);
 		}
 		if (!existing) {
 			return ok(
-				`Profile "${ref.name}" is bound to ${ref.path} but has not been written yet. Create it with action "write" and no expectedHash.`,
-				{ name: ref.name, path: ref.path, exists: false },
+				`Profile "${ref.name}" is bound to ${ref.path} but has not been written yet.${readOnly ? " This session's profile is read-only." : ' Create it with action "write" and no expectedHash.'}`,
+				{ name: ref.name, path: ref.path, exists: false, readOnly },
 			);
 		}
+		const readOnlyLine = readOnly ? "\nreadOnly: true (inherited; writes are disabled in this session)" : "";
 		return ok(
-			`name: ${existing.name}\npath: ${existing.path}\ncontentHash: ${existing.contentHash}\ndescription: ${existing.description}\ntokens: ~${existing.estimatedTokens}\n\n${existing.body}`,
-			{ name: existing.name, path: existing.path, exists: true, contentHash: existing.contentHash, tokens: existing.estimatedTokens },
+			`name: ${existing.name}\npath: ${existing.path}\ncontentHash: ${existing.contentHash}\ndescription: ${existing.description}\ntokens: ~${existing.estimatedTokens}${readOnlyLine}\n\n${existing.body}`,
+			{
+				name: existing.name,
+				path: existing.path,
+				exists: true,
+				contentHash: existing.contentHash,
+				tokens: existing.estimatedTokens,
+				readOnly,
+			},
+		);
+	}
+	if (readOnly) {
+		return fail(
+			`Core identity profile "${ref.name}" is read-only in this session (inherited from a parent session). Writes are disabled to protect the parent's identity file; use /autobio attach or /autobio detach to switch profiles.`,
+			{ name: ref.name, path: ref.path, readOnly: true },
 		);
 	}
 	const body = p.body?.trim();

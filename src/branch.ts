@@ -7,7 +7,7 @@ import {
 	buildSessionContext,
 	getReadableCompactionEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { AUTOBIO_NUDGE_CUSTOM_TYPE, AUTOBIO_RESUME_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "./env.ts";
+import { AUTOBIO_NUDGE_CUSTOM_TYPE, AUTOBIO_PIN_CUSTOM_TYPE, AUTOBIO_RESUME_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "./env.ts";
 
 type SessionEntry = Parameters<typeof buildSessionContext>[0][number];
 
@@ -263,10 +263,15 @@ function entryTime(entry: BranchEntryLike): number {
 }
 
 /** The model-visible message an entry replays as, shaped like the host rebuilds it; undefined when it replays as none. */
+/** Whether a branch record is a pinned fold-barrier marker (`custom_message` with `customType: "autobio-pin"`). */
+export function isPinnedRecord(record: Pick<BranchMessageRecord, "entryType" | "customType">): boolean {
+	return record.entryType === "custom_message" && record.customType === AUTOBIO_PIN_CUSTOM_TYPE;
+}
+
 function entryMessage(
 	entry: BranchEntryLike,
 	next: BranchEntryLike | undefined,
-): Pick<BranchMessageRecord, "entryType" | "role" | "customType" | "message" | "timestamp"> | undefined {
+): Pick<BranchMessageRecord, "entryType" | "role" | "customType" | "pinLabel" | "message" | "timestamp"> | undefined {
 	const fields = entry as unknown as Record<string, unknown>;
 	if (entry.type === "message") {
 		const message = fields.message;
@@ -285,10 +290,16 @@ function entryMessage(
 		if (fields.excludeFromContext === true || Object.hasOwn(HOST_HIDDEN_CUSTOM_TYPES, customType)) return undefined;
 		if (typeof fields.content !== "string" && !Array.isArray(fields.content)) return undefined;
 		const timestamp = entryTime(entry);
+		const details = isRecord(fields.details) ? fields.details : undefined;
+		const pinLabel =
+			customType === AUTOBIO_PIN_CUSTOM_TYPE && typeof details?.label === "string" && details.label.trim()
+				? details.label.trim()
+				: undefined;
 		return {
 			entryType: "custom_message",
 			role: "custom",
 			customType,
+			...(pinLabel ? { pinLabel } : {}),
 			message: {
 				role: "custom",
 				customType,
@@ -413,11 +424,27 @@ export function isValidAutobioState(
 		if (headEnd === undefined || splitsTurn(headEnd, false)) return false;
 		previous = headEnd;
 	}
+	let pinCursor = 0;
+	const overlapsPinnedTurn = (start: number, end: number): boolean => {
+		if (!turns) return false;
+		while (pinCursor < turns.length && (entryIndexById.get(turns[pinCursor]!.endEntryId) ?? -1) < start) {
+			pinCursor++;
+		}
+		for (let k = pinCursor; k < turns.length; k++) {
+			const turn = turns[k]!;
+			const tStart = entryIndexById.get(turn.startEntryId) ?? -1;
+			if (tStart > end) break;
+			if (turn.pinned) return true;
+		}
+		return false;
+	};
+
 	for (const segment of state.segments) {
 		const start = entryIndexById.get(segment.startEntryId);
 		const end = entryIndexById.get(segment.endEntryId);
 		if (start === undefined || end === undefined || start <= previous || end < start) return false;
 		if (splitsTurn(start, true) || splitsTurn(end, false)) return false;
+		if (overlapsPinnedTurn(start, end)) return false;
 		previous = end;
 	}
 	return true;
@@ -523,9 +550,15 @@ function groupTurnUnits(records: readonly BranchMessageRecord[]): TurnUnit[] {
 		const last = current[current.length - 1]!;
 		const toolsUsed: string[] = [];
 		let estimatedTokens = 0;
+		let pinned = false;
+		let pinLabel: string | undefined;
 		for (const record of current) {
 			estimatedTokens += record.estimatedTokens;
 			for (const tool of record.toolsUsed) if (!toolsUsed.includes(tool)) toolsUsed.push(tool);
+			if (isPinnedRecord(record)) {
+				pinned = true;
+				if (!pinLabel && record.pinLabel) pinLabel = record.pinLabel;
+			}
 		}
 		turns.push({
 			turn: turns.length + 1,
@@ -536,6 +569,8 @@ function groupTurnUnits(records: readonly BranchMessageRecord[]): TurnUnit[] {
 			endTimestamp: last.timestamp,
 			estimatedTokens,
 			toolsUsed,
+			...(pinned ? { pinned: true } : {}),
+			...(pinLabel ? { pinLabel } : {}),
 			entries: current,
 		});
 		current = [];
@@ -545,6 +580,18 @@ function groupTurnUnits(records: readonly BranchMessageRecord[]): TurnUnit[] {
 
 	for (const record of records) {
 		const message = record.message as Record<string, unknown>;
+		if (isPinnedRecord(record)) {
+			// A pinned fold-barrier marker stands alone as its own 1-entry TurnUnit whenever no tool call
+			// is mid-flight, so subsequent turns fold freely without inheriting the pin's immutability.
+			if (pendingToolCalls.size === 0) {
+				flush();
+				current.push(record);
+				flush();
+				continue;
+			}
+			current.push(record);
+			continue;
+		}
 		if (record.role === "assistant") {
 			hasReply = true;
 			if (Array.isArray(message.content)) {
@@ -701,17 +748,22 @@ export function partitionBranchForFold(
 	const lockedHeadEndIndex = state.headEndEntryId === null ? -1 : indexOf(state.headEndEntryId);
 	const coveredEndIndex = Math.max(foldedEndIndex, lockedHeadEndIndex);
 
-	// First turn not yet covered by the locked Head or a segment.
+	// First turn after both the locked Head and the newest existing segment.
 	let firstFree = 0;
 	while (firstFree < turns.length && indexOf(turns[firstFree]!.endEntryId) <= coveredEndIndex) firstFree++;
 
+	// Collect the verbatim Tail walking backward from the end, skipping pinned barriers so pins stay in
+	// `pinnedTurns` rather than eating Tail budget or trapping pre-pin turns in the Tail forever.
 	let tailStart = turns.length;
 	let tailTokens = 0;
-	while (tailStart > firstFree) {
-		const candidate = turns[tailStart - 1]!;
-		if (tailStart < turns.length && tailTokens + candidate.estimatedTokens > budgets.tailTargetTokens) break;
+	let tailCount = 0;
+	for (let i = turns.length - 1; i >= firstFree; i--) {
+		const candidate = turns[i]!;
+		if (candidate.pinned) continue;
+		if (tailCount > 0 && tailTokens + candidate.estimatedTokens > budgets.tailTargetTokens) break;
 		tailTokens += candidate.estimatedTokens;
-		tailStart--;
+		tailCount++;
+		tailStart = i;
 	}
 
 	let headEndEntryId = state.headEndEntryId;
@@ -720,35 +772,124 @@ export function partitionBranchForFold(
 		while (headCount < turns.length && indexOf(turns[headCount]!.endEntryId) <= lockedHeadEndIndex) headCount++;
 	} else if (state.segments.length === 0 && budgets.headConvTargetTokens > 0) {
 		let tokens = 0;
-		while (headCount < tailStart && tokens + turns[headCount]!.estimatedTokens <= budgets.headConvTargetTokens) {
+		while (
+			headCount < tailStart &&
+			!turns[headCount]!.pinned &&
+			tokens + turns[headCount]!.estimatedTokens <= budgets.headConvTargetTokens
+		) {
 			tokens += turns[headCount]!.estimatedTokens;
 			headCount++;
 		}
 		if (headCount > 0) headEndEntryId = turns[headCount - 1]!.endEntryId;
 	}
 
+	const coveredBySegment = new Set<number>();
+	let segCursor = 0;
+	for (let i = headCount; i < turns.length && segCursor < state.segments.length; i++) {
+		const tStart = indexOf(turns[i]!.startEntryId);
+		const tEnd = indexOf(turns[i]!.endEntryId);
+		while (segCursor < state.segments.length && indexOf(state.segments[segCursor]!.endEntryId) < tStart) {
+			segCursor++;
+		}
+		const seg = state.segments[segCursor];
+		if (!seg) break;
+		const sStart = indexOf(seg.startEntryId);
+		const sEnd = indexOf(seg.endEntryId);
+		if (tStart >= sStart && tEnd <= sEnd) coveredBySegment.add(i);
+	}
+
 	const headTurns = turns.slice(0, headCount);
-	const unfoldedMiddleTurns = turns.slice(Math.max(firstFree, headCount), tailStart);
-	const tailTurns = turns.slice(tailStart);
+	const pinnedTurns: TurnUnit[] = [];
+	const retainedVerbatimTurns: TurnUnit[] = [];
+	const unfoldedMiddleRuns: TurnUnit[][] = [];
+	let activeRun: TurnUnit[] = [];
+	const flushRun = (): void => {
+		if (activeRun.length > 0) {
+			unfoldedMiddleRuns.push(activeRun);
+			activeRun = [];
+		}
+	};
+	const tailTurns: TurnUnit[] = [];
+	const foldableStart = Math.max(firstFree, headCount);
+	for (let i = headCount; i < turns.length; i++) {
+		if (coveredBySegment.has(i)) continue;
+		const turn = turns[i]!;
+		if (turn.pinned) {
+			flushRun();
+			pinnedTurns.push(turn);
+			continue;
+		}
+		if (i >= tailStart) {
+			flushRun();
+			tailTurns.push(turn);
+		} else if (i >= foldableStart) {
+			activeRun.push(turn);
+		} else {
+			retainedVerbatimTurns.push(turn);
+		}
+	}
+	flushRun();
+
+	const unfoldedMiddleTurns = unfoldedMiddleRuns.flat();
 	const sumTokens = (units: readonly TurnUnit[]) => units.reduce((sum, unit) => sum + unit.estimatedTokens, 0);
 	const headTokens = sumTokens(headTurns);
 	const middleSegmentTokens = state.segments.reduce(
 		(sum, segment) => sum + (model ? estimateMemorySegmentTokens(segment, model) : segment.summaryTokens),
 		0,
 	);
+	const pinnedTokens = sumTokens(pinnedTurns);
+	const retainedVerbatimTokens = sumTokens(retainedVerbatimTurns);
 	const unfoldedMiddleTokens = sumTokens(unfoldedMiddleTurns);
 	return {
 		headTurns,
 		headEndEntryId,
 		existingSegments: state.segments,
+		pinnedTurns,
+		unfoldedMiddleRuns,
 		unfoldedMiddleTurns,
+		retainedVerbatimTurns,
 		tailTurns,
 		headTokens,
 		middleSegmentTokens,
+		pinnedTokens,
+		retainedVerbatimTokens,
 		unfoldedMiddleTokens,
 		tailTokens,
-		totalMessageTokens: headTokens + middleSegmentTokens + unfoldedMiddleTokens + tailTokens,
+		totalMessageTokens:
+			headTokens + middleSegmentTokens + pinnedTokens + retainedVerbatimTokens + unfoldedMiddleTokens + tailTokens,
 	};
+}
+
+/**
+ * Total tokens occupied by non-foldable turns after the locked Head: pinned fold barriers plus any
+ * tiny pre-pin verbatim gaps already skipped behind a later folded segment. Reserved alongside Head
+ * overhead in `computeEffectiveBudgets` so repeated gaps cannot silently overflow the fold target.
+ */
+export function computeNonFoldableTokens(snapshot: ActiveBranchSnapshot, state: AutobioStateV1 = snapshot.state): number {
+	const { turns, entryIndexById } = snapshot;
+	const indexOf = (entryId: string) => entryIndexById.get(entryId) ?? -1;
+	const lockedHeadEndIndex = state.headEndEntryId === null ? -1 : indexOf(state.headEndEntryId);
+	const lastSegment = state.segments[state.segments.length - 1];
+	const foldedEndIndex = lastSegment ? indexOf(lastSegment.endEntryId) : -1;
+	let total = 0;
+	let segCursor = 0;
+	for (const turn of turns) {
+		const tStart = indexOf(turn.startEntryId);
+		const tEnd = indexOf(turn.endEntryId);
+		if (lockedHeadEndIndex >= 0 && tEnd <= lockedHeadEndIndex) continue;
+		if (turn.pinned) {
+			total += turn.estimatedTokens;
+			continue;
+		}
+		if (foldedEndIndex < 0 || tEnd > foldedEndIndex) continue;
+		while (segCursor < state.segments.length && indexOf(state.segments[segCursor]!.endEntryId) < tStart) {
+			segCursor++;
+		}
+		const seg = state.segments[segCursor];
+		const covered = seg !== undefined && tStart >= indexOf(seg.startEntryId) && tEnd <= indexOf(seg.endEntryId);
+		if (!covered) total += turn.estimatedTokens;
+	}
+	return total;
 }
 
 export interface FixedOverheadBreakdown {
@@ -768,11 +909,13 @@ export interface CompiledContextMeasurement {
 	providerAnchoredTokens?: number;
 	/** Entry ID of the anchoring assistant message, when anchored. */
 	anchorEntryId?: string;
-	/** Total local tokens removed by pre-change reasoning scrubbing across locked Head + verbatim turns. */
+	/** Total local tokens removed by pre-change reasoning scrubbing across locked Head + pinned + verbatim turns. */
 	scrubbedPreChangeTokens: number;
 	/** Portion removed from locked Head opening turns (`branchIndex <= headEndIdx`). */
 	scrubbedHeadTokens: number;
-	/** Portion removed from unfolded Middle / Tail verbatim turns (`branchIndex > headEndIdx`). */
+	/** Portion removed from pinned turns after locked Head (e.g. an assistant inside a mid-exchange pinned turn). */
+	scrubbedPinnedTokens: number;
+	/** Portion removed from unfolded Middle / Tail / retained verbatim turns. */
 	scrubbedVerbatimTokens: number;
 }
 
@@ -1125,8 +1268,14 @@ export function measureCompiledContext(
 			? projectPreChangeAssistants(records, folded, effectivePrefixCommitIdx, foldCommitIdx, headEndIdx, Number.POSITIVE_INFINITY, model)
 			: alreadyKept;
 
+	const pinnedBranchIndices = new Set<number>();
+	for (const pinTurn of plan.pinnedTurns) {
+		for (const entry of pinTurn.entries) pinnedBranchIndices.add(entry.branchIndex);
+	}
+
 	let scrubbedPreChangeTokens = 0;
 	let scrubbedHeadTokens = 0;
+	let scrubbedPinnedTokens = 0;
 	let firstNewlyScrubbedIdx = -1;
 	for (let i = 0; i < records.length; i++) {
 		const record = records[i]!;
@@ -1141,9 +1290,10 @@ export function measureCompiledContext(
 			const removed = record.estimatedTokens - projectedTokens;
 			scrubbedPreChangeTokens += removed;
 			if (displayHeadEndIdx >= 0 && record.branchIndex <= displayHeadEndIdx) scrubbedHeadTokens += removed;
+			else if (pinnedBranchIndices.has(record.branchIndex)) scrubbedPinnedTokens += removed;
 		}
 	}
-	const scrubbedVerbatimTokens = scrubbedPreChangeTokens - scrubbedHeadTokens;
+	const scrubbedVerbatimTokens = scrubbedPreChangeTokens - scrubbedHeadTokens - scrubbedPinnedTokens;
 	const localCompiledTokens = Math.max(
 		0,
 		fixedOverhead.total + snapshot.compactionSummaryTokens + plan.totalMessageTokens - scrubbedPreChangeTokens,
@@ -1163,6 +1313,7 @@ export function measureCompiledContext(
 			tokenSource: "tokenizer",
 			scrubbedPreChangeTokens,
 			scrubbedHeadTokens,
+			scrubbedPinnedTokens,
 			scrubbedVerbatimTokens,
 		};
 	}
@@ -1302,6 +1453,7 @@ export function measureCompiledContext(
 			anchorEntryId: record.entryId,
 			scrubbedPreChangeTokens,
 			scrubbedHeadTokens,
+			scrubbedPinnedTokens,
 			scrubbedVerbatimTokens,
 		};
 	}
@@ -1312,6 +1464,7 @@ export function measureCompiledContext(
 		tokenSource: "tokenizer",
 		scrubbedPreChangeTokens,
 		scrubbedHeadTokens,
+		scrubbedPinnedTokens,
 		scrubbedVerbatimTokens,
 	};
 }

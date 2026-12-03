@@ -29,6 +29,7 @@ export const DEFAULT_PROFILE_CONFIG: Readonly<AutobioProfileConfig> = Object.fre
 	maxHalvingSteps: 3,
 	maxScouts: 4,
 	enableInSubagents: false,
+	profileReadOnly: false,
 });
 
 /** Share of the effective budget the locked Head conversation may take. */
@@ -65,6 +66,7 @@ const CONFIG_FIELDS: Record<keyof AutobioProfileConfig, FieldKind> = {
 	personaName: "string",
 	prompts: "prompts",
 	enableInSubagents: "boolean",
+	profileReadOnly: "boolean",
 };
 
 function fitsKind(kind: FieldKind, value: unknown): boolean {
@@ -289,9 +291,11 @@ export function computeEffectiveBudgets(
 	config: AutobioProfileConfig,
 	windowTokens: number,
 	fixedOverheadTokens: number,
+	nonFoldableTokens = 0,
 ): EffectiveBudgets {
 	const window = Number.isFinite(windowTokens) ? Math.max(0, Math.floor(windowTokens)) : 0;
 	const fixed = Math.max(0, Math.floor(fixedOverheadTokens));
+	const nonFoldable = Number.isFinite(nonFoldableTokens) ? Math.max(0, Math.floor(nonFoldableTokens)) : 0;
 	const configured = config.budgetTokens === undefined ? window : Math.floor(config.budgetTokens);
 	const effectiveBudget = window > 0 ? Math.min(configured, window) : configured;
 
@@ -305,7 +309,7 @@ export function computeEffectiveBudgets(
 		Math.floor(config.headConversationTokens),
 		Math.floor(effectiveBudget * HEAD_CONVERSATION_MAX_SHARE),
 	);
-	const messageAllowance = Math.max(0, targetTokens - fixed - headConvTargetTokens);
+	const messageAllowance = Math.max(0, targetTokens - fixed - headConvTargetTokens - nonFoldable);
 	const tailTargetTokens = Math.min(
 		Math.floor(config.tailTokens),
 		Math.floor(effectiveBudget * TAIL_MAX_SHARE),

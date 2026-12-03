@@ -112,13 +112,28 @@ export interface TimelineOptions {
 }
 
 function describeTurns(turns: TurnUnit[]): string {
-	const first = turns[0];
-	const last = turns.at(-1);
-	if (!first || !last) return "none";
+	if (turns.length === 0) return "none";
+	const runs: TurnUnit[][] = [];
+	for (const turn of turns) {
+		const prevRun = runs[runs.length - 1];
+		if (prevRun && prevRun[prevRun.length - 1]!.turn + 1 === turn.turn) prevRun.push(turn);
+		else runs.push([turn]);
+	}
 	let tokens = 0;
 	for (const turn of turns) tokens += turn.estimatedTokens;
-	const span = first.turn === last.turn ? `turn ${first.turn}` : `turns ${first.turn}–${last.turn}`;
-	return `${span} (${turns.length} turn${turns.length === 1 ? "" : "s"}, ~${tokens} tok, entries ${first.startEntryId}..${last.endEntryId})`;
+	if (runs.length === 1) {
+		const first = turns[0]!;
+		const last = turns[turns.length - 1]!;
+		const span = first.turn === last.turn ? `turn ${first.turn}` : `turns ${first.turn}–${last.turn}`;
+		return `${span} (${turns.length} turn${turns.length === 1 ? "" : "s"}, ~${tokens} tok, entries ${first.startEntryId}..${last.endEntryId})`;
+	}
+	const runLabels = runs.map(run => {
+		const a = run[0]!;
+		const b = run[run.length - 1]!;
+		const span = a.turn === b.turn ? `${a.turn}` : `${a.turn}–${b.turn}`;
+		return `${span} [${a.startEntryId}..${b.endEntryId}]`;
+	});
+	return `turns ${runLabels.join(", ")} (${turns.length} turns, ~${tokens} tok)`;
 }
 
 function describeSegment(segment: FoldSegment, model?: Model): string {
@@ -158,7 +173,7 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 	if (status) {
 		const profile = status.agentProfile;
 		const profileText = profile
-			? `profile "${profile.name}" (${profile.pendingCreation ? "pending creation" : profile.loaded ? `~${profile.tokens} tok` : "not loaded"}, ${profile.path})`
+			? `profile "${profile.name}" (${profile.pendingCreation ? "pending creation" : profile.loaded ? `~${profile.tokens} tok` : "not loaded"}${profile.readOnly ? ", read-only" : ""}, ${profile.path})`
 			: "no bound profile";
 		lines.push(`System prompt + tools + core identity: ~${status.headTokens} tok · ${profileText}`);
 	}
@@ -186,6 +201,19 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 	);
 	for (const segment of state.segments) lines.push(`- ${describeSegment(segment, model)}`);
 	if (plan) {
+		const scrubbedPinnedTok = status?.scrubbedPinnedTokens ?? 0;
+		if (plan.pinnedTurns.length > 0) {
+			const postScrubPinned = Math.max(0, plan.pinnedTokens - scrubbedPinnedTok);
+			const pinScrubNote = scrubbedPinnedTok > 0 ? ` (post-scrub ~${postScrubPinned} tok, -${scrubbedPinnedTok} scrubbed)` : "";
+			lines.push("", `## Pinned markers (verbatim, fold barriers): ${plan.pinnedTurns.length} marker(s), ~${postScrubPinned} tok${pinScrubNote}`);
+			for (const pin of plan.pinnedTurns) {
+				const label = pin.pinLabel ? ` · ${pin.pinLabel}` : "";
+				lines.push(`- turn ${pin.turn}${label} · entry ${pin.startEntryId} · ~${pin.estimatedTokens} tok`);
+			}
+		}
+		if (plan.retainedVerbatimTurns.length > 0) {
+			lines.push(`Retained verbatim (too small to fold before pin): ${describeTurns(plan.retainedVerbatimTurns)}`);
+		}
 		lines.push(`Unfolded Middle (verbatim, next to fold): ${describeTurns(plan.unfoldedMiddleTurns)}`);
 		lines.push("", "## Tail (verbatim)", describeTurns(plan.tailTurns));
 	} else {
@@ -200,10 +228,18 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 		const compiled = status?.compiledTokens ?? localCompiled;
 		const percent = budgets.effectiveBudget > 0 ? Math.round((compiled / budgets.effectiveBudget) * 100) : 0;
 		const headTok = status?.headTokens ?? budgets.fixedOverheadTokens + Math.max(0, plan.headTokens - scrubbedHeadTok);
+		const scrubbedPinnedTok = status?.scrubbedPinnedTokens ?? 0;
+		const pinnedTok = status?.pinnedTokens ?? Math.max(0, plan.pinnedTokens - scrubbedPinnedTok);
 		const scrubbedVerbatimTok = status?.scrubbedVerbatimTokens ?? 0;
-		const residual = compiled - headTok - middleTokens - snapshot.compactionSummaryTokens;
-		const rawVerbatim = plan.unfoldedMiddleTokens + plan.tailTokens;
-		const staticLabel = snapshot.compactionSummaryTokens > 0 ? "Head+Compaction+Middle" : "Head+Middle";
+		const residual = compiled - headTok - pinnedTok - middleTokens - snapshot.compactionSummaryTokens;
+		const rawVerbatim = plan.unfoldedMiddleTokens + plan.tailTokens + plan.retainedVerbatimTokens;
+		const staticParts = [
+			"Head",
+			...(snapshot.compactionSummaryTokens > 0 ? ["Compaction"] : []),
+			...(pinnedTok > 0 ? ["Pinned"] : []),
+			"Middle",
+		];
+		const staticLabel = staticParts.join("+");
 		const detailSuffix =
 			status?.tokenSource === "provider-anchored"
 				? residual < 0
@@ -213,8 +249,8 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 						: ""
 				: scrubbedVerbatimTok > 0
 					? `; post-scrub verbatim ~${Math.max(0, residual)} tok (-${scrubbedVerbatimTok} scrubbed)`
-					: scrubbedHeadTok > 0
-						? `; -${scrubbedHeadTok} head reasoning tok scrubbed`
+					: scrubbedHeadTok + scrubbedPinnedTok > 0
+						? `; -${scrubbedHeadTok + scrubbedPinnedTok} pre-change reasoning tok scrubbed`
 						: "";
 		const detail =
 			status?.tokenSource === "provider-anchored"

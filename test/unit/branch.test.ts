@@ -3,6 +3,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import {
 	type BranchEntryLike,
 	buildActiveBranchSnapshot,
+	computeNonFoldableTokens,
 	countTokensExact,
 	createEmptyAutobioState,
 	estimateMessageTokens,
@@ -14,7 +15,7 @@ import {
 	partitionBranchForFold,
 } from "../../src/branch.ts";
 import { computeEffectiveBudgets, DEFAULT_PROFILE_CONFIG } from "../../src/config.ts";
-import { CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "../../src/env.ts";
+import { AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "../../src/env.ts";
 import type { AutobioStateV1, EffectiveBudgets, FoldSegment } from "../../src/types.ts";
 
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
@@ -1280,5 +1281,200 @@ describe("measureCompiledContext (provider-anchored + tokenizer accounting)", ()
 
 		// Prior turns run while Autobio was inactive ("inactive-prior") ALWAYS fail closed even with contextSnapshot.
 		expect(measureCompiledContext(snap, plan, upgradedFixed, claudeModel, { headStatus: "inactive-prior" }).tokenSource).toBe("tokenizer");
+	});
+});
+
+describe("pinned fold barriers (autobio-pin)", () => {
+	function pin(id: string, second: number, content: string, label?: string): Entry {
+		return {
+			type: "custom_message",
+			id,
+			timestamp: iso(second),
+			customType: AUTOBIO_PIN_CUSTOM_TYPE,
+			content,
+			display: true,
+			attribution: "user",
+			...(label ? { details: { label } } : {}),
+		};
+	}
+
+	test("groups autobio-pin as a standalone pinned TurnUnit without infecting neighboring turns and splits unfoldedMiddleRuns", () => {
+		const entries: Entry[] = [
+			user("u1", 1, "turn one ".repeat(60)),
+			assistant("a1", 2, [{ type: "text", text: "reply one" }]),
+			pin("p1", 3, "FORK-IDENTITY: worker alpha", "fork:alpha"),
+			user("u2", 4, "turn two ".repeat(60)),
+			assistant("a2", 5, [{ type: "text", text: "reply two" }]),
+			user("u3", 6, "turn three ".repeat(60)),
+			assistant("a3", 7, [{ type: "text", text: "reply three" }]),
+		];
+		const snap = buildActiveBranchSnapshot(entries);
+		expect(snap.turns).toHaveLength(4);
+		expect(snap.turns[0]!.pinned).toBeUndefined();
+		expect(snap.turns[1]!.pinned).toBe(true);
+		expect(snap.turns[1]!.pinLabel).toBe("fork:alpha");
+		expect(snap.turns[1]!.entryIds).toEqual(["p1"]);
+		expect(snap.turns[2]!.pinned).toBeUndefined();
+		expect(snap.turns[3]!.pinned).toBeUndefined();
+
+		const plan = partitionBranchForFold(
+			snap,
+			computeEffectiveBudgets({ ...DEFAULT_PROFILE_CONFIG, enabled: true, budgetTokens: 10_000, tailTokens: 160 }, 10_000, 1_000, snap.turns[1]!.estimatedTokens),
+		);
+		expect(plan.pinnedTurns.map(t => t.startEntryId)).toEqual(["p1"]);
+		expect(plan.pinnedTokens).toBe(snap.turns[1]!.estimatedTokens);
+		expect(plan.unfoldedMiddleRuns.map(run => run.map(t => t.startEntryId))).toEqual([["u1"], ["u2"]]);
+		expect(plan.tailTurns.map(t => t.startEntryId)).toEqual(["u3"]);
+		expect(plan.totalMessageTokens).toBe(
+			plan.headTokens + plan.middleSegmentTokens + plan.pinnedTokens + plan.retainedVerbatimTokens + plan.unfoldedMiddleTokens + plan.tailTokens,
+		);
+	});
+
+	test("isValidAutobioState rejects any segment overlapping or spanning a pinned turn", () => {
+		const entries: Entry[] = [
+			user("u1", 1, "turn one"),
+			assistant("a1", 2, [{ type: "text", text: "reply one" }]),
+			pin("p1", 3, "FORK-IDENTITY"),
+			user("u2", 4, "turn two"),
+			assistant("a2", 5, [{ type: "text", text: "reply two" }]),
+		];
+		const snap = buildActiveBranchSnapshot(entries);
+		const spanning: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 2,
+			segments: [
+				{
+					id: "L1-001",
+					level: 1,
+					startEntryId: "u1",
+					endEntryId: "a2",
+					startTurn: 1,
+					endTurn: 3,
+					startTimestamp: at(1),
+					endTimestamp: at(5),
+					rawTokens: 200,
+					summaryTokens: 50,
+					toolsUsed: [],
+					authoredByModel: "anthropic/claude",
+					summary: "bad span across pin",
+					createdAt: at(6),
+				},
+			],
+		};
+		expect(isValidAutobioState(spanning, snap.entryIndexById, snap.turns)).toBe(false);
+
+		const separate: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 3,
+			segments: [
+				{ ...spanning.segments[0]!, id: "L1-001", startEntryId: "u1", endEntryId: "a1", startTurn: 1, endTurn: 1 },
+				{ ...spanning.segments[0]!, id: "L1-002", startEntryId: "u2", endEntryId: "a2", startTurn: 3, endTurn: 3 },
+			],
+		};
+		expect(isValidAutobioState(separate, snap.entryIndexById, snap.turns)).toBe(true);
+	});
+
+	test("computeEffectiveBudgets deducts pinnedTokens from messageAllowance", () => {
+		const withoutPin = computeEffectiveBudgets({ ...DEFAULT_PROFILE_CONFIG, enabled: true, budgetTokens: 20_000, tailTokens: 4_000 }, 20_000, 2_000, 0);
+		const withPin = computeEffectiveBudgets({ ...DEFAULT_PROFILE_CONFIG, enabled: true, budgetTokens: 20_000, tailTokens: 4_000 }, 20_000, 2_000, 3_000);
+		expect(withPin.middleBudgetTokens).toBeLessThan(withoutPin.middleBudgetTokens);
+	});
+
+	test("computeNonFoldableTokens reserves both pinned turns and retained pre-pin verbatim gaps behind folded segments", () => {
+		const entries: Entry[] = [
+			user("u1", 1, "tiny pre-pin gap"),
+			assistant("a1", 2, [{ type: "text", text: "ok" }]),
+			pin("p1", 3, "FORK-IDENTITY: alpha", "fork:alpha"),
+			user("u2", 4, "post-pin work ".repeat(40)),
+			assistant("a2", 5, [{ type: "text", text: "done" }]),
+			user("u3", 6, "tail turn"),
+			assistant("a3", 7, [{ type: "text", text: "tail reply" }]),
+		];
+		const snap = buildActiveBranchSnapshot(entries);
+		const stateWithPostSeg: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 2,
+			segments: [
+				{
+					id: "L1-001",
+					level: 1,
+					startEntryId: "u2",
+					endEntryId: "a2",
+					startTurn: 3,
+					endTurn: 3,
+					startTimestamp: at(4),
+					endTimestamp: at(5),
+					rawTokens: 200,
+					summaryTokens: 40,
+					toolsUsed: [],
+					authoredByModel: "anthropic/claude",
+					summary: "post-pin summary",
+					createdAt: at(6),
+				},
+			],
+		};
+		expect(computeNonFoldableTokens(snap, stateWithPostSeg)).toBe(
+			snap.turns[0]!.estimatedTokens + snap.turns[1]!.estimatedTokens,
+		);
+	});
+
+	test("mid-exchange pin attributes scrubbed assistant reasoning to scrubbedPinnedTokens without closing an open tool loop", () => {
+		const claude = {
+			id: "claude-opus-5-5",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			contextWindow: 200_000,
+			maxTokens: 8_192,
+			thinking: { prefixBinding: true },
+		} as unknown as Model;
+		const signedThinking = {
+			type: "thinking",
+			thinking: "deep signed reasoning ".repeat(80),
+			thinkingSignature: "sig_abc123",
+		};
+		const entries: Entry[] = [
+			user("u1", 1, "start"),
+			assistant("a1", 2, [signedThinking, { type: "toolCall", id: "tc1", name: "read", arguments: {} }], {
+				api: "anthropic-messages",
+				provider: "anthropic",
+				stopReason: "toolUse",
+			}),
+			pin("p1", 3, "MID-EXCHANGE-PIN", "fork:mid"),
+			{
+				type: "message",
+				id: "tr1",
+				timestamp: iso(4),
+				message: { role: "toolResult", toolCallId: "tc1", toolName: "read", content: [{ type: "text", text: "ok" }], isError: false, timestamp: at(4) },
+			},
+			assistant("a2", 5, [{ type: "text", text: "done" }], { api: "anthropic-messages", provider: "anthropic" }),
+			user("u2", 6, "later turn"),
+			assistant("a3", 7, [{ type: "text", text: "later reply" }], { api: "anthropic-messages", provider: "anthropic" }),
+		];
+		const state: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			prefixGeneration: 1,
+			prefixCommitLeafEntryId: "a2",
+			lastSystemPromptDigest: "d1",
+		};
+		const snap = buildActiveBranchSnapshot([...entries, { type: "custom", id: "st1", timestamp: iso(8), customType: STATE_ENTRY_TYPE, data: state }], claude);
+		const budgets = computeEffectiveBudgets({ ...DEFAULT_PROFILE_CONFIG, enabled: true, budgetTokens: 100_000 }, 100_000, 1_000, computeNonFoldableTokens(snap));
+		const plan = partitionBranchForFold(snap, budgets, snap.state, claude);
+		const measured = measureCompiledContext(snap, plan, { total: 1_000, systemPromptTokens: 900, toolSchemaTokens: 100 }, claude);
+		expect(measured.scrubbedPinnedTokens).toBeGreaterThan(0);
+		expect(measured.scrubbedVerbatimTokens).toBe(0);
+		expect(measured.scrubbedHeadTokens).toBe(0);
+
+		// When the exchange is STILL OPEN (no closing user turn after the pin), a1 stays exempt from scrubbing.
+		const openEntries = entries.slice(0, 4);
+		const openState: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			prefixGeneration: 1,
+			prefixCommitLeafEntryId: "tr1",
+			lastSystemPromptDigest: "d1",
+		};
+		const openSnap = buildActiveBranchSnapshot([...openEntries, { type: "custom", id: "st2", timestamp: iso(5), customType: STATE_ENTRY_TYPE, data: openState }], claude);
+		const openPlan = partitionBranchForFold(openSnap, budgets, openSnap.state, claude);
+		const openMeasured = measureCompiledContext(openSnap, openPlan, { total: 1_000, systemPromptTokens: 900, toolSchemaTokens: 100 }, claude);
+		expect(openMeasured.scrubbedPreChangeTokens).toBe(0);
 	});
 });

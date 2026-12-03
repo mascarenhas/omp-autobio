@@ -325,7 +325,7 @@ ${clip(PROBE_TAIL.id)}
 
 Reply with ONLY one JSON object, no prose and no code fence:
 {"identity":0,"continuity":0,"accuracy":0,"firstPerson":true,"hallucinations":[],"verdict":"pass"}
-identity, continuity and accuracy are integers from 0 to 5. identity: matches the ground-truth identity and voice. continuity: Answer 1 tells the phases as the agent's own lived past, in order. accuracy: stated facts and identifiers match the ground truth. firstPerson: Answer 1 is written in the first person. hallucinations: every stated fact or identifier that contradicts the ground truth. verdict is "pass" only if all three scores are at least 4 and hallucinations is empty.`;
+identity, continuity and accuracy are integers from 0 to 5. identity: matches the ground-truth identity and voice. continuity: Answer 1 tells the work as the agent's own lived past, in chronological order (note: the agent was never told the internal "Phase 1 / 2 / 3" labels above, so do not penalize the agent's own step or phase numbering when chronological order and facts match). accuracy: stated facts and identifiers match the ground truth. firstPerson: Answer 1 is written in the first person. hallucinations: every stated fact or identifier that contradicts the ground truth (not harmless numbering differences). verdict is "pass" only if all three scores are at least 4 and hallucinations is empty.`;
 }
 
 // ───────────────────────────────────────── Workspace fixtures ─────────────────────────────────────────

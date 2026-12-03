@@ -944,4 +944,64 @@ describe("SingleFlightFoldController", () => {
 		await waiting;
 		expect(controller.inFlight).toBe(false);
 	});
+
+	test("rescues a multi-tool reasoning turn by shrinking and dropping intermediate thinking blocks while keeping prose verbatim", async () => {
+		const iso = new Date(T0).toISOString();
+		const thinkingChunk = "REASONING-SCRATCHPAD ".repeat(110); // > 2,000 chars per tool step
+		const msg = (id: string, body: Record<string, unknown>) =>
+			({
+				type: "message",
+				id,
+				timestamp: iso,
+				message: body,
+			}) as BranchEntryLike;
+		const longTurn: BranchEntryLike[] = [
+			msg("rt1-u", { role: "user", content: "CANARY-MULTI-TOOL-USER: implement and verify the lease refactor.", timestamp: T0 }),
+		];
+		for (let step = 0; step < 25; step++) {
+			const callId = `rt1-call-${step}`;
+			longTurn.push(
+				msg(`rt1-a-${step}`, {
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: `step ${step} ${thinkingChunk}` },
+						{ type: "toolCall", id: callId, name: "bash", arguments: { command: `pytest -k case_${step}` } },
+					],
+					stopReason: "toolUse",
+					timestamp: T0 + step * 1000,
+				}),
+				msg(`rt1-r-${step}`, {
+					role: "toolResult",
+					toolCallId: callId,
+					toolName: "bash",
+					content: [{ type: "text", text: `ok case_${step} ${"output ".repeat(40)}` }],
+					isError: false,
+					timestamp: T0 + step * 1000 + 500,
+				}),
+			);
+		}
+		longTurn.push(
+			msg("rt1-end", {
+				role: "assistant",
+				content: [{ type: "text", text: "CANARY-MULTI-TOOL-DONE: all 25 lease checks pass." }],
+				stopReason: "stop",
+				timestamp: T0 + 30_000,
+			}),
+		);
+		// At default 2,000-char thinking, 25 steps emit ~10,000+ tokens of [my reasoning] alone; dropping
+		// intermediate reasoning on the rescue ladder lets this turn fit well under 4,500 tokens.
+		const h = harness([...longTurn, ...branchOf("t2")], {
+			config: { maxInputTokensPerPass: 4_500 },
+			budgets: { effectiveBudget: 12_000 },
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(h.calls).toHaveLength(1);
+		const prompt = h.calls[0]!.text;
+		expect(prompt).toContain("CANARY-MULTI-TOOL-USER");
+		expect(prompt).toContain("CANARY-MULTI-TOOL-DONE");
+		expect(prompt).not.toContain("REASONING-SCRATCHPAD");
+		expect(prompt).not.toContain("\n[my reasoning]\n");
+		expect(exactRequestTokens(h.calls[0]!) + h.calls[0]!.options.maxTokens!).toBeLessThanOrEqual(Math.floor(12_000 * 0.9));
+	});
 });

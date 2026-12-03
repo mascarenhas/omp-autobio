@@ -62,8 +62,22 @@ export function formatWidgetLine(status: RuntimeStatusSnapshot): string {
 	if (!status.active) return `autobio${name}: inactive (${status.inactiveReason ?? "unknown reason"})`;
 	const budget = status.budgets?.effectiveBudget ?? 0;
 	const percent = budget > 0 ? Math.round((status.compiledTokens / budget) * 100) : 0;
-	// Turns not folded yet are still verbatim, so the widget counts them with the Tail.
-	const verbatim = status.tailTokens + status.unfoldedMiddleTokens;
+	// Reconcile H + (C) + M + T consistently with status/timeline:
+	// - Show C when an active pre-Autobio native compaction summary is present.
+	// - When total >= H + C + M, T is the exact residual (wire-implied verbatim when provider-anchored,
+	//   or post-scrub verbatim under the local tokenizer).
+	// - When local static estimates (H + C + M) exceed the provider total, disclose T as local rather
+	//   than clamping to 0 and pretending H + M + 0 equals a smaller total.
+	const compaction = status.compactionSummaryTokens ?? 0;
+	const rawVerbatim = status.tailTokens + status.unfoldedMiddleTokens;
+	const residual = status.compiledTokens - status.headTokens - compaction - status.middleTokens;
+	const hasMeasured = Boolean(status.budgets || status.compiledTokens > 0);
+	const tailDisplay = !hasMeasured
+		? compactTokens(rawVerbatim)
+		: residual >= 0
+			? compactTokens(residual)
+			: `~${compactTokens(rawVerbatim)} (local)`;
+	const compactionPart = compaction > 0 ? ` · C ${compactTokens(compaction)}` : "";
 	const stagedTag = status.stagedFold
 		? status.stagedFold.halvingSteps > 0 && status.stagedFold.netSegmentDelta <= 0
 			? "[condensed staged]"
@@ -81,7 +95,7 @@ export function formatWidgetLine(status: RuntimeStatusSnapshot): string {
 	].filter(Boolean);
 	const segments = `${status.segmentCount} seg${status.segmentCount === 1 ? "" : "s"}`;
 	const totalPrefix = status.tokenSource === "provider-anchored" ? "" : "~";
-	return `autobio${name}: H ${compactTokens(status.headTokens)} · M ${compactTokens(status.middleTokens)} (${segments}) · T ${compactTokens(verbatim)} · ${totalPrefix}${compactTokens(status.compiledTokens)}/${compactTokens(budget)} (${percent}%)${tags.length ? ` ${tags.join(" ")}` : ""}`;
+	return `autobio${name}: H ${compactTokens(status.headTokens)}${compactionPart} · M ${compactTokens(status.middleTokens)} (${segments}) · T ${tailDisplay} · ${totalPrefix}${compactTokens(status.compiledTokens)}/${compactTokens(budget)} (${percent}%)${tags.length ? ` ${tags.join(" ")}` : ""}`;
 }
 
 function report(ctx: ExtensionContext, text: string, level: Level = "info"): void {
@@ -184,23 +198,43 @@ function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: 
 	if (measured && status.budgets) {
 		const { budgets, plan } = measured;
 		const percent = budgets.effectiveBudget > 0 ? Math.round((status.compiledTokens / budgets.effectiveBudget) * 100) : 0;
+		const compactionSummaryTokens = measured.snapshot.compactionSummaryTokens;
+		const scrubbedHeadTokens = measured.contextMeasurement.scrubbedHeadTokens;
+		const scrubbedVerbatimTokens = measured.contextMeasurement.scrubbedVerbatimTokens;
+		const rawVerbatim = status.unfoldedMiddleTokens + status.tailTokens;
+		const residual = status.compiledTokens - status.headTokens - status.middleTokens - compactionSummaryTokens;
 		const contextTotal =
 			status.tokenSource === "provider-anchored"
 				? `${status.compiledTokens} of ${budgets.effectiveBudget} tokens (${percent}%, provider-anchored; tokenizer est ~${status.localCompiledTokens})`
 				: `~${status.compiledTokens} of ${budgets.effectiveBudget} tokens (${percent}%, tokenizer estimate)`;
 		const thresholds = `soft ${budgets.softThresholdTokens}, auto ${budgets.autoThresholdTokens}, hard ${budgets.hardThresholdTokens}`;
-		const headLine = `~${status.headTokens} tokens (system prompt, tools, profile${plan.headTurns.length ? `, ${plan.headTurns.length} locked turn(s)` : ""})`;
-		const middleLine = `${status.segmentCount} segment(s), ~${status.middleTokens} tokens (budget ${budgets.middleBudgetTokens}); ${plan.unfoldedMiddleTurns.length} turn(s) not folded yet, ~${status.unfoldedMiddleTokens} tokens`;
-		const tailLine = `${plan.tailTurns.length} verbatim turn(s), ~${status.tailTokens} tokens (target ${budgets.tailTargetTokens})`;
+		const headScrubNote = scrubbedHeadTokens > 0 ? `; -${scrubbedHeadTokens} pre-change reasoning scrubbed` : "";
+		const headLine = `~${status.headTokens} tokens (system prompt, tools, profile${plan.headTurns.length ? `, ${plan.headTurns.length} locked turn(s)` : ""}${headScrubNote})`;
+		const rawUnit = status.tokenSource === "provider-anchored" || scrubbedVerbatimTokens > 0 ? "raw tokens" : "tokens";
+		const middleLine = `${status.segmentCount} segment(s), ~${status.middleTokens} tokens (budget ${budgets.middleBudgetTokens}); ${plan.unfoldedMiddleTurns.length} turn(s) not folded yet, ~${status.unfoldedMiddleTokens} ${rawUnit}`;
+		const staticLabel = compactionSummaryTokens > 0 ? "Head+Compaction+Middle" : "Head+Middle";
+		const verbatimNote =
+			status.tokenSource === "provider-anchored"
+				? residual < 0
+					? `; provider total is ${Math.abs(residual)} tokens below local ${staticLabel} estimate`
+					: residual !== rawVerbatim
+						? `; wire-implied verbatim ~${residual} tokens`
+						: ""
+				: scrubbedVerbatimTokens > 0
+					? `; post-scrub verbatim ~${Math.max(0, residual)} tokens (-${scrubbedVerbatimTokens} pre-change reasoning scrubbed)`
+					: "";
+		const tailLine = `${plan.tailTurns.length} verbatim turn(s), ~${status.tailTokens} ${rawUnit} (target ${budgets.tailTargetTokens})${verbatimNote}`;
 		plain.push(
 			`context: ${contextTotal}; ${thresholds}`,
 			`  head: ${headLine}`,
+			...(compactionSummaryTokens > 0 ? [`  prior compaction: ~${compactionSummaryTokens} tokens`] : []),
 			`  middle: ${middleLine}`,
 			`  tail: ${tailLine}`,
 		);
 		md.push(
 			`- **Context:** ${contextTotal} (${thresholds})`,
 			`  - **Head:** ${headLine}`,
+			...(compactionSummaryTokens > 0 ? [`  - **Prior compaction:** ~${compactionSummaryTokens} tokens`] : []),
 			`  - **Middle:** ${middleLine}`,
 			`  - **Tail:** ${tailLine}`,
 		);

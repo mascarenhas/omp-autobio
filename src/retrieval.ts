@@ -163,12 +163,16 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 		lines.push(`System prompt + tools + core identity: ~${status.headTokens} tok · ${profileText}`);
 	}
 	const plan = budgets ? partitionBranchForFold(snapshot, budgets, state, model) : undefined;
+	const scrubbedHeadTok = status?.scrubbedHeadTokens ?? 0;
 	if (plan) {
-		lines.push(`Locked opening turns: ${describeTurns(plan.headTurns)}`);
+		const headScrubNote =
+			scrubbedHeadTok > 0
+				? ` (post-scrub ~${Math.max(0, plan.headTokens - scrubbedHeadTok)} tok, -${scrubbedHeadTok} scrubbed)`
+				: "";
+		lines.push(`Locked opening turns: ${describeTurns(plan.headTurns)}${headScrubNote}`);
 	} else {
 		lines.push(`Locked opening turns: ${state.headEndEntryId ? `through entry ${state.headEndEntryId}` : "none"}`);
 	}
-
 	let middleTokens = 0;
 	let rawTokens = 0;
 	for (const segment of state.segments) {
@@ -195,10 +199,30 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 		const localCompiled = status?.localCompiledTokens ?? budgets.fixedOverheadTokens + plan.totalMessageTokens;
 		const compiled = status?.compiledTokens ?? localCompiled;
 		const percent = budgets.effectiveBudget > 0 ? Math.round((compiled / budgets.effectiveBudget) * 100) : 0;
+		const headTok = status?.headTokens ?? budgets.fixedOverheadTokens + Math.max(0, plan.headTokens - scrubbedHeadTok);
+		const scrubbedVerbatimTok = status?.scrubbedVerbatimTokens ?? 0;
+		const residual = compiled - headTok - middleTokens - snapshot.compactionSummaryTokens;
+		const rawVerbatim = plan.unfoldedMiddleTokens + plan.tailTokens;
+		const staticLabel = snapshot.compactionSummaryTokens > 0 ? "Head+Compaction+Middle" : "Head+Middle";
+		const detailSuffix =
+			status?.tokenSource === "provider-anchored"
+				? residual < 0
+					? `; provider total is ${Math.abs(residual)} tok below local ${staticLabel} estimate`
+					: residual !== rawVerbatim
+						? `; wire-implied verbatim ~${residual} tok`
+						: ""
+				: scrubbedVerbatimTok > 0
+					? `; post-scrub verbatim ~${Math.max(0, residual)} tok (-${scrubbedVerbatimTok} scrubbed)`
+					: scrubbedHeadTok > 0
+						? `; -${scrubbedHeadTok} head reasoning tok scrubbed`
+						: "";
 		const detail =
 			status?.tokenSource === "provider-anchored"
-				? `${compiled} tok of ${budgets.effectiveBudget} (${percent}%, provider-anchored; tokenizer est ~${localCompiled} tok)`
-				: `~${compiled} tok of ${budgets.effectiveBudget} (${percent}%, tokenizer estimate)`;
+				? `${compiled} tok of ${budgets.effectiveBudget} (${percent}%, provider-anchored; tokenizer est ~${localCompiled} tok${detailSuffix})`
+				: `~${compiled} tok of ${budgets.effectiveBudget} (${percent}%, tokenizer estimate${detailSuffix})`;
+		if (snapshot.compactionSummaryTokens > 0) {
+			lines.push(`Prior native compaction summary: ~${snapshot.compactionSummaryTokens} tok`);
+		}
 		lines.push(`Compiled context: ${detail}`);
 	}
 	const { stats } = state;

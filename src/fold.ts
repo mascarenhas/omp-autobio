@@ -672,6 +672,8 @@ export class SingleFlightFoldController {
 				commitLeafEntryId: live.snapshot.leafEntryId ?? state.commitLeafEntryId,
 				prefixCommitLeafEntryId: liveState.prefixCommitLeafEntryId,
 				lastSystemPromptDigest: liveState.lastSystemPromptDigest,
+				lastHeadTokens: liveState.lastHeadTokens,
+				lastHeadModelKey: liveState.lastHeadModelKey,
 				prefixGeneration: Math.max(state.prefixGeneration, liveState.prefixGeneration + 1),
 			},
 		};

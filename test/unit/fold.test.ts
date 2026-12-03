@@ -1,0 +1,947 @@
+import { describe, expect, test } from "bun:test";
+import type { AssistantMessage, Context, Effort, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { estimateMemorySegmentTokens } from "../../src/align.ts";
+import { type BranchEntryLike, buildActiveBranchSnapshot, countTokensExact, createEmptyAutobioState } from "../../src/branch.ts";
+import { DEFAULT_PROFILE_CONFIG } from "../../src/config.ts";
+import { STATE_ENTRY_TYPE } from "../../src/env.ts";
+import {
+	type CompleteFn,
+	type FoldContextDeps,
+	type LiveFoldView,
+	runTransactionalFold,
+	SingleFlightFoldController,
+} from "../../src/fold.ts";
+import type { AutobioProfileConfig, AutobioStateV1, EffectiveBudgets, FoldSegment } from "../../src/types.ts";
+
+const T0 = 1_796_000_000_000;
+const MODEL = { id: "m1", provider: "test", api: "openai-completions", maxTokens: 8_000, contextWindow: 100_000 } as unknown as Model;
+const OTHER_MODEL = { ...MODEL } as Model;
+/** Incompressible text: about 12,350 tokens in 28,700 characters. */
+const ROWS = Array.from({ length: 1_500 }, (_, index) => `row ${index} value ${(index * 7919) % 10007}`).join("\n");
+const BIG_TOOL_OUTPUT = `RESULT-HEAD\n${ROWS}`;
+const GIANT_PROSE = `GIANT ${ROWS}\n${ROWS}`;
+
+interface TurnSpec {
+	id: string;
+	/** Text of the user prompt (default: ~500 tokens of filler tagged with the turn id). */
+	user?: string;
+	/** Text of the tool result (default: a short line). */
+	toolOutput?: string;
+}
+
+/** One turn unit of four entries `<id>a..d`: user, assistant tool call, tool result, assistant answer. */
+function turnEntries(spec: TurnSpec, index: number): BranchEntryLike[] {
+	const ts = T0 + index * 60_000;
+	const iso = new Date(ts).toISOString();
+	const callId = `call-${spec.id}`;
+	const message = (suffix: string, body: Record<string, unknown>) => ({
+		type: "message",
+		id: `${spec.id}${suffix}`,
+		timestamp: iso,
+		message: { ...body, timestamp: ts },
+	});
+	return [
+		message("a", { role: "user", content: spec.user ?? `CANARY-${spec.id} ${"lorem ipsum ".repeat(170)}` }),
+		message("b", {
+			role: "assistant",
+			content: [{ type: "toolCall", id: callId, name: "bash", arguments: { command: `make ${spec.id}` } }],
+			stopReason: "toolUse",
+		}),
+		message("c", {
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: "bash",
+			content: [{ type: "text", text: spec.toolOutput ?? `built ${spec.id}` }],
+			isError: false,
+		}),
+		message("d", { role: "assistant", content: [{ type: "text", text: `finished ${spec.id}` }], stopReason: "stop" }),
+	];
+}
+
+function branchOf(...specs: Array<string | TurnSpec>): BranchEntryLike[] {
+	return specs.flatMap((spec, index) => turnEntries(typeof spec === "string" ? { id: spec } : spec, index));
+}
+
+function stateEntry(id: string, state: AutobioStateV1): BranchEntryLike {
+	return { type: "custom", id, timestamp: new Date(T0).toISOString(), customType: STATE_ENTRY_TYPE, data: state } as BranchEntryLike;
+}
+
+/** A seeded segment over whole turns `fromId..toId`, declared at `summaryTokens`. */
+function seededSegment(id: string, level: number, fromId: string, toId: string, turn: number, summary: string, summaryTokens: number): FoldSegment {
+	return {
+		id,
+		level,
+		startEntryId: `${fromId}a`,
+		endEntryId: `${toId}d`,
+		startTurn: turn,
+		endTurn: turn,
+		startTimestamp: T0,
+		endTimestamp: T0,
+		rawTokens: 20_000,
+		summaryTokens,
+		toolsUsed: ["bash"],
+		authoredByModel: "test/m1",
+		summary,
+		createdAt: T0,
+	};
+}
+
+function budgetsOf(overrides: Partial<EffectiveBudgets> = {}): EffectiveBudgets {
+	return {
+		windowTokens: 100_000,
+		effectiveBudget: 100_000,
+		fixedOverheadTokens: 0,
+		headConvTargetTokens: 0,
+		// A zero Tail target keeps exactly the newest turn verbatim.
+		tailTargetTokens: 0,
+		middleBudgetTokens: 50_000,
+		softThresholdTokens: 70_000,
+		autoThresholdTokens: 80_000,
+		hardThresholdTokens: 90_000,
+		targetTokens: 55_000,
+		...overrides,
+	};
+}
+
+function reply(text: string, extra: Partial<AssistantMessage> = {}): AssistantMessage {
+	return { role: "assistant", content: [{ type: "text", text }], model: "m1", stopReason: "stop", timestamp: 0, ...extra } as AssistantMessage;
+}
+
+interface Call {
+	model: Model;
+	context: Context;
+	options: SimpleStreamOptions;
+	text: string;
+}
+
+interface Harness {
+	deps: FoldContextDeps;
+	/** Every request handed to the provider layer, dispatched or not. */
+	calls: Call[];
+	/** Requests that got past `beforeDispatch`, i.e. whose bytes would have left the process. */
+	dispatched: number;
+	branch: BranchEntryLike[];
+	live: { generation: number; model: Model | undefined; secrets: boolean };
+}
+
+/** Exact input tokens of a recorded request, counted the way the engine admits it (two 8-token envelopes). */
+function exactRequestTokens(call: Call): number {
+	let tokens = 16;
+	for (const part of call.context.systemPrompt ?? []) tokens += countTokensExact(part, MODEL);
+	for (const message of call.context.messages) tokens += countTokensExact(String(message.content), MODEL);
+	return tokens;
+}
+
+function harness(
+	branch: BranchEntryLike[],
+	options: {
+		respond?: (call: Call, index: number) => AssistantMessage | Promise<AssistantMessage>;
+		config?: Partial<AutobioProfileConfig>;
+		budgets?: Partial<EffectiveBudgets>;
+		note?: string;
+		/** Runs when the engine resolves credentials for a request: after its own pre-call checks, before dispatch. */
+		onResolveKey?: (callIndex: number) => void;
+		now?: () => number;
+	} = {},
+): Harness {
+	const calls: Call[] = [];
+	const live = { generation: 7, model: MODEL as Model | undefined, secrets: false };
+	// Mirrors the host: `beforeDispatch` runs last, and a throw there means nothing is sent.
+	const completeFn: CompleteFn = async (model, context, streamOptions) => {
+		const call: Call = {
+			model,
+			context,
+			options: streamOptions ?? {},
+			text: [...(context.systemPrompt ?? []), ...context.messages.map(message => (typeof message.content === "string" ? message.content : ""))].join("\n"),
+		};
+		calls.push(call);
+		streamOptions?.beforeDispatch?.();
+		result.dispatched++;
+		return options.respond ? options.respond(call, calls.length - 1) : reply(`MEMORY-${calls.length} I worked through it.`);
+	};
+	const result: Harness = {
+		calls,
+		dispatched: 0,
+		branch,
+		live,
+		deps: {
+			sessionId: "sess",
+			sessionGeneration: live.generation,
+			getSessionGeneration: () => live.generation,
+			getModel: () => live.model,
+			getSnapshot: () => buildActiveBranchSnapshot(result.branch),
+			config: { ...DEFAULT_PROFILE_CONFIG, minSummaryTokens: 20, ...options.config },
+			budgets: budgetsOf(options.budgets),
+			isSecretsEnabled: () => live.secrets,
+			getApiKeyResolver: (model, sessionId) => {
+				options.onResolveKey?.(calls.length);
+				return `key:${model.id}:${sessionId}`;
+			},
+			completeFn,
+			note: options.note,
+			now: options.now ?? (() => T0 + 999),
+		},
+	};
+	return result;
+}
+
+describe("runTransactionalFold guards", () => {
+	test("fails closed without calling the model when secrets are on, no model is active, or the transport is unsupported", async () => {
+		const secrets = harness(branchOf("t1", "t2", "t3"));
+		secrets.live.secrets = true;
+		expect((await runTransactionalFold(secrets.deps)).status).toBe("blocked");
+
+		const noModel = harness(branchOf("t1", "t2", "t3"));
+		noModel.live.model = undefined;
+		expect((await runTransactionalFold(noModel.deps)).status).toBe("blocked");
+
+		const cursor = harness(branchOf("t1", "t2", "t3"));
+		cursor.live.model = { ...MODEL, api: "cursor-agent", provider: "cursor" } as unknown as Model;
+		const blocked = await runTransactionalFold(cursor.deps);
+		expect(blocked.status).toBe("blocked");
+		expect(blocked.state).toBeUndefined();
+		expect(secrets.calls.length + noModel.calls.length + cursor.calls.length).toBe(0);
+	});
+
+	test("is a noop when only the Tail exists and the Middle fits its budget", async () => {
+		const h = harness(branchOf("t1"));
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("noop");
+		expect(h.calls).toHaveLength(0);
+	});
+});
+
+describe("L1 folding", () => {
+	test("folds the unfolded Middle in one same-model, tool-less call and proposes a committed state", async () => {
+		const seeded: AutobioStateV1 = { ...createEmptyAutobioState(), prefixCommitLeafEntryId: "t1d", lastSystemPromptDigest: "digest-1", prefixGeneration: 4 };
+		const h = harness([...branchOf("t1", "t2", "t3", "t4"), stateEntry("s0", seeded)], { note: "NOTE-CANARY resume with the retry path" });
+		const abort = new AbortController();
+		const result = await runTransactionalFold({ ...h.deps, signal: abort.signal });
+
+		expect(result.status).toBe("folded");
+		expect(h.calls).toHaveLength(1);
+		const call = h.calls[0]!;
+		expect(call.model).toBe(MODEL);
+		expect(call.context.tools).toEqual([]);
+		expect(call.options.apiKey).toBe("key:m1:sess");
+		expect(call.options.sessionId).toBe("sess:autobio-fold:1");
+		expect(call.options.signal).toBe(abort.signal);
+
+		// Zero hindsight: the slice is there; the Tail and the rollover note are not.
+		expect(call.text).toContain("CANARY-t1");
+		expect(call.text).toContain("CANARY-t3");
+		expect(call.text).not.toContain("CANARY-t4");
+		expect(call.text).not.toContain("NOTE-CANARY");
+
+		const state = result.state!;
+		expect(state.segments).toHaveLength(1);
+		const segment = state.segments[0]!;
+		expect(segment).toMatchObject({
+			id: "L1-001",
+			level: 1,
+			startEntryId: "t1a",
+			endEntryId: "t3d",
+			startTurn: 1,
+			endTurn: 3,
+			toolsUsed: ["bash"],
+			authoredByModel: "test/m1",
+			summary: "MEMORY-1 I worked through it.",
+		});
+		expect(segment.summaryTokens).toBe(estimateMemorySegmentTokens(segment));
+		expect(segment.summaryTokens).toBeLessThan(segment.rawTokens);
+		expect(result.addedSegments).toEqual([segment]);
+		expect(state.nextSeq).toBe(2);
+		expect(state.headEndEntryId).toBeNull();
+		expect(state.commitLeafEntryId).toBe("s0");
+		expect(state.prefixCommitLeafEntryId).toBe("t1d");
+		expect(state.lastSystemPromptDigest).toBe("digest-1");
+		expect(state.prefixGeneration).toBe(5);
+		expect(state.lastRolloverNote).toEqual({ text: "NOTE-CANARY resume with the retry path", createdAt: T0 + 999, afterEntryId: "s0" });
+		expect(state.stats.foldCount).toBe(1);
+		expect(result.tokensAfter!).toBeLessThan(result.tokensBefore!);
+		expect(state.stats.lastFoldTokensAfter).toBe(result.tokensAfter!);
+	});
+
+	test("locks the Head on the first fold and shows it to the fold as opening turns", async () => {
+		const h = harness(branchOf("t1", "t2", "t3", "t4"), { budgets: { headConvTargetTokens: 700 } });
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(result.state!.headEndEntryId).toBe("t1d");
+		expect(result.state!.segments[0]).toMatchObject({ startEntryId: "t2a", endEntryId: "t3d" });
+		expect(h.calls[0]!.text).toContain("<opening_turns");
+		expect(h.calls[0]!.text).toContain("CANARY-t1");
+	});
+
+	test("packs slices by maxInputTokensPerPass; each pass sees earlier memories but no later turn", async () => {
+		const h = harness(branchOf("t1", "t2", "t3", "t4"), { config: { maxInputTokensPerPass: 700 } });
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(h.calls).toHaveLength(3);
+		expect(result.state!.segments.map(segment => [segment.id, segment.startEntryId, segment.endEntryId])).toEqual([
+			["L1-001", "t1a", "t1d"],
+			["L1-002", "t2a", "t2d"],
+			["L1-003", "t3a", "t3d"],
+		]);
+		expect(h.calls.map(call => call.options.sessionId)).toEqual(["sess:autobio-fold:1", "sess:autobio-fold:2", "sess:autobio-fold:3"]);
+		const second = h.calls[1]!.text;
+		expect(second).toContain("MEMORY-1");
+		expect(second).toContain("CANARY-t2");
+		expect(second).not.toContain("CANARY-t1");
+		expect(second).not.toContain("CANARY-t3");
+		expect(second).not.toContain("CANARY-t4");
+		expect(result.state!.stats.foldCount).toBe(3);
+	});
+
+	test("preflights the whole request by exact token count: slices shrink until input + output reserve fit 90% of the budget", async () => {
+		const h = harness(branchOf("t1", "t2", "t3", "t4"), { budgets: { effectiveBudget: 1_900 } });
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(h.calls).toHaveLength(3);
+		for (const call of h.calls) {
+			expect(exactRequestTokens(call) + call.options.maxTokens!).toBeLessThanOrEqual(Math.floor(1_900 * 0.9));
+		}
+		expect(result.state!.segments.at(-1)!.endEntryId).toBe("t3d");
+	});
+
+	test("admits by the model tokenizer, not chars/4: dense text an estimate would wave through is refused", async () => {
+		const dense = `CANARY-t1 ${"§¶†‡•¤".repeat(300)}`;
+		expect(countTokensExact(dense, MODEL)).toBeGreaterThan(2 * Math.ceil(dense.length / 4));
+
+		const admitted = harness(branchOf({ id: "t1", user: dense }, "t2"), { budgets: { effectiveBudget: 3_200 } });
+		expect((await runTransactionalFold(admitted.deps)).status).toBe("folded");
+		const call = admitted.calls[0]!;
+		const exact = exactRequestTokens(call) + call.options.maxTokens!;
+		const estimated = Math.ceil(call.text.length / 4) + call.options.maxTokens!;
+		expect(exact).toBeLessThanOrEqual(Math.floor(3_200 * 0.9));
+
+		// The same request at a 2,000-token limit: chars/4 says it fits, the tokenizer says it does not.
+		const limit = Math.floor(2_223 * 0.9);
+		expect(estimated).toBeLessThanOrEqual(limit);
+		expect(exact).toBeGreaterThan(limit);
+		const refused = harness(branchOf({ id: "t1", user: dense }, "t2"), { budgets: { effectiveBudget: 2_223 } });
+		const result = await runTransactionalFold(refused.deps);
+		expect(result.status).toBe("unfit");
+		expect(result.state).toBeUndefined();
+		expect(refused.calls).toHaveLength(0);
+	});
+
+	test("tightens the tool-result bound before declaring a single turn unfit", async () => {
+		const h = harness(branchOf({ id: "t1", toolOutput: BIG_TOOL_OUTPUT }, "t2"), { budgets: { effectiveBudget: 5_334 } });
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		const call = h.calls[0]!;
+		expect(call.text).toContain("CANARY-t1");
+		expect(call.text).toContain("RESULT-HEAD");
+		// 4,000 chars of tool output do not fit this budget; 2,000 do, and the cut is marked with its size.
+		expect(call.text).toContain(`[… ${BIG_TOOL_OUTPUT.length - 2_000} chars elided …]`);
+		expect(exactRequestTokens(call) + call.options.maxTokens!).toBeLessThanOrEqual(Math.floor(5_334 * 0.9));
+	});
+
+	test("enforces maxInputTokensPerPass on a lone turn unit: tighter tool results first, then unfit", async () => {
+		// This turn's quoted transcript is ~2,160 tokens with 4,000 chars of tool output, ~850 with 1,000, ~520 with 250.
+		const fits = harness(branchOf({ id: "t1", toolOutput: BIG_TOOL_OUTPUT }, "t2"), { config: { maxInputTokensPerPass: 950 } });
+		expect((await runTransactionalFold(fits.deps)).status).toBe("folded");
+		expect(fits.calls[0]!.text).toContain(`[… ${BIG_TOOL_OUTPUT.length - 1_000} chars elided …]`);
+
+		const never = harness(branchOf({ id: "t1", toolOutput: BIG_TOOL_OUTPUT }, "t2"), { config: { maxInputTokensPerPass: 450 } });
+		const result = await runTransactionalFold(never.deps);
+		expect(result.status).toBe("unfit");
+		expect(result.reason).toContain("maxInputTokensPerPass");
+		expect(result.state).toBeUndefined();
+		expect(never.calls).toHaveLength(0);
+	});
+
+	test("returns unfit without calling the model when a single turn cannot fit", async () => {
+		const h = harness(branchOf({ id: "t1", user: GIANT_PROSE }, "t2"), { budgets: { effectiveBudget: 4_000 } });
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("unfit");
+		expect(result.reason).toContain("turn 1");
+		expect(result.state).toBeUndefined();
+		expect(h.calls).toHaveLength(0);
+	});
+
+	test("an unfoldable unit is a boundary: the turns before it fold now, and the next cycle reports unfit", async () => {
+		const h = harness(branchOf("t1", { id: "t2", user: GIANT_PROSE }, "t3"), { budgets: { effectiveBudget: 4_000 } });
+		const first = await runTransactionalFold(h.deps);
+		expect(first.status).toBe("folded");
+		expect(first.reason).toContain("stopped at an unfoldable unit: turn 2");
+		expect(first.state!.segments.map(segment => segment.endEntryId)).toEqual(["t1d"]);
+		expect(h.calls).toHaveLength(1);
+
+		h.branch = [...h.branch, stateEntry("s1", first.state!)];
+		const second = await runTransactionalFold(h.deps);
+		expect(second.status).toBe("unfit");
+		expect(second.reason).toContain("turn 2");
+		expect(h.calls).toHaveLength(1);
+	});
+
+	test("a one-shot tailTokens override moves only the Middle/Tail boundary, within the session Tail target", async () => {
+		const foldWith = async (tailTokens?: number) => {
+			const h = harness(branchOf("t1", "t2", "t3", "t4"), { budgets: { tailTargetTokens: 1_200 } });
+			const result = await runTransactionalFold({ ...h.deps, tailTokens });
+			return { end: result.state?.segments.at(-1)?.endEntryId, text: h.calls[0]?.text ?? "" };
+		};
+		// The session Tail target keeps turns 3 and 4 verbatim.
+		expect((await foldWith()).end).toBe("t2d");
+		const tight = await foldWith(0);
+		expect(tight.end).toBe("t3d");
+		expect(tight.text).toContain("CANARY-t3");
+		expect(tight.text).not.toContain("CANARY-t4");
+		expect((await foldWith(-5)).end).toBe("t3d");
+		// A larger or non-finite value never widens the Tail past the session target.
+		expect((await foldWith(999_999)).end).toBe("t2d");
+		expect((await foldWith(Number.NaN)).end).toBe("t2d");
+	});
+});
+
+describe("strict acceptance", () => {
+	const cases: Array<[string, AssistantMessage]> = [
+		["a truncated reply", reply("I was in the middle of", { stopReason: "length" })],
+		["a provider error", reply("", { stopReason: "error", errorMessage: "overloaded" })],
+		["a reply with tool calls", { ...reply("I will check."), content: [{ type: "toolCall", id: "c", name: "bash", arguments: {} }] } as AssistantMessage],
+		["empty prose", reply("   ")],
+		["a memory no smaller than what it replaces", reply("I ".repeat(4_000))],
+	];
+	test.each(cases)("rejects %s and proposes no state", async (_label, response) => {
+		const h = harness(branchOf("t1", "t2"), { respond: () => response });
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("error");
+		expect(result.state).toBeUndefined();
+	});
+
+	test("a thrown provider failure is an error, not an exception", async () => {
+		const h = harness(branchOf("t1", "t2"), {
+			respond: () => {
+				throw new Error("socket hang up");
+			},
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("error");
+		expect(result.reason).toContain("socket hang up");
+	});
+});
+
+describe("stepwise halving", () => {
+	function seededBranch(count: number, summaryTokens: number): BranchEntryLike[] {
+		const ids = Array.from({ length: count }, (_, index) => `t${index + 1}`);
+		const state: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: count + 1,
+			segments: ids.map((id, index) => seededSegment(`L1-00${index + 1}`, 1, id, id, index + 1, `SEEDED-${index + 1} I remember part ${index + 1}.`, summaryTokens)),
+		};
+		return [...branchOf(...ids, "tail"), stateEntry("s0", state)];
+	}
+
+	test("merges the oldest prefix covering half the Middle into the next level, excluding newer segments and the Tail", async () => {
+		const h = harness(seededBranch(3, 3_000), { budgets: { middleBudgetTokens: 5_000 } });
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(result.halvingSteps).toBe(1);
+		expect(h.calls).toHaveLength(1);
+		const text = h.calls[0]!.text;
+		expect(text).toContain("SEEDED-1");
+		expect(text).toContain("SEEDED-2");
+		expect(text).not.toContain("SEEDED-3");
+		expect(text).not.toContain("CANARY-tail");
+		expect(text).toContain("3000 tokens");
+		expect(h.calls[0]!.context.tools).toEqual([]);
+
+		const [merged, untouched] = result.state!.segments as [FoldSegment, FoldSegment];
+		expect(result.state!.segments).toHaveLength(2);
+		expect(merged).toMatchObject({ id: "L2-004", level: 2, startEntryId: "t1a", endEntryId: "t2d", childIds: ["L1-001", "L1-002"], rawTokens: 40_000 });
+		expect(merged.summaryTokens).toBeLessThan(6_000);
+		expect(untouched.id).toBe("L1-003");
+		expect(result.addedSegments).toEqual([merged]);
+		expect(result.state!.stats.halvingCount).toBe(1);
+		expect(result.state!.stats.foldCount).toBe(0);
+		expect(result.state!.nextSeq).toBe(5);
+	});
+
+	test("stops at maxHalvingSteps and raises the level past the highest merged child", async () => {
+		const h = harness(seededBranch(4, 3_000), {
+			budgets: { middleBudgetTokens: 100 },
+			config: { maxHalvingSteps: 2 },
+			respond: () => reply(`I still remember a lot. ${"detail ".repeat(550)}`),
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(result.halvingSteps).toBe(2);
+		expect(h.calls).toHaveLength(2);
+		expect(result.state!.segments.map(segment => segment.level)).toEqual([3, 1]);
+		expect(result.state!.segments[0]!.childIds).toEqual(["L2-005", "L1-003"]);
+		expect(h.calls[1]!.text).not.toContain("SEEDED-4");
+	});
+});
+
+describe("atomic fold cycle", () => {
+	test("a provider failure on the second slice discards the first slice too", async () => {
+		const h = harness(branchOf("t1", "t2", "t3", "t4"), {
+			config: { maxInputTokensPerPass: 700 },
+			respond: (_call, index) => (index === 1 ? reply("", { stopReason: "error", errorMessage: "overloaded" }) : reply("MEMORY I did it.")),
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("error");
+		expect(result.reason).toContain("overloaded");
+		expect(result.state).toBeUndefined();
+		expect(result.addedSegments).toBeUndefined();
+		expect(h.calls).toHaveLength(2);
+	});
+
+	test("a rejected halving merge discards the L1 pass of the same cycle, and nothing is staged", async () => {
+		const state: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 2,
+			segments: [seededSegment("L1-001", 1, "t1", "t1", 1, "SEEDED-1 I remember part 1.", 3_000)],
+		};
+		const h = harness([...branchOf("t1", "t2", "tail"), stateEntry("s0", state)], {
+			budgets: { middleBudgetTokens: 1_000 },
+			respond: (_call, index) => (index === 0 ? reply("MEMORY I folded turn two.") : reply("cut", { stopReason: "length" })),
+		});
+		const controller = new SingleFlightFoldController();
+		const result = await controller.runImmediate(h.deps, { stage: true });
+		expect(result.status).toBe("error");
+		expect(result.state).toBeUndefined();
+		expect(h.calls).toHaveLength(2);
+		expect(controller.hasStaged).toBe(false);
+	});
+});
+
+describe("secret obfuscation enabled mid-flight", () => {
+	/** `now()` is first read when a pass has been accepted, i.e. strictly between two requests. */
+	const enableAfterFirstPass = (h: () => Harness) => () => {
+		h().live.secrets = true;
+		return T0 + 999;
+	};
+
+	test("between L1 slices: the next slice is never sent and the first is not committed", async () => {
+		const h: Harness = harness(branchOf("t1", "t2", "t3", "t4"), {
+			config: { maxInputTokensPerPass: 700 },
+			now: enableAfterFirstPass(() => h),
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("blocked");
+		expect(result.reason).toContain("secrets.enabled");
+		expect(result.state).toBeUndefined();
+		expect(h.calls).toHaveLength(1);
+	});
+
+	test("after the engine's own check, at dispatch: beforeDispatch refuses and nothing leaves the process", async () => {
+		const h: Harness = harness(branchOf("t1", "t2", "t3", "t4"), {
+			config: { maxInputTokensPerPass: 700 },
+			onResolveKey: callIndex => {
+				if (callIndex === 1) h.live.secrets = true;
+			},
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("blocked");
+		expect(result.state).toBeUndefined();
+		// The second request reached the provider layer and was stopped at its dispatch gate.
+		expect(h.calls).toHaveLength(2);
+		expect(h.dispatched).toBe(1);
+	});
+
+	test("before halving: the merge is never sent and the L1 pass is not committed", async () => {
+		const state: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 2,
+			segments: [seededSegment("L1-001", 1, "t1", "t1", 1, "SEEDED-1 I remember part 1.", 3_000)],
+		};
+		const h: Harness = harness([...branchOf("t1", "t2", "tail"), stateEntry("s0", state)], {
+			budgets: { middleBudgetTokens: 1_000 },
+			now: enableAfterFirstPass(() => h),
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("blocked");
+		expect(result.state).toBeUndefined();
+		expect(h.calls).toHaveLength(1);
+		expect(h.calls[0]!.text).toContain("<span_to_remember");
+	});
+
+	test("before commit: a finished fold is refused, and a controller stages nothing", async () => {
+		const h: Harness = harness(branchOf("t1", "t2"), { now: enableAfterFirstPass(() => h) });
+		const controller = new SingleFlightFoldController();
+		const settled: string[] = [];
+		controller.startBackground(h.deps, result => void settled.push(result.status));
+		await controller.whenIdle();
+		expect(settled).toEqual(["blocked"]);
+		expect(h.calls).toHaveLength(1);
+		expect(controller.hasStaged).toBe(false);
+	});
+});
+
+describe("CAS validation", () => {
+	test("is stale when the model object changes mid-fold, even for an identical model", async () => {
+		const h = harness(branchOf("t1", "t2"), {
+			respond: () => {
+				h.live.model = OTHER_MODEL;
+				return reply("MEMORY I did it.");
+			},
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("stale");
+		expect(result.state).toBeUndefined();
+	});
+
+	test("is stale when the session generation changes mid-fold", async () => {
+		const h = harness(branchOf("t1", "t2"), {
+			respond: () => {
+				h.live.generation++;
+				return reply("MEMORY I did it.");
+			},
+		});
+		expect((await runTransactionalFold(h.deps)).status).toBe("stale");
+	});
+
+	test("is stale when the covered span left the live branch or was replaced by a fork", async () => {
+		const rewound = harness(branchOf("t1", "t2", "t3"), {
+			respond: () => {
+				rewound.branch = rewound.branch.slice(0, 6);
+				return reply("MEMORY I did it.");
+			},
+		});
+		expect((await runTransactionalFold(rewound.deps)).status).toBe("stale");
+
+		const forked = harness(branchOf("t1", "t2", "t3"), {
+			respond: () => {
+				// Same boundary ids, but an entry inside the covered span was swapped out.
+				forked.branch = forked.branch.map((entry, index) => (index === 2 ? { ...entry, id: "forked" } : entry));
+				return reply("MEMORY I did it.");
+			},
+		});
+		expect((await runTransactionalFold(forked.deps)).status).toBe("stale");
+	});
+
+	test("is stale when another state was committed meanwhile", async () => {
+		const h = harness(branchOf("t1", "t2", "t3"), {
+			respond: () => {
+				h.branch = [...h.branch, stateEntry("s9", { ...createEmptyAutobioState(), nextSeq: 5 })];
+				return reply("MEMORY I did it.");
+			},
+		});
+		expect((await runTransactionalFold(h.deps)).status).toBe("stale");
+	});
+
+	test("is stale when the state was replaced by a different revision with the same sequence number", async () => {
+		const h = harness(branchOf("t1", "t2", "t3"), {
+			respond: () => {
+				h.branch = [...h.branch, stateEntry("s9", { ...createEmptyAutobioState(), headEndEntryId: "t1d" })];
+				return reply("MEMORY I did it.");
+			},
+		});
+		expect((await runTransactionalFold(h.deps)).status).toBe("stale");
+	});
+
+	test("adopts prefix fields a system-prompt change stamped while the fold was running", async () => {
+		const h = harness(branchOf("t1", "t2", "t3"), {
+			respond: () => {
+				const bumped: AutobioStateV1 = { ...createEmptyAutobioState(), prefixCommitLeafEntryId: "t3d", lastSystemPromptDigest: "digest-2", prefixGeneration: 1 };
+				h.branch = [...h.branch, stateEntry("s1", bumped)];
+				return reply("MEMORY I did it.");
+			},
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(result.state).toMatchObject({ prefixCommitLeafEntryId: "t3d", lastSystemPromptDigest: "digest-2", prefixGeneration: 2, commitLeafEntryId: "s1" });
+	});
+
+	test("is aborted when the signal fires mid-fold", async () => {
+		const abort = new AbortController();
+		const h = harness(branchOf("t1", "t2"), {
+			respond: () => {
+				abort.abort();
+				return reply("MEMORY I did it.");
+			},
+		});
+		const result = await runTransactionalFold({ ...h.deps, signal: abort.signal });
+		expect(result.status).toBe("aborted");
+		expect(result.state).toBeUndefined();
+	});
+});
+
+describe("SingleFlightFoldController", () => {
+	test("allows one fold at a time", async () => {
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+		const h = harness(branchOf("t1", "t2"), {
+			respond: async () => {
+				await gate;
+				return reply("MEMORY I did it.");
+			},
+		});
+		const controller = new SingleFlightFoldController();
+		const first = controller.runImmediate(h.deps);
+		expect(controller.inFlight).toBe(true);
+		expect((await controller.runImmediate(h.deps)).status).toBe("blocked");
+		expect(controller.startBackground(h.deps)).toBe(false);
+		release();
+		expect((await first).status).toBe("folded");
+		expect(controller.inFlight).toBe(false);
+		expect(controller.hasStaged).toBe(false);
+		expect(h.calls).toHaveLength(1);
+	});
+
+	test("stages a background fold and re-stamps it for the request boundary that takes it", async () => {
+		const h = harness(branchOf("t1", "t2", "t3"));
+		const controller = new SingleFlightFoldController();
+		const settled: string[] = [];
+		expect(controller.startBackground(h.deps, result => void settled.push(result.status))).toBe(true);
+		await controller.whenIdle();
+		expect(settled).toEqual(["folded"]);
+		expect(controller.hasStaged).toBe(true);
+
+		// A reply to the request that was in flight lands after the fold finished: it is still pre-fold.
+		h.branch = [...h.branch, ...turnEntries({ id: "t4" }, 3)];
+		const taken = controller.takeStagedIfValid({ sessionGeneration: 7, snapshot: buildActiveBranchSnapshot(h.branch), model: MODEL });
+		expect(taken?.status).toBe("folded");
+		expect(taken!.state.commitLeafEntryId).toBe("t4d");
+		expect(taken!.state.segments.map(segment => segment.endEntryId)).toEqual(["t2d"]);
+		expect(controller.hasStaged).toBe(false);
+		expect(controller.takeStagedIfValid({ sessionGeneration: 7, snapshot: buildActiveBranchSnapshot(h.branch) })).toBeUndefined();
+	});
+
+	const dropCases: Array<[string, (h: Harness) => LiveFoldView]> = [
+		["the session generation moved on", h => ({ sessionGeneration: 8, snapshot: buildActiveBranchSnapshot(h.branch), model: MODEL })],
+		["the model object changed", h => ({ sessionGeneration: 7, snapshot: buildActiveBranchSnapshot(h.branch), model: OTHER_MODEL })],
+		["the branch was rewound", h => ({ sessionGeneration: 7, snapshot: buildActiveBranchSnapshot(h.branch.slice(0, 5)), model: MODEL })],
+		[
+			"an unrelated state was committed",
+			h => ({
+				sessionGeneration: 7,
+				snapshot: buildActiveBranchSnapshot([...h.branch, stateEntry("s9", { ...createEmptyAutobioState(), nextSeq: 9 })]),
+				model: MODEL,
+			}),
+		],
+		[
+			"a different revision with the same sequence number replaced the base",
+			h => ({
+				sessionGeneration: 7,
+				snapshot: buildActiveBranchSnapshot([...h.branch, stateEntry("s9", { ...createEmptyAutobioState(), headEndEntryId: "t1d" })]),
+				model: MODEL,
+			}),
+		],
+	];
+	test.each(dropCases)("drops the staged fold when %s", async (_label, liveOf) => {
+		const h = harness(branchOf("t1", "t2", "t3"));
+		const controller = new SingleFlightFoldController();
+		controller.startBackground(h.deps);
+		await controller.whenIdle();
+		expect(controller.hasStaged).toBe(true);
+		expect(controller.takeStagedIfValid(liveOf(h))).toBeUndefined();
+		expect(controller.hasStaged).toBe(false);
+	});
+
+	test("drops the staged fold once its own state is already on the branch: only the taken result may be persisted", async () => {
+		const h = harness(branchOf("t1", "t2", "t3"));
+		const controller = new SingleFlightFoldController();
+		controller.startBackground(h.deps, result => {
+			h.branch = [...h.branch, stateEntry("s1", result.state!)];
+		});
+		await controller.whenIdle();
+		expect(controller.hasStaged).toBe(true);
+		expect(controller.takeStagedIfValid({ sessionGeneration: 7, snapshot: buildActiveBranchSnapshot(h.branch), model: MODEL })).toBeUndefined();
+		expect(controller.hasStaged).toBe(false);
+	});
+
+	test("still publishes when only the system-prompt prefix moved between fold and boundary", async () => {
+		const h = harness(branchOf("t1", "t2", "t3"));
+		const controller = new SingleFlightFoldController();
+		controller.startBackground(h.deps);
+		await controller.whenIdle();
+		const bumped: AutobioStateV1 = { ...createEmptyAutobioState(), prefixCommitLeafEntryId: "t3d", lastSystemPromptDigest: "digest-2", prefixGeneration: 3 };
+		h.branch = [...h.branch, stateEntry("s1", bumped)];
+		const taken = controller.takeStagedIfValid({ sessionGeneration: 7, snapshot: buildActiveBranchSnapshot(h.branch), model: MODEL });
+		expect(taken!.state).toMatchObject({ commitLeafEntryId: "s1", prefixCommitLeafEntryId: "t3d", lastSystemPromptDigest: "digest-2", prefixGeneration: 4 });
+		expect(taken!.state.segments.map(segment => segment.endEntryId)).toEqual(["t2d"]);
+	});
+
+	test("invalidate aborts the in-flight fold and nothing is staged", async () => {
+		const h = harness(branchOf("t1", "t2"), {
+			respond: call => {
+				const { promise, reject } = Promise.withResolvers<AssistantMessage>();
+				call.options.signal!.addEventListener("abort", () => reject(new Error("request aborted")));
+				return promise;
+			},
+		});
+		const controller = new SingleFlightFoldController();
+		const settled: string[] = [];
+		controller.startBackground(h.deps, result => void settled.push(result.status));
+		expect(controller.inFlight).toBe(true);
+		controller.invalidate();
+		expect(controller.inFlight).toBe(false);
+		await controller.whenIdle();
+		expect(settled).toEqual(["aborted"]);
+		expect(controller.hasStaged).toBe(false);
+	});
+
+	test("cancelBackground aborts a detached fold so an immediate fold can supersede it cleanly", async () => {
+		const { promise: bgGate, resolve: releaseBg } = Promise.withResolvers<void>();
+		const { promise: bgCallbackRan, resolve: markBgCallbackRan } = Promise.withResolvers<void>();
+		let bgAborted = false;
+		const h = harness(branchOf("t1", "t2", "t3"), {
+			respond: async (call, index) => {
+				if (index === 0) {
+					call.options.signal!.addEventListener("abort", () => {
+						bgAborted = true;
+						releaseBg();
+					});
+					await bgGate;
+					throw new Error("aborted");
+				}
+				return reply("MEMORY-IMMEDIATE I superseded the background fold.");
+			},
+		});
+		const controller = new SingleFlightFoldController();
+		expect(controller.startBackground(h.deps, () => {
+			markBgCallbackRan();
+			throw new Error("late background callback failure");
+		})).toBe(true);
+		expect(controller.inFlightKind).toBe("background");
+		expect(controller.cancelBackground()).toBe(true);
+		expect(bgAborted).toBe(true);
+		expect(controller.inFlight).toBe(false);
+
+		const result = await controller.runImmediate(h.deps, { stage: true });
+		expect(result.status).toBe("folded");
+		expect(controller.hasStaged).toBe(true);
+		// Late rejection from the superseded background callback must not wipe the immediate fold's staged state.
+		await bgCallbackRan;
+		await Promise.resolve();
+		expect(controller.hasStaged).toBe(true);
+		expect(controller.cancelBackground()).toBe(false);
+	});
+
+	test("grants reasoning headroom and sets disableReasoning on reasoning models without violating wire limits", async () => {
+		const reasoningModel = {
+			id: "deepseek-r",
+			provider: "opencode-go",
+			api: "openai-completions",
+			reasoning: true,
+			contextWindow: 1_000_000,
+			maxTokens: 32_000,
+			thinking: { mode: "effort", efforts: ["low", "high"] },
+		} as unknown as Model;
+		const h = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
+		h.live.model = reasoningModel;
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(h.calls[0]!.options.disableReasoning).toBe(true);
+		expect(h.calls[0]!.options.reasoning).toBeUndefined();
+		expect(h.calls[0]!.options.maxTokens!).toBeGreaterThan(12_000);
+
+		// Caller-pinned reasoning is forwarded instead of disableReasoning, while still keeping headroom.
+		const lowEffort = "low" as Effort;
+		const pinned = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
+		pinned.live.model = reasoningModel;
+		const pinnedResult = await runTransactionalFold({ ...pinned.deps, reasoning: lowEffort });
+		expect(pinnedResult.status).toBe("folded");
+		expect(pinned.calls[0]!.options.disableReasoning).toBeUndefined();
+		expect(pinned.calls[0]!.options.reasoning).toBe(lowEffort);
+		expect(pinned.calls[0]!.options.maxTokens!).toBeGreaterThan(12_000);
+
+		// A small-window reasoning model still bounds wire maxTokens to its real context window.
+		const tightReasoningModel = { ...reasoningModel, contextWindow: 6_000, maxTokens: 32_000 } as unknown as Model;
+		const tight = harness(branchOf("t1", "t2"), { budgets: { effectiveBudget: 6_000 } });
+		tight.live.model = tightReasoningModel;
+		const tightResult = await runTransactionalFold(tight.deps);
+		expect(tightResult.status).toBe("folded");
+		const tightCall = tight.calls[0]!;
+		expect(exactRequestTokens(tightCall) + tightCall.options.maxTokens!).toBeLessThanOrEqual(Math.floor(6_000 * 0.9));
+	});
+
+	test("does not double-add reasoning headroom on adapters where pi-ai inflates thinking budgets", async () => {
+		const anthropicModel = {
+			id: "claude-opus",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			reasoning: true,
+			contextWindow: 200_000,
+			maxTokens: 64_000,
+			thinking: { mode: "anthropic-adaptive", efforts: ["low", "high"] },
+		} as unknown as Model;
+		const h = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
+		h.live.model = anthropicModel;
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(h.calls[0]!.options.disableReasoning).toBe(true);
+		expect(h.calls[0]!.options.maxTokens!).toBeLessThan(2_000);
+
+		for (const adapter of [
+			{ provider: "amazon-bedrock", api: "bedrock-converse-stream", thinking: { mode: "anthropic-adaptive", efforts: ["low", "high"] } },
+			{ provider: "google", api: "google-generative-ai", thinking: { mode: "google-level", efforts: ["low", "high"] } },
+			{ provider: "google-vertex", api: "google-vertex", thinking: { mode: "google-budget", efforts: ["low", "high"] } },
+		]) {
+			const m = { ...anthropicModel, ...adapter } as unknown as Model;
+			const run = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
+			run.live.model = m;
+			const res = await runTransactionalFold(run.deps);
+			expect(res.status).toBe("folded");
+			expect(run.calls[0]!.options.maxTokens!).toBeLessThan(2_000);
+		}
+	});
+
+	test("single-segment Stage 2 halving stops at the prose density floor instead of churning micro-rephrases", async () => {
+		const dense = `DENSE-1 ${"fact ".repeat(600)}`;
+		const state: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 2,
+			segments: [seededSegment("L1-001", 1, "t1", "t1", 1, dense, 1_000)],
+		};
+		// Returning 95% of the segment size (< 20% reduction) stops Stage 2 cleanly with noop and 1 call (not maxHalvingSteps).
+		const floor = harness([...branchOf("t1", "tail"), stateEntry("s0", state)], {
+			budgets: { middleBudgetTokens: 200 },
+			config: { maxHalvingSteps: 3 },
+			respond: () => reply(`DENSE-1 ${"fact ".repeat(710)}`),
+		});
+		const floorResult = await runTransactionalFold(floor.deps);
+		expect(floorResult.status).toBe("noop");
+		expect(floor.calls).toHaveLength(1);
+
+		// When Stage 1 just folded a turn and the single segment hits the density floor, the L1 fold is preserved.
+		const l1Preserved = harness(branchOf("t1", "t2", "t3", "t4"), {
+			budgets: { middleBudgetTokens: 100 },
+			config: { maxHalvingSteps: 3 },
+			respond: (_call, index) =>
+				index === 0 ? reply(`L1-PROSE ${"detail ".repeat(120)}`) : reply(`L1-PROSE ${"detail ".repeat(110)}`),
+		});
+		const l1Result = await runTransactionalFold(l1Preserved.deps);
+		expect(l1Result.status).toBe("folded");
+		expect(l1Result.halvingSteps).toBe(0);
+		expect(l1Result.state!.segments.map(s => s.id)).toEqual(["L1-001"]);
+		expect(l1Preserved.calls).toHaveLength(2);
+
+		// Genuine >= 20% single-segment shrinkage is still accepted.
+		const shrunk = harness([...branchOf("t1", "tail"), stateEntry("s0", state)], {
+			budgets: { middleBudgetTokens: 200 },
+			config: { maxHalvingSteps: 3 },
+			respond: () => reply("I kept the core facts briefly."),
+		});
+		const shrunkResult = await runTransactionalFold(shrunk.deps);
+		expect(shrunkResult.status).toBe("folded");
+		expect(shrunkResult.halvingSteps).toBe(1);
+		expect(shrunkResult.state!.segments[0]!.level).toBe(2);
+	});
+
+	test("dropStagedBackground drops background-staged folds only and waitForBackground wakes on invalidate even if provider ignores abort", async () => {
+		const h = harness(branchOf("t1", "t2", "t3"));
+		const controller = new SingleFlightFoldController();
+		expect(controller.startBackground(h.deps)).toBe(true);
+		await controller.whenIdle();
+		expect(controller.stagedKind).toBe("background");
+		expect(controller.dropStagedBackground()).toBe(true);
+		expect(controller.hasStaged).toBe(false);
+
+		await controller.runImmediate(h.deps, { stage: true });
+		expect(controller.stagedKind).toBe("immediate");
+		expect(controller.dropStagedBackground()).toBe(false);
+		expect(controller.hasStaged).toBe(true);
+		controller.invalidate();
+
+		// Provider ignores abort completely: waitForBackground must still wake immediately on invalidate().
+		const neverResolves = new Promise<AssistantMessage>(() => {});
+		const hung = harness(branchOf("t1", "t2", "t3"), { respond: () => neverResolves });
+		expect(controller.startBackground(hung.deps)).toBe(true);
+		const waiting = controller.waitForBackground();
+		controller.invalidate();
+		await waiting;
+		expect(controller.inFlight).toBe(false);
+	});
+});

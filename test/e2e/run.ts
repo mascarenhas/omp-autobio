@@ -14,6 +14,7 @@ import { MockLlm, type Reply, type Script, tool, type WireRequest } from "./mock
 
 const REPO = join(import.meta.dir, "..", "..");
 const PROVIDER = join(import.meta.dir, "provider.ts");
+const PIN_MERGE_HARNESS = join(import.meta.dir, "pin-merge-harness.ts");
 const OMP_BIN = resolveOmpBin();
 
 const KERNEL_MARKER = "# Autobiographical Context (omp-autobio)";
@@ -81,6 +82,7 @@ class Checks {
 }
 
 const isFold = (r: WireRequest): boolean => r.system.includes("writing your own autobiographical memory");
+const isRangeSummary = (r: WireRequest): boolean => r.system.includes("merged back into a parent");
 const isScout = (r: WireRequest): boolean => r.system.includes("read-only retrieval scout");
 /** Everything one request put on the wire as text: system prompt and every message. */
 const wireText = (r: WireRequest): string => `${r.system}\n${r.transcript}`;
@@ -130,7 +132,7 @@ async function runOmp(c: Ctx, prompt: string, options: RunOptions = {}): Promise
 		stderr,
 		ms: performance.now() - started,
 		requests,
-		main: requests.filter(r => r.rule !== -2 && !isFold(r) && !isScout(r)),
+		main: requests.filter(r => r.rule !== -2 && !isFold(r) && !isScout(r) && !isRangeSummary(r)),
 	};
 	c.runs.push(result);
 	return result;
@@ -551,8 +553,112 @@ const lifecycle: Scenario = {
 	},
 };
 
-const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle];
+const pinsReadOnlyMerge: Scenario = {
+	id: "pins-readonly-merge",
+	title: "Pinned fold barrier (autobio-pin), profileReadOnly enforcement, and read-only omp-autobio:summarize-range on compiled omp",
+	async run(c, k) {
+		const profilePath = join(c.agent, "agents", "vega.md");
+		writeProfile(profilePath, "vega", "I am Vega. PARENT-PROFILE-BODY.");
+		writeWorkspaceConfig(c, {
+			enabled: true,
+			agentProfile: "vega",
+			profileReadOnly: true,
+			budgetTokens: 9_600,
+			tailTokens: 1_100,
+			softThresholdRatio: 0.56,
+			autoThresholdRatio: 0.9,
+			targetRatio: 0.46,
+			minSummaryTokens: 100,
+			maxSummaryTokens: 400,
+		});
+		const extraArgs = [
+			...MINIMAL_ARGS.slice(0, 3),
+			["read", "test_summarize_range", ...OWNED_TOOL_NAMES].join(","),
+			...MINIMAL_ARGS.slice(4),
+			"-e",
+			PIN_MERGE_HARNESS,
+		];
+		c.mock.setScript({
+			rules: [
+				{ when: isFold, reply: foldReply },
+				{
+					when: isRangeSummary,
+					reply: req => ({
+						text: `MERGE-SUMMARY: I worked on ${needles(req.transcript).join(", ")} under the fork pin.`,
+					}),
+				},
+				{
+					when: r => r.last.includes("try writing profile"),
+					times: 1,
+					reply: { tools: [tool("autobio_profile", { action: "read" })] },
+				},
+				{
+					when: r => r.last.startsWith("tool:") && r.last.includes("readOnly: true"),
+					times: 1,
+					reply: {
+						tools: [tool("autobio_profile", { action: "write", body: "ILLEGAL-FORK-MUTATION.", expectedHash: "deadbeef" })],
+					},
+				},
+				{
+					when: r => r.last.includes("run range merge"),
+					times: 1,
+					reply: { tools: [tool("test_summarize_range", { budgetTokens: 350, focus: "post-pin findings" })] },
+				},
+			],
+			default: { text: "Acknowledged." },
+		});
 
+		// Turn 1 (pre-pin) + profileReadOnly check.
+		const r1 = await runOmp(c, turnPrompt(1, "try writing profile. "), { args: extraArgs });
+		k.eq(r1.code, 0, "run 1 exit code");
+		k.ok(r1.main.at(-1)?.last.includes("read-only"), "autobio_profile write refused when profileReadOnly: true");
+		k.ok(readFileSync(profilePath, "utf8").includes("PARENT-PROFILE-BODY."), "read-only profile file untouched on disk");
+
+		// Append pinned fork marker via test-pin command.
+		const rPin = await runOmp(c, "/test-pin fork:e2e|FORK-PIN-NEEDLE: isolated child work", { args: extraArgs });
+		k.eq(rPin.code, 0, "pin command exit code");
+
+		// Turns 2 & 3 (post-pin).
+		const r2 = await runOmp(c, turnPrompt(2), { args: extraArgs });
+		k.eq(r2.code, 0, "post-pin turn 2 exit code");
+		const r3 = await runOmp(c, turnPrompt(3), { args: extraArgs });
+		k.eq(r3.code, 0, "post-pin turn 3 exit code");
+
+		// Fold: must create separate pre-pin (L1-001) and post-pin (L1-002) segments, keeping FORK-PIN-NEEDLE verbatim!
+		const rFold = await runOmp(c, "/autobio fold --force", { args: extraArgs });
+		k.eq(rFold.code, 0, "fold command exit code");
+		const foldReqs = rFold.requests.filter(isFold);
+		k.eq(foldReqs.length, 2, "two separate L1 fold passes (pre-pin and post-pin)");
+		k.ok(!foldReqs[0]!.transcript.includes("FORK-PIN-NEEDLE"), "pre-pin fold has zero hindsight of fork pin");
+		k.ok(foldReqs[1]!.transcript.includes("FORK-PIN-NEEDLE"), "post-pin fold sees earlier fork pin");
+
+		// Turn 4: verify wire order [L1-001] -> [FORK-PIN-NEEDLE] -> [L1-002] AND invoke summarize-range over EventBus.
+		const rMerge = await runOmp(c, "Turn 4. Remember NEEDLE-T4. run range merge now.", { args: extraArgs });
+		k.eq(rMerge.code, 0, "merge run exit code");
+		const firstMain = rMerge.main[0]!;
+		const s1 = firstMain.transcript.indexOf(`${MEMORY_MARKER}L1-001`);
+		const pIdx = firstMain.transcript.indexOf("FORK-PIN-NEEDLE: isolated child work");
+		const s2 = firstMain.transcript.indexOf(`${MEMORY_MARKER}L1-002`);
+		k.ok(s1 >= 0 && pIdx > s1 && s2 > pIdx, "wire preserves [L1-001] -> [FORK-PIN-NEEDLE] -> [L1-002] order");
+
+		const mergeReqs = rMerge.requests.filter(isRangeSummary);
+		k.eq(mergeReqs.length, 1, "one range summary side call executed");
+		k.ok(mergeReqs[0]!.transcript.includes("FORK-PIN-NEEDLE"), "range summary includes anchor pin");
+		k.ok(mergeReqs[0]!.transcript.includes("NEEDLE-T2"), "range summary includes post-pin folded segment");
+		k.ok(mergeReqs[0]!.transcript.includes("NEEDLE-T3"), "range summary includes post-pin verbatim turn 3");
+		k.ok(!mergeReqs[0]!.transcript.includes("NEEDLE-T1"), "range summary excludes pre-pin history");
+
+		const mergeToolResult = rMerge.main[1]?.last ?? "";
+		k.ok(mergeToolResult.includes('"status":"ok"'), "test_summarize_range returned status ok");
+		k.ok(mergeToolResult.includes("MERGE-SUMMARY:"), "test_summarize_range returned first-person summary prose");
+
+		const [file] = sessionFiles(c);
+		const recorded = states(readSession(file!).entries);
+		k.eq(recorded.at(-1)?.segments.map(s => s.id), ["L1-001", "L1-002"], "range summary left session fold state untouched");
+	},
+};
+
+const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge];
 async function runScenario(scenario: Scenario, keep: boolean): Promise<{ ok: boolean; ms: number; failures: string[] }> {
 	const T = mkdtempSync(join(tmpdir(), `omp-autobio-e2e-${scenario.id}-`));
 	const c: Ctx = {

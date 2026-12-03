@@ -3,7 +3,7 @@ import type { AssistantMessage, Context, Effort, Model, SimpleStreamOptions } fr
 import { estimateMemorySegmentTokens } from "../../src/align.ts";
 import { type BranchEntryLike, buildActiveBranchSnapshot, countTokensExact, createEmptyAutobioState } from "../../src/branch.ts";
 import { DEFAULT_PROFILE_CONFIG } from "../../src/config.ts";
-import { STATE_ENTRY_TYPE } from "../../src/env.ts";
+import { AUTOBIO_PIN_CUSTOM_TYPE, STATE_ENTRY_TYPE } from "../../src/env.ts";
 import {
 	type CompleteFn,
 	type FoldContextDeps,
@@ -1013,5 +1013,233 @@ describe("SingleFlightFoldController", () => {
 		expect(prompt).not.toContain("REASONING-SCRATCHPAD");
 		expect(prompt).not.toContain("\n[my reasoning]\n");
 		expect(exactRequestTokens(h.calls[0]!) + h.calls[0]!.options.maxTokens!).toBeLessThanOrEqual(Math.floor(12_000 * 0.9));
+	});
+});
+
+describe("pinned fold barriers (autobio-pin)", () => {
+	function pinEntry(id: string, index: number, text: string, label?: string): BranchEntryLike {
+		return {
+			type: "custom_message",
+			id,
+			timestamp: new Date(T0 + index * 60_000).toISOString(),
+			customType: AUTOBIO_PIN_CUSTOM_TYPE,
+			content: text,
+			display: true,
+			attribution: "user",
+			...(label ? { details: { label } } : {}),
+		} as BranchEntryLike;
+	}
+
+	test("folds pre-pin and post-pin runs into separate segments with zero hindsight on pre-pin", async () => {
+		const branch: BranchEntryLike[] = [
+			...turnEntries({ id: "t1" }, 0),
+			pinEntry("pin1", 1, "PIN-IDENTITY-CANARY: worker beta", "fork:beta"),
+			...turnEntries({ id: "t2" }, 2),
+			...turnEntries({ id: "tail" }, 3),
+		];
+		const h = harness(branch, { budgets: { tailTargetTokens: 500 } });
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(h.calls).toHaveLength(2);
+		// Pass 1 (pre-pin t1): zero hindsight — never sees the pin or post-pin turns.
+		expect(h.calls[0]!.text).toContain("CANARY-t1");
+		expect(h.calls[0]!.text).not.toContain("PIN-IDENTITY-CANARY");
+		expect(h.calls[0]!.text).not.toContain("CANARY-t2");
+		// Pass 2 (post-pin t2): sees pre-pin memory + pinned marker in context, never sees Tail.
+		expect(h.calls[1]!.text).toContain("PIN-IDENTITY-CANARY");
+		expect(h.calls[1]!.text).toContain("CANARY-t2");
+		expect(h.calls[1]!.text).not.toContain("CANARY-tail");
+		// Two distinct segments that leave pin1 uncovered between them.
+		expect(result.state!.segments).toHaveLength(2);
+		expect(result.state!.segments[0]).toMatchObject({ id: "L1-001", startEntryId: "t1a", endEntryId: "t1d" });
+		expect(result.state!.segments[1]).toMatchObject({ id: "L1-002", startEntryId: "t2a", endEntryId: "t2d" });
+	});
+
+	test("skips a tiny pre-pin turn instead of wedging post-pin folding", async () => {
+		const branch: BranchEntryLike[] = [
+			...turnEntries({ id: "tiny", user: "short ping", toolOutput: "ok" }, 0),
+			pinEntry("pin1", 1, "PIN-IDENTITY-CANARY", "fork:tiny"),
+			...turnEntries({ id: "t2" }, 2),
+			...turnEntries({ id: "tail" }, 3),
+		];
+		const h = harness(branch, { budgets: { tailTargetTokens: 500 } });
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(h.calls).toHaveLength(1);
+		expect(h.calls[0]!.text).toContain("short ping");
+		expect(h.calls[0]!.text).toContain("PIN-IDENTITY-CANARY");
+		expect(h.calls[0]!.text).toContain("CANARY-t2");
+		expect(result.state!.segments).toHaveLength(1);
+		expect(result.state!.segments[0]).toMatchObject({ id: "L1-001", startEntryId: "t2a", endEntryId: "t2d" });
+	});
+
+	test("halving never merges across a pin and moves on to post-pin runs when the pre-pin run is at its floor", async () => {
+		const branch: BranchEntryLike[] = [
+			...turnEntries({ id: "t1" }, 0),
+			pinEntry("pin1", 1, "PIN-BARRIER", "fork:halve"),
+			...turnEntries({ id: "t2" }, 2),
+			...turnEntries({ id: "t3" }, 3),
+			...turnEntries({ id: "tail" }, 4),
+		];
+		// Pre-pin L1-001 is already at minSummaryTokens (400); post-pin L1-002 and L1-003 are 3000 tok each.
+		const state: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 4,
+			segments: [
+				seededSegment("L1-001", 1, "t1", "t1", 1, "PRE-PIN-FLOOR.", 400),
+				seededSegment("L1-002", 1, "t2", "t2", 3, "POST-PIN-A.", 3_000),
+				seededSegment("L1-003", 1, "t3", "t3", 4, "POST-PIN-B.", 3_000),
+			],
+		};
+		const h = harness([...branch, stateEntry("s0", state)], {
+			config: { minSummaryTokens: 400 },
+			budgets: { middleBudgetTokens: 3_500 },
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(result.halvingSteps).toBe(1);
+		expect(h.calls).toHaveLength(1);
+		expect(h.calls[0]!.text).toContain("POST-PIN-A");
+		expect(h.calls[0]!.text).toContain("POST-PIN-B");
+		expect(h.calls[0]!.text).toContain("PIN-BARRIER");
+		expect(h.calls[0]!.text).not.toContain("PRE-PIN-FLOOR");
+		expect(result.state!.segments.map(s => [s.id, s.startEntryId, s.endEntryId])).toEqual([
+			["L1-001", "t1a", "t1d"],
+			["L2-004", "t2a", "t3d"],
+		]);
+	});
+
+	test("keeps earlier valid pre-pin slice and leaves tiny unshrinkable pre-pin suffix verbatim before pin", async () => {
+		const branch: BranchEntryLike[] = [
+			...turnEntries({ id: "t1", user: `BIG-PRE ${"detail ".repeat(480)}`, toolOutput: "big ".repeat(480) }, 0),
+			...turnEntries({ id: "tiny2", user: "short pre-pin note ".repeat(24), toolOutput: "ok ".repeat(24) }, 1),
+			pinEntry("pin1", 2, "PIN-BARRIER", "fork:suffix"),
+			...turnEntries({ id: "t3", user: `POST-WORK ${"post ".repeat(300)}`, toolOutput: "res ".repeat(300) }, 3),
+			...turnEntries({ id: "tail" }, 4),
+		];
+		// Force t1 (~1020 tok) into slice 1 and tiny2 (~140 tok) into slice 2 via maxInputTokensPerPass, and make tiny2's summary longer than raw.
+		const h = harness(branch, {
+			config: { maxInputTokensPerPass: 1_080, minSummaryTokens: 150 },
+			budgets: { tailTargetTokens: 500 },
+			respond: call => {
+				if (call.text.includes("short pre-pin note")) {
+					return reply("Overly verbose summary ".repeat(45));
+				}
+				return reply("Compact factual summary.");
+			},
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		expect(result.state!.segments.map(s => [s.id, s.startEntryId, s.endEntryId])).toEqual([
+			["L1-001", "t1a", "t1d"],
+			["L1-002", "t3a", "t3d"],
+		]);
+	});
+
+	test("caps Stage 2 halving attempts (not only accepted replacements) at maxHalvingSteps across multiple pin-separated runs", async () => {
+		const branch: BranchEntryLike[] = [
+			...turnEntries({ id: "t1" }, 0),
+			pinEntry("pin1", 1, "PIN-1", "fork:1"),
+			...turnEntries({ id: "t2" }, 2),
+			pinEntry("pin2", 3, "PIN-2", "fork:2"),
+			...turnEntries({ id: "t3" }, 4),
+			...turnEntries({ id: "tail" }, 5),
+		];
+		const state: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 4,
+			segments: [
+				seededSegment("L1-001", 1, "t1", "t1", 1, "SEG-1.", 1_200),
+				seededSegment("L1-002", 1, "t2", "t2", 3, "SEG-2.", 1_200),
+				seededSegment("L1-003", 1, "t3", "t3", 5, "SEG-3.", 1_200),
+			],
+		};
+		// Return non-shrinking single-segment re-condensations (> 90% of input) so every attempt hits density floor.
+		const h = harness([...branch, stateEntry("s0", state)], {
+			config: { minSummaryTokens: 200, maxHalvingSteps: 1 },
+			budgets: { middleBudgetTokens: 1_500 },
+			respond: () => reply("dense prose ".repeat(900)),
+		});
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("noop");
+		expect(h.calls).toHaveLength(1);
+	});
+
+	test("persists dense singleton exhaustion across cycles so maxHalvingSteps=1 advances to reducible post-pin runs on retry", async () => {
+		const branch: BranchEntryLike[] = [
+			...turnEntries({ id: "t1" }, 0),
+			pinEntry("pin1", 1, "PIN-1", "fork:advance"),
+			...turnEntries({ id: "t2" }, 2),
+			...turnEntries({ id: "t3" }, 3),
+			...turnEntries({ id: "tail" }, 4),
+		];
+		const state: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 4,
+			segments: [
+				seededSegment("L1-001", 1, "t1", "t1", 1, "DENSE-PRE.", 1_200),
+				seededSegment("L1-002", 1, "t2", "t2", 3, "POST-A.", 1_200),
+				seededSegment("L1-003", 1, "t3", "t3", 4, "POST-B.", 1_200),
+			],
+		};
+		const exhaustedSingleSegments = new Set<string>();
+		const mk = () =>
+			harness([...branch, stateEntry("s0", state)], {
+				config: { minSummaryTokens: 200, maxHalvingSteps: 1 },
+				budgets: { middleBudgetTokens: 2_000 },
+				respond: call => {
+					if (call.text.includes("DENSE-PRE.")) return reply("dense prose ".repeat(900));
+					return reply("Compact merged post-pin memory.");
+				},
+			});
+
+		// Cycle 1: attempts dense pre-pin singleton L1-001, hits floor, records it, and defers remaining post-pin work.
+		const c1 = mk();
+		const r1 = await runTransactionalFold({ ...c1.deps, exhaustedSingleSegments });
+		expect(r1.status).toBe("noop");
+		expect(r1.deferred).toBe(true);
+		expect(c1.calls).toHaveLength(1);
+		expect(c1.calls[0]!.text).toContain("DENSE-PRE.");
+		expect(exhaustedSingleSegments.size).toBe(1);
+
+		// Cycle 2: skips dense L1-001 immediately and condenses the reducible post-pin pair in one dispatch.
+		const c2 = mk();
+		const r2 = await runTransactionalFold({ ...c2.deps, exhaustedSingleSegments });
+		expect(r2.status).toBe("folded");
+		expect(r2.halvingSteps).toBe(1);
+		expect(c2.calls).toHaveLength(1);
+		expect(c2.calls[0]!.text).toContain("POST-A.");
+		expect(c2.calls[0]!.text).toContain("POST-B.");
+		expect(c2.calls[0]!.text).not.toContain("DENSE-PRE.");
+		expect(r2.state!.segments.map(s => [s.id, s.startEntryId, s.endEntryId])).toEqual([
+			["L1-001", "t1a", "t1d"],
+			["L2-004", "t2a", "t3d"],
+		]);
+	});
+
+	test("maxHalvingSteps=0 never marks over-budget reducible Middle as deferred and reports halving disabled", async () => {
+		const branch: BranchEntryLike[] = [
+			...turnEntries({ id: "t1" }, 0),
+			...turnEntries({ id: "t2" }, 1),
+			...turnEntries({ id: "tail" }, 2),
+		];
+		const state: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			nextSeq: 3,
+			segments: [
+				seededSegment("L1-001", 1, "t1", "t1", 1, "SEG-A.", 1_200),
+				seededSegment("L1-002", 1, "t2", "t2", 2, "SEG-B.", 1_200),
+			],
+		};
+		const h = harness([...branch, stateEntry("s0", state)], {
+			config: { minSummaryTokens: 200, maxHalvingSteps: 0 },
+			budgets: { middleBudgetTokens: 1_500 },
+			respond: () => reply("Should never be called."),
+		});
+		const res = await runTransactionalFold(h.deps);
+		expect(res.status).toBe("noop");
+		expect(res.deferred).toBeUndefined();
+		expect(res.reason).toContain("maxHalvingSteps=0");
+		expect(h.calls).toHaveLength(0);
 	});
 });

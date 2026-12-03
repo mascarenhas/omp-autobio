@@ -43,6 +43,8 @@ export interface AutobioProfileConfig {
 	prompts?: AutobioPromptsConfig;
 	/** Whether to activate in subagents (ctx.agent.kind !== "main"). Default: false. */
 	enableInSubagents: boolean;
+	/** Prevent `autobio_profile` writes in this session (e.g. forked sessions inheriting a parent's profile). Default: false. */
+	profileReadOnly: boolean;
 }
 
 export interface AutobioProfileMatch {
@@ -193,6 +195,10 @@ export interface TurnUnit {
 	endTimestamp: number;
 	estimatedTokens: number;
 	toolsUsed: string[];
+	/** True when this turn unit is (or contains) a pinned fold-barrier marker (`autobio-pin`). */
+	pinned?: boolean;
+	/** Optional human-readable label carried on a pinned marker's `details.label`. */
+	pinLabel?: string;
 	/** Raw persisted message entries belonging to this turn unit (in branch order). */
 	entries: BranchMessageRecord[];
 }
@@ -204,6 +210,8 @@ export interface BranchMessageRecord {
 	entryType: "message" | "custom_message" | "branch_summary";
 	role: string;
 	customType?: string;
+	/** Optional human-readable label carried on an `autobio-pin` entry's `details.label`. */
+	pinLabel?: string;
 	/** Raw message object as persisted in the session entry. */
 	message: unknown;
 	estimatedTokens: number;
@@ -241,10 +249,18 @@ export interface PartitionPlan {
 	headTurns: TurnUnit[];
 	headEndEntryId: string | null;
 	existingSegments: FoldSegment[];
+	/** Pinned fold-barrier turns after `headTurns` (never folded; preserved verbatim in branch order). */
+	pinnedTurns: TurnUnit[];
+	/** Contiguous non-pinned unfolded runs separated by pinned barriers, in branch order. */
+	unfoldedMiddleRuns: TurnUnit[][];
 	unfoldedMiddleTurns: TurnUnit[];
+	/** Tiny pre-pin turns left verbatim behind a later segment because compressing them could not shrink them. */
+	retainedVerbatimTurns: TurnUnit[];
 	tailTurns: TurnUnit[];
 	headTokens: number;
 	middleSegmentTokens: number;
+	pinnedTokens: number;
+	retainedVerbatimTokens: number;
 	unfoldedMiddleTokens: number;
 	tailTokens: number;
 	totalMessageTokens: number;
@@ -255,6 +271,10 @@ export type FoldOutcomeStatus = "folded" | "noop" | "unfit" | "blocked" | "abort
 export interface FoldResult {
 	status: FoldOutcomeStatus;
 	reason: string;
+	/** True when Stage 2 stopped at `maxHalvingSteps` while another segment run remains reducible on a subsequent cycle. */
+	deferred?: boolean;
+	/** Provisional dense-singleton cache keys discovered on newly created segments; promote only when `state` is published. */
+	denseSingleSegments?: string[];
 	state?: AutobioStateV1;
 	addedSegments?: FoldSegment[];
 	halvingSteps?: number;
@@ -285,6 +305,7 @@ export interface RuntimeStatusSnapshot {
 		loaded: boolean;
 		tokens: number;
 		pendingCreation?: boolean;
+		readOnly?: boolean;
 	};
 	modelId?: string;
 	transport: TransportSupport;
@@ -297,13 +318,21 @@ export interface RuntimeStatusSnapshot {
 	headTokens: number;
 	/** Estimated token cost of an active pre-Autobio native compaction summary, or 0. */
 	compactionSummaryTokens?: number;
+	/** Estimated token cost of pinned fold-barrier turns after `headTurns`, or 0. */
+	pinnedTokens?: number;
+	/** Number of pinned fold-barrier turns after `headTurns`. */
+	pinnedCount?: number;
 	middleTokens: number;
 	unfoldedMiddleTokens: number;
+	/** Estimated token cost of tiny pre-pin verbatim turns left behind a later segment, or 0. */
+	retainedVerbatimTokens?: number;
 	tailTokens: number;
 	/** Total tokens locally projected as removed by pre-change assistant reasoning scrubbing, or 0. */
 	scrubbedPreChangeTokens?: number;
 	/** Portion of `scrubbedPreChangeTokens` removed from locked Head opening turns (already subtracted from `headTokens`). */
 	scrubbedHeadTokens?: number;
+	/** Portion of `scrubbedPreChangeTokens` removed from pinned turns (already subtracted from `pinnedTokens`). */
+	scrubbedPinnedTokens?: number;
 	/** Portion of `scrubbedPreChangeTokens` removed from unfolded Middle / Tail verbatim turns. */
 	scrubbedVerbatimTokens?: number;
 	/** Authoritative compiled context tokens for the next request (provider-anchored when valid, else tokenizer). */
@@ -320,4 +349,58 @@ export interface ModelCallerIdentity {
 	model: Model;
 	modelKey: string;
 	sessionId: string;
+}
+
+export interface SummarizeRangeUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens: number;
+	costTotal: number;
+}
+
+export interface SummarizeRangeOptions {
+	/** Inclusive start entry ID (e.g. a fork's `autobio-pin` entry). Defaults to latest `autobio-pin`, or activeStart if none. */
+	fromEntryId?: string;
+	/** Inclusive end entry ID; defaults to the active branch leaf. */
+	toEntryId?: string;
+	/** Target summary length in tokens (clamped to `[100, effectiveBudget * 0.5]`). */
+	budgetTokens: number;
+	/** Optional focus guidance from the caller (prioritizes what to emphasize without overriding factual fidelity). */
+	focus?: string;
+	/** Optional voice/persona label for neutral framing; defaults to `config.personaName ?? profileRef?.name`. */
+	personaName?: string;
+	signal?: AbortSignal;
+	/** Optional per-pass usage callback so callers (e.g. swarms) can meter side-call spend. */
+	onUsage?: (usage: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost?: { total: number } }, model: Model) => void;
+}
+
+export interface SummarizeRangeResult {
+	status: "ok" | "empty" | "blocked" | "aborted" | "unfit" | "error";
+	reason?: string;
+	summary?: string;
+	summaryTokens?: number;
+	/** Resolved inclusive start entry ID of the requested range. */
+	fromEntryId?: string;
+	/** Resolved inclusive end entry ID of the requested range. */
+	toEntryId?: string;
+	/** Entry ID of the last conversation record actually included in the summary (may precede trailing state/config entries). */
+	lastIncludedEntryId?: string;
+	startTurn?: number;
+	endTurn?: number;
+	segmentIdsIncluded?: string[];
+	verbatimTurnsIncluded?: number;
+	passes?: number;
+	modelKey?: string;
+	servedModel?: string;
+	usage?: SummarizeRangeUsage;
+}
+
+export interface SummarizeRangeEventPayload {
+	version: 1;
+	sessionId?: string;
+	options: SummarizeRangeOptions;
+	/** Invoked synchronously during `pi.events.emit` by the bound `omp-autobio` runtime. */
+	respond: (promise: Promise<SummarizeRangeResult>) => void;
 }

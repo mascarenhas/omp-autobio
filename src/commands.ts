@@ -62,15 +62,17 @@ export function formatWidgetLine(status: RuntimeStatusSnapshot): string {
 	if (!status.active) return `autobio${name}: inactive (${status.inactiveReason ?? "unknown reason"})`;
 	const budget = status.budgets?.effectiveBudget ?? 0;
 	const percent = budget > 0 ? Math.round((status.compiledTokens / budget) * 100) : 0;
-	// Reconcile H + (C) + M + T consistently with status/timeline:
+	// Reconcile H + (C) + (P) + M + T consistently with status/timeline:
 	// - Show C when an active pre-Autobio native compaction summary is present.
-	// - When total >= H + C + M, T is the exact residual (wire-implied verbatim when provider-anchored,
+	// - Show P when pinned fold-barrier turns (`autobio-pin`) are present.
+	// - When total >= H + C + P + M, T is the exact residual (wire-implied verbatim when provider-anchored,
 	//   or post-scrub verbatim under the local tokenizer).
-	// - When local static estimates (H + C + M) exceed the provider total, disclose T as local rather
+	// - When local static estimates (H + C + P + M) exceed the provider total, disclose T as local rather
 	//   than clamping to 0 and pretending H + M + 0 equals a smaller total.
 	const compaction = status.compactionSummaryTokens ?? 0;
-	const rawVerbatim = status.tailTokens + status.unfoldedMiddleTokens;
-	const residual = status.compiledTokens - status.headTokens - compaction - status.middleTokens;
+	const pinned = status.pinnedTokens ?? 0;
+	const rawVerbatim = status.tailTokens + status.unfoldedMiddleTokens + (status.retainedVerbatimTokens ?? 0);
+	const residual = status.compiledTokens - status.headTokens - compaction - pinned - status.middleTokens;
 	const hasMeasured = Boolean(status.budgets || status.compiledTokens > 0);
 	const tailDisplay = !hasMeasured
 		? compactTokens(rawVerbatim)
@@ -78,6 +80,7 @@ export function formatWidgetLine(status: RuntimeStatusSnapshot): string {
 			? compactTokens(residual)
 			: `~${compactTokens(rawVerbatim)} (local)`;
 	const compactionPart = compaction > 0 ? ` · C ${compactTokens(compaction)}` : "";
+	const pinnedPart = pinned > 0 ? ` · P ${compactTokens(pinned)}` : "";
 	const stagedTag = status.stagedFold
 		? status.stagedFold.halvingSteps > 0 && status.stagedFold.netSegmentDelta <= 0
 			? "[condensed staged]"
@@ -95,7 +98,7 @@ export function formatWidgetLine(status: RuntimeStatusSnapshot): string {
 	].filter(Boolean);
 	const segments = `${status.segmentCount} seg${status.segmentCount === 1 ? "" : "s"}`;
 	const totalPrefix = status.tokenSource === "provider-anchored" ? "" : "~";
-	return `autobio${name}: H ${compactTokens(status.headTokens)}${compactionPart} · M ${compactTokens(status.middleTokens)} (${segments}) · T ${tailDisplay} · ${totalPrefix}${compactTokens(status.compiledTokens)}/${compactTokens(budget)} (${percent}%)${tags.length ? ` ${tags.join(" ")}` : ""}`;
+	return `autobio${name}: H ${compactTokens(status.headTokens)}${compactionPart}${pinnedPart} · M ${compactTokens(status.middleTokens)} (${segments}) · T ${tailDisplay} · ${totalPrefix}${compactTokens(status.compiledTokens)}/${compactTokens(budget)} (${percent}%)${tags.length ? ` ${tags.join(" ")}` : ""}`;
 }
 
 function report(ctx: ExtensionContext, text: string, level: Level = "info"): void {
@@ -181,9 +184,8 @@ function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: 
 	const modelLabel = `${status.modelId ?? "none"}${status.transport.supported ? "" : ` (unsupported: ${status.transport.reason})`}`;
 	const profile = status.agentProfile;
 	const profileLabel = profile
-		? `${profile.name} at ${profile.path} (${profile.loaded ? `~${profile.tokens} tokens` : "pending: not written yet"})`
+		? `${profile.name} at ${profile.path} (${profile.loaded ? `~${profile.tokens} tokens` : "pending: not written yet"}${profile.readOnly ? ", read-only" : ""})`
 		: "none bound";
-
 	const plain: string[] = [
 		`${EXTENSION_NAME}: ${stateLabel}`,
 		`model: ${modelLabel}`,
@@ -199,10 +201,12 @@ function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: 
 		const { budgets, plan } = measured;
 		const percent = budgets.effectiveBudget > 0 ? Math.round((status.compiledTokens / budgets.effectiveBudget) * 100) : 0;
 		const compactionSummaryTokens = measured.snapshot.compactionSummaryTokens;
+		const pinnedTokens = status.pinnedTokens ?? plan.pinnedTokens;
 		const scrubbedHeadTokens = measured.contextMeasurement.scrubbedHeadTokens;
+		const scrubbedPinnedTokens = measured.contextMeasurement.scrubbedPinnedTokens;
 		const scrubbedVerbatimTokens = measured.contextMeasurement.scrubbedVerbatimTokens;
-		const rawVerbatim = status.unfoldedMiddleTokens + status.tailTokens;
-		const residual = status.compiledTokens - status.headTokens - status.middleTokens - compactionSummaryTokens;
+		const rawVerbatim = status.unfoldedMiddleTokens + status.tailTokens + plan.retainedVerbatimTokens;
+		const residual = status.compiledTokens - status.headTokens - pinnedTokens - status.middleTokens - compactionSummaryTokens;
 		const contextTotal =
 			status.tokenSource === "provider-anchored"
 				? `${status.compiledTokens} of ${budgets.effectiveBudget} tokens (${percent}%, provider-anchored; tokenizer est ~${status.localCompiledTokens})`
@@ -210,9 +214,19 @@ function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: 
 		const thresholds = `soft ${budgets.softThresholdTokens}, auto ${budgets.autoThresholdTokens}, hard ${budgets.hardThresholdTokens}`;
 		const headScrubNote = scrubbedHeadTokens > 0 ? `; -${scrubbedHeadTokens} pre-change reasoning scrubbed` : "";
 		const headLine = `~${status.headTokens} tokens (system prompt, tools, profile${plan.headTurns.length ? `, ${plan.headTurns.length} locked turn(s)` : ""}${headScrubNote})`;
+		const pinnedScrubNote = scrubbedPinnedTokens > 0 ? `; -${scrubbedPinnedTokens} pre-change reasoning scrubbed` : "";
+		const pinnedLine =
+			plan.pinnedTurns.length > 0
+				? `${plan.pinnedTurns.length} marker(s), ~${pinnedTokens} tokens (turns ${plan.pinnedTurns.map(t => t.turn).join(", ")}${pinnedScrubNote})`
+				: "";
 		const rawUnit = status.tokenSource === "provider-anchored" || scrubbedVerbatimTokens > 0 ? "raw tokens" : "tokens";
-		const middleLine = `${status.segmentCount} segment(s), ~${status.middleTokens} tokens (budget ${budgets.middleBudgetTokens}); ${plan.unfoldedMiddleTurns.length} turn(s) not folded yet, ~${status.unfoldedMiddleTokens} ${rawUnit}`;
-		const staticLabel = compactionSummaryTokens > 0 ? "Head+Compaction+Middle" : "Head+Middle";
+		const retainedNote =
+			plan.retainedVerbatimTurns.length > 0
+				? `; ${plan.retainedVerbatimTurns.length} retained pre-pin turn(s), ~${plan.retainedVerbatimTokens} ${rawUnit}`
+				: "";
+		const middleLine = `${status.segmentCount} segment(s), ~${status.middleTokens} tokens (budget ${budgets.middleBudgetTokens}); ${plan.unfoldedMiddleTurns.length} turn(s) not folded yet, ~${status.unfoldedMiddleTokens} ${rawUnit}${retainedNote}`;
+		const staticParts = ["Head", ...(compactionSummaryTokens > 0 ? ["Compaction"] : []), ...(pinnedTokens > 0 ? ["Pinned"] : []), "Middle"];
+		const staticLabel = staticParts.join("+");
 		const verbatimNote =
 			status.tokenSource === "provider-anchored"
 				? residual < 0
@@ -228,6 +242,7 @@ function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: 
 			`context: ${contextTotal}; ${thresholds}`,
 			`  head: ${headLine}`,
 			...(compactionSummaryTokens > 0 ? [`  prior compaction: ~${compactionSummaryTokens} tokens`] : []),
+			...(pinnedLine ? [`  pinned: ${pinnedLine}`] : []),
 			`  middle: ${middleLine}`,
 			`  tail: ${tailLine}`,
 		);
@@ -235,6 +250,7 @@ function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: 
 			`- **Context:** ${contextTotal} (${thresholds})`,
 			`  - **Head:** ${headLine}`,
 			...(compactionSummaryTokens > 0 ? [`  - **Prior compaction:** ~${compactionSummaryTokens} tokens`] : []),
+			...(pinnedLine ? [`  - **Pinned:** ${pinnedLine}`] : []),
 			`  - **Middle:** ${middleLine}`,
 			`  - **Tail:** ${tailLine}`,
 		);
@@ -423,7 +439,7 @@ async function migrate(pi: ExtensionAPI, runtime: AutobioRuntime, ctx: Extension
 		report(ctx, `Cannot migrate on this model: ${transport.reason}.`, "error");
 		return;
 	}
-	await runtime.updateSessionConfig(ctx, { enabled: true, agentProfile: ref });
+	await runtime.updateSessionConfig(ctx, { enabled: true, agentProfile: ref, overrides: { profileReadOnly: false } });
 	let prompt = buildMigrationPrompt(ref);
 	if (existing === "profile") {
 		prompt += '\n\nA profile already exists at that path: read it first (action "read") and pass its contentHash as expectedHash when you write.';
@@ -452,7 +468,7 @@ async function attach(runtime: AutobioRuntime, ctx: ExtensionCommandContext, spe
 		report(ctx, `No readable agent profile "${spec}".`, "error");
 		return;
 	}
-	await runtime.updateSessionConfig(ctx, { enabled: true, agentProfile: ref });
+	await runtime.updateSessionConfig(ctx, { enabled: true, agentProfile: ref, overrides: { profileReadOnly: false } });
 	report(
 		ctx,
 		`Profile "${ref.name}" is bound to this session; it joins the Foundation Head at the next prompt.${runtime.active ? "" : ` Autobiographical context is inactive: ${runtime.inactiveReason}.`}`,
@@ -484,7 +500,7 @@ async function run(pi: ExtensionAPI, runtime: AutobioRuntime, raw: string, ctx: 
 				report(ctx, "No profile is bound to this session.");
 				break;
 			}
-			await runtime.updateSessionConfig(ctx, { agentProfile: null });
+			await runtime.updateSessionConfig(ctx, { agentProfile: null, overrides: { profileReadOnly: false } });
 			report(ctx, "Profile detached; the Foundation Head drops it at the next prompt.");
 			break;
 		case "profile": {

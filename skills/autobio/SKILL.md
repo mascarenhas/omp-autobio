@@ -64,8 +64,16 @@ write rewrites the start of your context, which is expensive and makes the
 profile drift toward recent events. Chronology already has a home in the
 Middle.
 
-## Tools
+## Pinned markers
 
+A session (for example, a forked branch) may contain pinned markers
+(`autobio-pin`) establishing a branch identity or standing boundary. Pinned
+markers stay verbatim in context and act as fold barriers: turns before and
+after a pinned marker still fold normally into separate segments, and halving
+never merges across a pin. `autobio_timeline` lists any active pinned markers
+separately from folded segments and the Tail.
+
+## Tools
 Search, read, timeline, scout, and fold act on this session's history only.
 The profile is a file: a write changes it for every session bound to it, from
 each session's next prompt. Search, read, timeline, and profile cost nothing;
@@ -81,10 +89,11 @@ scout and fold call a model.
 
 A write fails, and changes nothing, when the file changed since your read
 (read again, merge, retry), when a file already exists and you sent no
-`expectedHash`, or when the body exceeds the profile ceiling of 35% of the
-context budget. Frontmatter fields you did not set (model, tools, and others)
-are preserved. The new profile takes effect at the start of your next prompt,
-not in the middle of the current one.
+`expectedHash`, when the bound profile is read-only (e.g. inherited from a
+parent session in a fork), or when the body exceeds the profile ceiling of
+35% of the context budget. Frontmatter fields you did not set (model, tools,
+and others) are preserved. The new profile takes effect at the start of your
+next prompt, not in the middle of the current one.
 
 Write rarely. Good reasons: a lasting change in who you are or how you work,
 a durable new relationship, or a correction of something false. Rewrite the

@@ -14,12 +14,12 @@ import type { ExtensionAPI, ExtensionCommandContext, ToolDefinition } from "@oh-
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { formatWidgetLine } from "../../src/commands.ts";
-import { CONFIG_ENTRY_TYPE, EXTENSION_NAME, STATE_ENTRY_TYPE } from "../../src/env.ts";
+import { AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, EXTENSION_NAME, STATE_ENTRY_TYPE, SUMMARIZE_RANGE_EVENT } from "../../src/env.ts";
 import type { CompleteFn } from "../../src/fold.ts";
 import { type AutobioRuntime, installAutobio } from "../../src/index.ts";
 import { SUPPRESSED_SETTING_IDS } from "../../src/suppression.ts";
 import { OWNED_TOOL_NAMES } from "../../src/tools.ts";
-import type { AutobioSessionConfigEntry, AutobioStateV1, FoldSegment } from "../../src/types.ts";
+import type { AutobioSessionConfigEntry, AutobioStateV1, FoldSegment, SummarizeRangeEventPayload, SummarizeRangeResult } from "../../src/types.ts";
 
 const T0 = 1_796_000_000_000;
 const BASE_SYSTEM = ["You are a test agent."];
@@ -261,14 +261,32 @@ class FakeHost {
 	newSessionCalls = 0;
 	/** While set, fold completions wait on it (a slow provider). */
 	foldGate: Promise<void> | undefined;
+	/** Last AbortSignal passed to a fold/merge side call. */
+	lastSideSignal: AbortSignal | undefined;
 	/** Optional custom fold summary prose for tests exercising specific compression ratios. */
 	foldResponder: ((call: FoldCall) => string) | undefined;
-	/** Called when a run has settled: from here on a headless host is free to exit. */
 	onSettle: ((host: FakeHost) => void) | undefined;
 	/** Extra provider payload fields, as a provider adapter would add them. */
 	payloadExtras: Record<string, unknown> = {};
 	#command: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
 	#callSeq = 0;
+	readonly #eventListeners = new Map<string, Set<(data: unknown) => void>>();
+	readonly events = {
+		on: (channel: string, handler: (data: unknown) => void) => {
+			let set = this.#eventListeners.get(channel);
+			if (!set) {
+				set = new Set();
+				this.#eventListeners.set(channel, set);
+			}
+			set.add(handler);
+			return () => {
+				set?.delete(handler);
+			};
+		},
+		emit: (channel: string, data: unknown) => {
+			for (const handler of this.#eventListeners.get(channel) ?? []) handler(data);
+		},
+	};
 
 	constructor(options: HostOptions) {
 		this.cwd = options.cwd;
@@ -279,7 +297,8 @@ class FakeHost {
 		this.kind = options.kind ?? "main";
 		this.hasUI = options.hasUI ?? true;
 		// A provider that answers late and ignores cancellation: the worst case for a cancelled fold.
-		const complete: CompleteFn = async (requestModel, context) => {
+		const complete: CompleteFn = async (requestModel, context, callOptions) => {
+			this.lastSideSignal = callOptions?.signal;
 			const body = (context as Context).messages.map(message => (typeof message.content === "string" ? message.content : "")).join("\n");
 			if (JSON.stringify((context as Context).systemPrompt ?? "").includes("read-only retrieval scout")) {
 				this.scoutModels.push(requestModel);
@@ -288,10 +307,12 @@ class FakeHost {
 			const call: FoldCall = { model: requestModel, text: JSON.stringify(context), tools: (context as Context).tools };
 			this.foldCalls.push(call);
 			if (this.foldGate) await this.foldGate;
+			if (callOptions?.signal?.aborted) return this.#assistant({ text: "" }, requestModel, "aborted") as unknown as AssistantMessage;
 			return this.#assistant({ text: this.foldResponder ? this.foldResponder(call) : summaryFor(call.text) }, requestModel, "stop") as unknown as AssistantMessage;
 		};
 		const pi = {
 			zod,
+			events: this.events,
 			on: (event: string, handler: Handler) => {
 				this.handlers.set(event, [...(this.handlers.get(event) ?? []), handler]);
 			},
@@ -414,6 +435,13 @@ class FakeHost {
 
 	command(args: string): Promise<void> {
 		return this.#command!(args, this.ctx());
+	}
+
+	async callTool(name: string, params: Record<string, unknown>): Promise<{ text: string; isError?: boolean; details?: unknown }> {
+		const tool = this.tools.get(name)!;
+		const res = await tool.execute(`tc-${++this.#callSeq}`, params as never, undefined, undefined, this.ctx());
+		const text = res.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		return { text, isError: (res as { isError?: boolean }).isError, details: res.details };
 	}
 
 	get widget(): string | undefined {
@@ -2518,5 +2546,436 @@ describe("retrieval tools and reports", () => {
 		await hp.command("status");
 		expect(hp.sentMessages.at(-1)!.content).toContain(`-${stPre.scrubbedHeadTokens} pre-change reasoning scrubbed`);
 		expect(hp.sentMessages.at(-1)!.content).not.toContain("post-scrub verbatim");
+	});
+});
+
+describe("v0.2.0: profileReadOnly, inherited Head preservation, autobio-pin, and summarize-range event", () => {
+	test("profileReadOnly permits reads, refuses writes, reports read-only in status/timeline, and clears on /autobio attach or detach", async () => {
+		const ws = workspace({ enabled: true, agentProfile: "vega", profileReadOnly: true });
+		const profilePath = writeProfile(ws, "vega", "PARENT-IDENTITY-ORIGINAL.");
+		const h = await host(ws);
+		await h.prompt("hello", [{ text: "hi" }]);
+
+		const readRes = await h.callTool("autobio_profile", { action: "read" });
+		expect(readRes.isError).toBeFalsy();
+		expect(readRes.text).toContain("PARENT-IDENTITY-ORIGINAL.");
+		expect(readRes.text).toContain("readOnly: true");
+
+		const writeRes = await h.callTool("autobio_profile", {
+			action: "write",
+			body: "FORK-MUTATED-IDENTITY.",
+			expectedHash: "ignored",
+		});
+		expect(writeRes.isError).toBe(true);
+		expect(writeRes.text).toContain("read-only");
+		expect(readFileSync(profilePath, "utf8")).toContain("PARENT-IDENTITY-ORIGINAL.");
+		expect(readFileSync(profilePath, "utf8")).not.toContain("FORK-MUTATED-IDENTITY.");
+
+		await h.command("status");
+		expect(h.sentMessages.at(-1)!.content).toContain("read-only");
+		const tl = await h.callTool("autobio_timeline", {});
+		expect(tl.text).toContain("read-only");
+
+		// /autobio attach to a new profile clears profileReadOnly so curation works again.
+		const childPath = writeProfile(ws, "forkling", "FORKLING-IDENTITY.");
+		await h.command("attach forkling");
+		const r2 = await h.callTool("autobio_profile", { action: "read" });
+		const hash = /contentHash: ([0-9a-f]+)/.exec(r2.text)![1]!;
+		const w2 = await h.callTool("autobio_profile", { action: "write", body: "FORKLING-UPDATED.", expectedHash: hash });
+		expect(w2.isError).toBeFalsy();
+		expect(readFileSync(childPath, "utf8")).toContain("FORKLING-UPDATED.");
+	});
+
+	test("inherited systemPrompt already carrying an identical Autobio Head block keeps exact block order without duplicating or bumping prefixGeneration", async () => {
+		const ws = workspace({ enabled: true, agentProfile: "vega" });
+		writeProfile(ws, "vega", "SHARED-IDENTITY.");
+		const store = createStore();
+		const parent = await host(ws, { store, model: SIGNED });
+		parent.postStartSystemBlocks = ["TRAILER-FROM-OTHER-EXTENSION"];
+		await parent.prompt("parent turn", [{ thinking: "parent reasoning", signature: "sig-parent", text: "parent reply" }]);
+		const parentSystem = [...parent.wire.at(-1)!.system];
+		const parentPrefixGen = parent.runtime.snapshot(parent.ctx()).state.prefixGeneration;
+
+		// Fork inherits parent's exact wire systemPrompt (which already contains Autobio Head before TRAILER)
+		// and marks profileReadOnly: true without rewriting the Head digest.
+		const fork = await host(ws, { store, model: SIGNED });
+		fork.committedSystemPrompt = [...parentSystem];
+		const forkEntry: AutobioSessionConfigEntry = {
+			version: 1,
+			enabled: true,
+			agentProfile: { name: "vega", path: join(ws.agentDir, "agents", "vega.md") },
+			overrides: { profileReadOnly: true },
+		};
+		fork.sm.appendCustomEntry(CONFIG_ENTRY_TYPE, forkEntry);
+		await fork.runtime.rehydrate(fork.ctx());
+
+		// Fire before_agent_start with parentSystem directly: should return undefined (no rewrite, no duplication).
+		const res = await fork.emit("before_agent_start", { prompt: "fork go", systemPrompt: [...parentSystem] });
+		expect(res).toBeUndefined();
+		expect(fork.runtime.snapshot(fork.ctx()).state.prefixGeneration).toBe(parentPrefixGen);
+		expect(parentSystem.filter(b => b.startsWith(KERNEL_MARKER))).toHaveLength(1);
+	});
+
+	test("autobio-pin stays verbatim between pre-pin and post-pin folded segments, shows P in widget/status/timeline, and serves SUMMARIZE_RANGE_EVENT read-only", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 7_500, tailTokens: 450, minSummaryTokens: 100 });
+		const h = await host(ws);
+		await h.prompt(turnText(1), [{ text: "pre1 done" }]);
+		await h.prompt(turnText(2), [{ text: "pre2 done" }]);
+		// Append a pinned fork identity marker via custom_message.
+		const pinId = `e${++h.sm.store.nextEntry}`;
+		h.sm.data.entries.set(pinId, {
+			type: "custom_message",
+			id: pinId,
+			parentId: h.sm.data.leafId,
+			timestamp: new Date(h.sm.tick()).toISOString(),
+			customType: AUTOBIO_PIN_CUSTOM_TYPE,
+			content: "FORK-IDENTITY-PIN: investigate storage bottleneck",
+			display: true,
+			attribution: "user",
+			details: { label: "fork:storage" },
+		} as unknown as Entry);
+		h.sm.data.leafId = pinId;
+
+		await h.prompt(turnText(3), [{ text: "post1 done" }]);
+		await h.prompt(turnText(4), [{ text: "post2 done" }]);
+		await h.command("fold --force");
+
+		const segs = h.segments();
+		expect(segs).toHaveLength(2);
+		expect(h.wire.length).toBeGreaterThan(0);
+		await h.prompt("post3 verbatim check", [{ text: "post3 done" }]);
+		const latestWire = h.wire.at(-1)!;
+		const wireMsgs = latestWire.messages.map(m => JSON.stringify(m));
+		const seg1Idx = wireMsgs.findIndex(m => m.includes(`[Autobiographical Memory ${segs[0]!.id}`));
+		const pinIdx = wireMsgs.findIndex(m => m.includes("FORK-IDENTITY-PIN: investigate storage bottleneck"));
+		const seg2Idx = wireMsgs.findIndex(m => m.includes(`[Autobiographical Memory ${segs[1]!.id}`));
+		expect(seg1Idx).toBeGreaterThanOrEqual(0);
+		expect(pinIdx).toBeGreaterThan(seg1Idx);
+		expect(seg2Idx).toBeGreaterThan(pinIdx);
+
+		const status = h.runtime.status(h.ctx());
+		expect(status.pinnedCount).toBe(1);
+		expect(status.pinnedTokens).toBeGreaterThan(0);
+		expect(formatWidgetLine(status)).toContain(" · P ");
+		await h.command("status");
+		expect(h.sentMessages.at(-1)!.content).toContain("**Pinned:**");
+		const tl = await h.callTool("autobio_timeline", {});
+		expect(tl.text).toContain("## Pinned markers");
+		expect(tl.text).toContain("fork:storage");
+
+		// Emit SUMMARIZE_RANGE_EVENT over pi.events — strictly read-only, scoped from pin onward.
+		const leafBefore = h.sm.getLeafId();
+		const segCountBefore = h.segments().length;
+		let pending: Promise<SummarizeRangeResult> | undefined;
+		const payload: SummarizeRangeEventPayload = {
+			version: 1,
+			sessionId: h.sm.getSessionId(),
+			options: { budgetTokens: 350, focus: "storage bottleneck conclusions" },
+			respond: promise => {
+				pending = promise;
+			},
+		};
+		h.events.emit(SUMMARIZE_RANGE_EVENT, payload);
+		expect(pending).toBeDefined();
+		const mergeResult = await pending!;
+		expect(mergeResult.status).toBe("ok");
+		expect(mergeResult.fromEntryId).toBe(pinId);
+		expect(mergeResult.segmentIdsIncluded).toEqual([segs[1]!.id]);
+		expect(mergeResult.verbatimTurnsIncluded).toBe(2);
+		expect(h.sm.getLeafId()).toBe(leafBefore);
+		expect(h.segments().length).toBe(segCountBefore);
+		const lastCallText = h.foldCalls.at(-1)!.text;
+		expect(lastCallText).toContain("FORK-IDENTITY-PIN: investigate storage bottleneck");
+		expect(lastCallText).toContain("post3 verbatim check");
+		expect(lastCallText).not.toContain("CANARY-T1");
+
+		// Wrong sessionId is ignored; session_shutdown unsubscribes.
+		let wrongSessionPending: Promise<SummarizeRangeResult> | undefined;
+		h.events.emit(SUMMARIZE_RANGE_EVENT, {
+			version: 1,
+			sessionId: "other-session-id",
+			options: { budgetTokens: 350 },
+			respond: (p: Promise<SummarizeRangeResult>) => {
+				wrongSessionPending = p;
+			},
+		});
+		expect(wrongSessionPending).toBeUndefined();
+
+		await h.emit("session_shutdown", {});
+		let afterShutdownPending: Promise<SummarizeRangeResult> | undefined;
+		h.events.emit(SUMMARIZE_RANGE_EVENT, {
+			version: 1,
+			sessionId: h.sm.getSessionId(),
+			options: { budgetTokens: 350 },
+			respond: (p: Promise<SummarizeRangeResult>) => {
+				afterShutdownPending = p;
+			},
+		});
+		expect(afterShutdownPending).toBeUndefined();
+	});
+
+	test("SUMMARIZE_RANGE_EVENT never publishes or consumes a staged fold (whether ok, invalid-budget, or aborted) and aborts in-flight on shutdown", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 7_500, tailTokens: 450, minSummaryTokens: 100 });
+		const h = await host(ws);
+		await h.prompt(turnText(1), [{ text: "t1 done" }]);
+		await h.prompt(turnText(2), [{ text: "t2 done" }]);
+		await h.prompt(turnText(3), [{ text: "t3 done" }]);
+		// Stage a fold while streaming so it stays pending when idle until explicitly published on next turn.
+		h.idle = false;
+		const staged = await h.runtime.requestFold(h.ctx(), { force: true });
+		expect(staged.result.status).toBe("folded");
+		expect(staged.deferred).toBe(true);
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		h.idle = true;
+
+		const leafBefore = h.sm.getLeafId();
+		const stateBefore = JSON.stringify(h.runtime.snapshot(h.ctx()).state);
+
+		// 1) Invalid budget refused — staged fold and leaf untouched.
+		const bad = await h.runtime.summarizeRange(h.ctx(), { budgetTokens: 0 });
+		expect(bad.status).toBe("error");
+		expect(h.sm.getLeafId()).toBe(leafBefore);
+		expect(JSON.stringify(h.runtime.snapshot(h.ctx()).state)).toBe(stateBefore);
+		expect(h.runtime.fold.hasStaged).toBe(true);
+
+		// 2) Already-aborted signal refused — staged fold and leaf untouched.
+		const preAborted = new AbortController();
+		preAborted.abort();
+		const aborted = await h.runtime.summarizeRange(h.ctx(), { budgetTokens: 300, signal: preAborted.signal });
+		expect(aborted.status).toBe("aborted");
+		expect(h.sm.getLeafId()).toBe(leafBefore);
+		expect(JSON.stringify(h.runtime.snapshot(h.ctx()).state)).toBe(stateBefore);
+		expect(h.runtime.fold.hasStaged).toBe(true);
+
+		// 3) Successful summary — STILL does not publish or consume the staged fold.
+		const ok = await h.runtime.summarizeRange(h.ctx(), { budgetTokens: 300 });
+		expect(ok.status).toBe("ok");
+		expect(h.sm.getLeafId()).toBe(leafBefore);
+		expect(JSON.stringify(h.runtime.snapshot(h.ctx()).state)).toBe(stateBefore);
+		expect(h.runtime.fold.hasStaged).toBe(true);
+
+		// 4) session_shutdown aborts an in-flight range summary.
+		const ws2 = workspace({ ...FOLDING_CONFIG, budgetTokens: 7_500, tailTokens: 450, minSummaryTokens: 100 });
+		const h2 = await host(ws2);
+		await h2.prompt(turnText(1), [{ text: "done" }]);
+		const gate = Promise.withResolvers<void>();
+		h2.foldGate = gate.promise;
+		const inflight = h2.runtime.summarizeRange(h2.ctx(), { budgetTokens: 300 });
+		await nextMacrotask();
+		expect(h2.lastSideSignal?.aborted).toBe(false);
+		await h2.emit("session_shutdown", {});
+		expect(h2.lastSideSignal?.aborted).toBe(true);
+		gate.resolve();
+		expect((await inflight).status).toBe("aborted");
+	});
+
+	test("timeline reports retained pre-pin verbatim turns and disjoint turn ranges accurately", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 7_500, tailTokens: 450, minSummaryTokens: 150 });
+		const h = await host(ws);
+		await h.prompt("tiny ping", [{ text: "ok" }]);
+		const pinId = `e${++h.sm.store.nextEntry}`;
+		h.sm.data.entries.set(pinId, {
+			type: "custom_message",
+			id: pinId,
+			parentId: h.sm.data.leafId,
+			timestamp: new Date(h.sm.tick()).toISOString(),
+			customType: AUTOBIO_PIN_CUSTOM_TYPE,
+			content: "PIN-BARRIER",
+			display: true,
+			attribution: "user",
+			details: { label: "fork:gap" },
+		} as unknown as Entry);
+		h.sm.data.leafId = pinId;
+		await h.prompt(turnText(2), [{ text: "post1 done" }]);
+		await h.prompt(turnText(3), [{ text: "post2 done" }]);
+		await h.command("fold --force");
+		const tl = await h.callTool("autobio_timeline", {});
+		expect(tl.text).toContain("Retained verbatim (too small to fold before pin): turn 1");
+	});
+
+	test("runtime persists dense singleton exhaustion and does not cache auto-halve exhaustion when maxHalvingSteps=1 defers post-pin condensation", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 6_000,
+			tailTokens: 350,
+			softThresholdRatio: 0.3,
+			autoThresholdRatio: 0.35,
+			targetRatio: 0.25,
+			minSummaryTokens: 120,
+			maxHalvingSteps: 1,
+		});
+		const h = await host(ws);
+		// Short setup prompts stay well below autoThreshold so no premature fold fires before seeding.
+		await h.prompt("pre setup", [{ text: "pre done" }]);
+		const pinId = `e${++h.sm.store.nextEntry}`;
+		h.sm.data.entries.set(pinId, {
+			type: "custom_message",
+			id: pinId,
+			parentId: h.sm.data.leafId,
+			timestamp: new Date(h.sm.tick()).toISOString(),
+			customType: AUTOBIO_PIN_CUSTOM_TYPE,
+			content: "PIN-BARRIER",
+			display: true,
+			attribution: "user",
+			details: { label: "fork:halve-defer" },
+		} as unknown as Entry);
+		h.sm.data.leafId = pinId;
+		await h.prompt("post1 setup", [{ text: "post1 done" }]);
+		await h.prompt("post2 setup", [{ text: "post2 done" }]);
+		await h.prompt("tail setup", [{ text: "tail done" }]);
+
+		// Seed 1 pre-pin dense singleton + 2 post-pin L1 segments over both middleBudgetTokens and autoThresholdTokens.
+		const snap = h.runtime.snapshot(h.ctx());
+		const [t1, , t3, t4] = snap.turns;
+		const denseProse = Array.from({ length: 340 }, (_, i) => `preword${i}`).join(" ");
+		const postProseA = Array.from({ length: 340 }, (_, i) => `postA${i}`).join(" ");
+		const postProseB = Array.from({ length: 340 }, (_, i) => `postB${i}`).join(" ");
+		h.runtime.appendState({
+			...snap.state,
+			nextSeq: 4,
+			segments: [
+				{ id: "L1-001", level: 1, startEntryId: t1!.startEntryId, endEntryId: t1!.endEntryId, startTurn: t1!.turn, endTurn: t1!.turn, startTimestamp: t1!.startTimestamp, endTimestamp: t1!.endTimestamp, rawTokens: 900, summaryTokens: 780, toolsUsed: [], authoredByModel: "mock/persona", summary: `DENSE-PRE ${denseProse}`, createdAt: Date.now() },
+				{ id: "L1-002", level: 1, startEntryId: t3!.startEntryId, endEntryId: t3!.endEntryId, startTurn: t3!.turn, endTurn: t3!.turn, startTimestamp: t3!.startTimestamp, endTimestamp: t3!.endTimestamp, rawTokens: 900, summaryTokens: 780, toolsUsed: [], authoredByModel: "mock/persona", summary: `POST-A ${postProseA}`, createdAt: Date.now() },
+				{ id: "L1-003", level: 1, startEntryId: t4!.startEntryId, endEntryId: t4!.endEntryId, startTurn: t4!.turn, endTurn: t4!.turn, startTimestamp: t4!.startTimestamp, endTimestamp: t4!.endTimestamp, rawTokens: 900, summaryTokens: 780, toolsUsed: [], authoredByModel: "mock/persona", summary: `POST-B ${postProseB}`, createdAt: Date.now() },
+			],
+		});
+		h.foldResponder = call => {
+			if (call.text.includes("DENSE-PRE")) return `DENSE-PRE ${denseProse} extra`;
+			return "Compact merged post-pin memory covering POST-A and POST-B.";
+		};
+		const callsBefore = h.foldCalls.length;
+		// Background auto-fold #1 (triggered via agent_end): hits dense L1-001, consumes maxHalvingSteps=1, defers (does NOT poison auto-halve cache).
+		await h.emit("agent_end", { messages: [] });
+		await h.runtime.fold.whenIdle();
+		expect(h.foldCalls.length - callsBefore).toBe(1);
+		expect(h.foldCalls.at(-1)!.text).toContain("DENSE-PRE");
+		expect(h.segments().map(s => s.id)).toEqual(["L1-001", "L1-002", "L1-003"]);
+
+		// Background auto-fold #2 (next agent_end): NOT blocked by auto-halve exhaustion cache, skips dense L1-001, merges [L1-002, L1-003] -> L2-004.
+		await h.emit("agent_end", { messages: [] });
+		await h.runtime.fold.whenIdle();
+		expect(h.foldCalls.length - callsBefore).toBe(2);
+		expect(h.foldCalls.at(-1)!.text).toContain("POST-A");
+
+		expect(h.foldCalls.at(-1)!.text).toContain("POST-B");
+		expect(h.foldCalls.at(-1)!.text).not.toContain("DENSE-PRE");
+		expect(h.segments().map(s => s.id)).toEqual(["L1-001", "L2-004"]);
+	});
+	test("dropping a staged background L1 that hit density floor does not poison a replacement reusing L1-001", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 8_000,
+			tailTokens: 350,
+			softThresholdRatio: 0.3,
+			autoThresholdRatio: 0.72,
+			targetRatio: 0.25,
+			minSummaryTokens: 120,
+			maxHalvingSteps: 2,
+		});
+		const h = await host(ws);
+		// Turns 1-2 hold ~2,200 raw tokens (below autoThreshold=3,600, above bigProse ~1,600 so Stage 1 accepts L1-001).
+		const bigTurn = (base: number) => Array.from({ length: 4 }, (_, i) => turnText(base + i)).join("\n");
+		await h.prompt(bigTurn(1), [{ text: "t1 done" }]);
+		await h.prompt(bigTurn(5), [{ text: "t2 done" }]);
+		expect(h.segments()).toHaveLength(0);
+
+		// Add turn 3 (~1,400 tok) directly so total crosses autoThreshold=3,600 while the turn loop stays open.
+		h.sm.appendMessage({
+			role: "user",
+			content: Array.from({ length: 6 }, (_, i) => turnText(10 + i)).join("\n"),
+			timestamp: h.sm.tick(),
+		} as never);
+		h.sm.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "working on turn 3" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "persona",
+			usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 110, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "toolUse",
+			timestamp: h.sm.tick(),
+		} as never);
+
+		const bigProse = Array.from({ length: 800 }, (_, i) => `denseword${i}`).join(" ");
+		let l1Counter = 0;
+		let stage2Calls = 0;
+		h.foldResponder = call => {
+			if (call.text.includes("<span_to_remember")) {
+				l1Counter++;
+				// Both the dropped staged L1-001 and the replacement L1-001 exceed middleBudgetTokens on their own.
+				return l1Counter === 1 ? `STAGED-V1 ${bigProse}` : `REPLACEMENT-V2 ${bigProse}`;
+			}
+			stage2Calls++;
+			// Background Stage 2 hits density floor on STAGED-V1; replacement Stage 2 succeeds cleanly on REPLACEMENT-V2.
+			if (call.text.includes("STAGED-V1")) return `STAGED-V1 ${bigProse} unshrunk`;
+			return "Compact replacement L2-002 after single-segment recondensation.";
+		};
+		h.idle = false;
+		await h.emit("agent_start", {});
+		await h.emit("turn_end", {
+			message: { role: "assistant", content: [], stopReason: "toolUse", timestamp: Date.now() },
+			toolResults: [{ role: "toolResult", toolCallId: "tc-1", toolName: "read", content: [], isError: false, timestamp: Date.now() }],
+		});
+		await h.runtime.fold.whenIdle();
+		expect(stage2Calls).toBe(1);
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		expect(h.runtime.fold.stagedKind).toBe("background");
+		expect(h.segments()).toHaveLength(0);
+
+		// Explicit fold with tailTokens override drops the staged background fold and starts from nextSeq=1,
+		// reusing ID L1-001 for REPLACEMENT-V2. Stage 2 MUST NOT skip REPLACEMENT-V2!
+		h.idle = true;
+		await h.emit("turn_end", {
+			message: { role: "assistant", content: [], stopReason: "stop", timestamp: Date.now() },
+			toolResults: [],
+		});
+		const rep = await h.runtime.requestFold(h.ctx(), { force: true, tailTokens: 0 });
+		expect(rep.result.status).toBe("folded");
+		expect(stage2Calls).toBe(2);
+		expect(rep.result.halvingSteps).toBe(1);
+		expect(rep.result.state!.segments.map(s => s.id)).toEqual(["L2-002"]);
+		expect(rep.result.state!.segments[0]!.summary).toContain("Compact replacement L2-002");
+	});
+
+	test("maxHalvingSteps=0 caches auto-halve exhaustion so background folds do not spin on over-budget Middle", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 6_000,
+			tailTokens: 350,
+			softThresholdRatio: 0.3,
+			autoThresholdRatio: 0.35,
+			targetRatio: 0.25,
+			minSummaryTokens: 120,
+			maxHalvingSteps: 0,
+		});
+		const h = await host(ws);
+		await h.prompt("t1", [{ text: "ok1" }]);
+		await h.prompt("t2", [{ text: "ok2" }]);
+		await h.prompt("tail", [{ text: "ok3" }]);
+		const snap = h.runtime.snapshot(h.ctx());
+		const [t1, t2] = snap.turns;
+		const proseA = Array.from({ length: 340 }, (_, i) => `segA${i}`).join(" ");
+		const proseB = Array.from({ length: 340 }, (_, i) => `segB${i}`).join(" ");
+		h.runtime.appendState({
+			...snap.state,
+			nextSeq: 3,
+			segments: [
+				{ id: "L1-001", level: 1, startEntryId: t1!.startEntryId, endEntryId: t1!.endEntryId, startTurn: t1!.turn, endTurn: t1!.turn, startTimestamp: t1!.startTimestamp, endTimestamp: t1!.endTimestamp, rawTokens: 900, summaryTokens: 780, toolsUsed: [], authoredByModel: "mock/persona", summary: proseA, createdAt: Date.now() },
+				{ id: "L1-002", level: 1, startEntryId: t2!.startEntryId, endEntryId: t2!.endEntryId, startTurn: t2!.turn, endTurn: t2!.turn, startTimestamp: t2!.startTimestamp, endTimestamp: t2!.endTimestamp, rawTokens: 900, summaryTokens: 780, toolsUsed: [], authoredByModel: "mock/persona", summary: proseB, createdAt: Date.now() },
+			],
+		});
+		const before = h.foldCalls.length;
+		let starts = 0;
+		const origStart = h.runtime.fold.startBackground.bind(h.runtime.fold);
+		h.runtime.fold.startBackground = (...args) => {
+			starts++;
+			return origStart(...args);
+		};
+		await h.emit("agent_end", { messages: [] });
+		await h.runtime.fold.whenIdle();
+		await h.emit("agent_end", { messages: [] });
+		await h.runtime.fold.whenIdle();
+		expect(starts).toBe(1);
+		expect(h.foldCalls.length).toBe(before);
 	});
 });

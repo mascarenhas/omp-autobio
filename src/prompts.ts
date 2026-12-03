@@ -4,11 +4,11 @@ import { countTokensExact, estimateTokensFromText, isRecord } from "./branch.ts"
 import type { BranchMessageRecord, FoldSegment, TurnUnit } from "./types.ts";
 
 export const DEFAULT_MAX_TOOL_RESULT_CHARS = 4_000;
+export const DEFAULT_MAX_THINKING_CHARS = 2_000;
 export const DEFAULT_SCOUT_MAX_ENTRY_CHARS = 8_000;
 export const SCOUT_MAX_FINDINGS = 12;
 
 const MAX_TOOL_ARG_CHARS = 1_200;
-const MAX_THINKING_CHARS = 2_000;
 /** Per-message envelope allowance (role markers, separators) added to every request estimate. */
 const MESSAGE_OVERHEAD_TOKENS = 8;
 const WORDS_PER_TOKEN = 0.75;
@@ -44,7 +44,7 @@ function pushBlock(out: string[], label: string, body: string): void {
 	if (trimmed) out.push(`[${label}]\n${trimmed}`);
 }
 
-function renderAssistant(message: Record<string, unknown>, maxToolArgChars: number, out: string[]): void {
+function renderAssistant(message: Record<string, unknown>, maxToolArgChars: number, maxThinkingChars: number, out: string[]): void {
 	const content = Array.isArray(message.content) ? message.content : [];
 	for (const block of content) {
 		if (!isRecord(block)) continue;
@@ -53,7 +53,9 @@ function renderAssistant(message: Record<string, unknown>, maxToolArgChars: numb
 				if (typeof block.text === "string") pushBlock(out, "me", block.text);
 				break;
 			case "thinking":
-				if (typeof block.thinking === "string") pushBlock(out, "my reasoning", elideMiddle(block.thinking.trim(), MAX_THINKING_CHARS));
+				if (maxThinkingChars > 0 && typeof block.thinking === "string") {
+					pushBlock(out, "my reasoning", elideMiddle(block.thinking.trim(), maxThinkingChars));
+				}
 				break;
 			case "toolCall": {
 				const name = typeof block.name === "string" ? block.name : "unknown";
@@ -71,7 +73,7 @@ function renderAssistant(message: Record<string, unknown>, maxToolArgChars: numb
 	}
 }
 
-function renderRecord(record: BranchMessageRecord, maxToolResultChars: number, out: string[]): void {
+function renderRecord(record: BranchMessageRecord, maxToolResultChars: number, maxThinkingChars: number, out: string[]): void {
 	const message = record.message;
 	if (isRecord(message)) {
 		switch (message.role) {
@@ -80,7 +82,7 @@ function renderRecord(record: BranchMessageRecord, maxToolResultChars: number, o
 				pushBlock(out, message.role, contentText(message.content));
 				return;
 			case "assistant":
-				renderAssistant(message, Math.min(MAX_TOOL_ARG_CHARS, maxToolResultChars), out);
+				renderAssistant(message, Math.min(MAX_TOOL_ARG_CHARS, maxToolResultChars), maxThinkingChars, out);
 				return;
 			case "toolResult": {
 				const name = typeof message.toolName === "string" ? message.toolName : "unknown";
@@ -101,14 +103,18 @@ const defaultTranscriptCache = new WeakMap<TurnUnit, string>();
  * Render one turn unit as quoted structured text: user/assistant prose verbatim, tool calls with bounded
  * arguments and bounded tool results. Side-inference calls built from it need no tool schemas (`tools: []`).
  */
-export function renderTurnAsQuotedTranscript(turn: TurnUnit, maxToolResultChars = DEFAULT_MAX_TOOL_RESULT_CHARS): string {
-	const cacheable = maxToolResultChars === DEFAULT_MAX_TOOL_RESULT_CHARS;
+export function renderTurnAsQuotedTranscript(
+	turn: TurnUnit,
+	maxToolResultChars = DEFAULT_MAX_TOOL_RESULT_CHARS,
+	maxThinkingChars = DEFAULT_MAX_THINKING_CHARS,
+): string {
+	const cacheable = maxToolResultChars === DEFAULT_MAX_TOOL_RESULT_CHARS && maxThinkingChars === DEFAULT_MAX_THINKING_CHARS;
 	if (cacheable) {
 		const cached = defaultTranscriptCache.get(turn);
 		if (cached !== undefined) return cached;
 	}
 	const out: string[] = [`── turn ${turn.turn} · ${isoMinute(turn.startTimestamp)} ──`];
-	for (const record of turn.entries) renderRecord(record, maxToolResultChars, out);
+	for (const record of turn.entries) renderRecord(record, maxToolResultChars, maxThinkingChars, out);
 	const text = out.join("\n\n");
 	if (cacheable) defaultTranscriptCache.set(turn, text);
 	return text;
@@ -146,6 +152,7 @@ export interface L1FoldRequestInput {
 	/** Replaces the default instruction block; supports `{{targetTokens}}`, `{{targetWords}}`, `{{personaName}}`, `{{startTurn}}`, `{{endTurn}}`. */
 	customTemplate?: string;
 	maxToolResultChars?: number;
+	maxThinkingChars?: number;
 }
 
 export interface HalvingFoldRequestInput {
@@ -232,7 +239,7 @@ export function buildL1FoldRequest(input: L1FoldRequestInput): FoldRequest {
 		parts.push("</earlier_memories>");
 	}
 	parts.push(`<span_to_remember turns="${startTurn}-${endTurn}">`);
-	for (const turn of sliceTurns) parts.push(renderTurnAsQuotedTranscript(turn, input.maxToolResultChars));
+	for (const turn of sliceTurns) parts.push(renderTurnAsQuotedTranscript(turn, input.maxToolResultChars, input.maxThinkingChars));
 	parts.push("</span_to_remember>");
 	parts.push(
 		`<instruction>\n${fillTemplate(input.customTemplate ?? DEFAULT_L1_TEMPLATE, {

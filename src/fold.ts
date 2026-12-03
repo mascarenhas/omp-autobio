@@ -13,6 +13,7 @@ import {
 	buildHalvingFoldRequest,
 	buildL1FoldRequest,
 	countRequestTokensExact,
+	DEFAULT_MAX_THINKING_CHARS,
 	DEFAULT_MAX_TOOL_RESULT_CHARS,
 	type FoldRequest,
 	renderTurnAsQuotedTranscript,
@@ -67,8 +68,18 @@ const PREFLIGHT_RATIO = 0.9;
 const FOLD_REASONING_HEADROOM_TOKENS = 12_288;
 /** Minimum proportional token reduction required to commit a single-segment (no-merge) re-condensation. */
 const SINGLE_SEGMENT_MIN_REDUCTION_RATIO = 0.2;
-/** Tool-result bounds tried, in order, when a single turn unit does not fit at the default bound. */
-const TOOL_RESULT_CHAR_LADDER = [DEFAULT_MAX_TOOL_RESULT_CHARS, 2_000, 1_000, 500, 250];
+/**
+ * Tool-result and reasoning bounds tried, in order, when a single turn unit does not fit at the default bound.
+ * User/assistant prose is never truncated; transient intermediate `[my reasoning]` blocks shrink alongside tool
+ * payloads and are omitted on the tightest rescue rungs so multi-tool reasoning turns do not wedge folding.
+ */
+const TURN_RENDER_LADDER: ReadonlyArray<{ maxToolResultChars: number; maxThinkingChars: number }> = [
+	{ maxToolResultChars: DEFAULT_MAX_TOOL_RESULT_CHARS, maxThinkingChars: DEFAULT_MAX_THINKING_CHARS },
+	{ maxToolResultChars: 2_000, maxThinkingChars: 1_000 },
+	{ maxToolResultChars: 1_000, maxThinkingChars: 500 },
+	{ maxToolResultChars: 500, maxThinkingChars: 0 },
+	{ maxToolResultChars: 250, maxThinkingChars: 0 },
+];
 const SECRETS_BLOCKED_REASON =
 	"secrets.enabled is on: a fold would send raw history outside the host's secret obfuscation, so folding is paused";
 
@@ -200,9 +211,9 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 
 	const defaultBoundTurnTokens = new Map<TurnUnit, number>();
 	/** Exact tokens of one turn unit's quoted transcript; counted once per unit at the default bound. */
-	const renderedTurnTokens = (turn: TurnUnit, maxToolResultChars: number): number => {
-		if (maxToolResultChars !== DEFAULT_MAX_TOOL_RESULT_CHARS) {
-			return countTokensExact(renderTurnAsQuotedTranscript(turn, maxToolResultChars), capturedModel);
+	const renderedTurnTokens = (turn: TurnUnit, maxToolResultChars: number, maxThinkingChars: number): number => {
+		if (maxToolResultChars !== DEFAULT_MAX_TOOL_RESULT_CHARS || maxThinkingChars !== DEFAULT_MAX_THINKING_CHARS) {
+			return countTokensExact(renderTurnAsQuotedTranscript(turn, maxToolResultChars, maxThinkingChars), capturedModel);
 		}
 		let tokens = defaultBoundTurnTokens.get(turn);
 		if (tokens === undefined) {
@@ -220,13 +231,15 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		offset: number,
 	): { request: FoldRequest; sliceTurns: TurnUnit[]; rawTokens: number; maxTokens: number } | StepFailure => {
 		let obstacle = "";
-		for (const maxToolResultChars of TOOL_RESULT_CHAR_LADDER) {
-			// Tighter tool-result bounds exist only to rescue a lone turn unit; prose is never truncated.
-			const maxCount = maxToolResultChars === DEFAULT_MAX_TOOL_RESULT_CHARS ? turns.length - offset : 1;
+		for (const { maxToolResultChars, maxThinkingChars } of TURN_RENDER_LADDER) {
+			// Tighter bounds exist only to rescue a lone turn unit; user and assistant prose are never truncated.
+			const isDefaultBound =
+				maxToolResultChars === DEFAULT_MAX_TOOL_RESULT_CHARS && maxThinkingChars === DEFAULT_MAX_THINKING_CHARS;
+			const maxCount = isDefaultBound ? turns.length - offset : 1;
 			let count = 0;
 			let passTokens = 0;
 			while (count < maxCount) {
-				const tokens = renderedTurnTokens(turns[offset + count]!, maxToolResultChars);
+				const tokens = renderedTurnTokens(turns[offset + count]!, maxToolResultChars, maxThinkingChars);
 				if (passTokens + tokens > config.maxInputTokensPerPass) break;
 				passTokens += tokens;
 				count++;
@@ -251,6 +264,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 					personaName,
 					customTemplate: config.prompts?.l1,
 					maxToolResultChars,
+					maxThinkingChars,
 				});
 				const inputTokens = countRequestTokensExact(request, capturedModel);
 				let excess = inputTokens + visibleMax - requestLimit;
@@ -261,7 +275,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 				if (count === 1) break;
 				while (count > 1 && excess > 0) {
 					count--;
-					excess -= renderedTurnTokens(turns[offset + count]!, maxToolResultChars);
+					excess -= renderedTurnTokens(turns[offset + count]!, maxToolResultChars, maxThinkingChars);
 				}
 			}
 			obstacle =
@@ -272,7 +286,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		const turn = turns[offset]!;
 		return {
 			status: "unfit",
-			reason: `turn ${turn.turn} (entry ${turn.startEntryId}, ~${turn.estimatedTokens} raw tokens) cannot be folded even alone with tool results cut to ${TOOL_RESULT_CHAR_LADDER.at(-1)} chars: ${obstacle}`,
+			reason: `turn ${turn.turn} (entry ${turn.startEntryId}, ~${turn.estimatedTokens} raw tokens) cannot be folded even alone with tool results cut to ${TURN_RENDER_LADDER.at(-1)!.maxToolResultChars} chars and reasoning omitted: ${obstacle}`,
 		};
 	};
 

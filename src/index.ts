@@ -21,6 +21,7 @@ import {
 	type CompiledContextMeasurement,
 	countTokensExact,
 	type FixedOverheadBreakdown,
+	type HeadAnchorStatus,
 	isRecord,
 	measureCompiledContext,
 	partitionBranchForFold,
@@ -146,7 +147,7 @@ interface InFlightRequest {
 	nextSeq: number;
 	segmentIds: string;
 	failedOpen: boolean;
-	fixedOverhead: number;
+	fixedOverhead: FixedOverheadBreakdown;
 	/** Branch index of the leaf before the in-flight request started (excludes unvalidated replies). */
 	leafIndexBeforeRequest: number;
 	/** Provider HTTP attempts observed via `before_provider_request` within this turn (>1 => multi-attempt spend). */
@@ -186,6 +187,8 @@ export class AutobioRuntime {
 	#hardNudgeRunId = -1;
 	/** Head block of the last prepared prompt; a batch dequeued mid tool loop keeps it. */
 	#appliedHead: string | undefined;
+	/** True from `before_agent_start` until the final `turn_end` (`toolResults.length === 0`) or `agent_end`. */
+	#runLockedToAppliedHead = false;
 	/** One-shot `/autobio migrate --overwrite` authorization to replace one unparseable file at one exact hash. */
 	#overwriteGrant: { sessionId: string; path: string; contentHash: string } | undefined;
 	#fixedOverheadCache:
@@ -198,7 +201,7 @@ export class AutobioRuntime {
 	/** Snapshot of the compiled view & final fixed overhead prepared in `context` for the in-flight request. */
 	#inFlightRequest: InFlightRequest | undefined;
 	#lastSettledAssistantId: string | undefined;
-	readonly #anchorFixedOverhead = new Map<string, number>();
+	readonly #anchorFixedOverhead = new Map<string, FixedOverheadBreakdown>();
 	#autoRetryNotBefore = 0;
 	/** Revision key of a halve-only background auto-fold that already hit its density floor. */
 	#autoHalveExhaustedKey: string | undefined;
@@ -258,6 +261,7 @@ export class AutobioRuntime {
 	async rehydrate(ctx: ExtensionContext): Promise<void> {
 		this.#bind(ctx);
 		this.#loopOpen = false;
+		this.#runLockedToAppliedHead = false;
 		this.#reconfigure(ctx);
 		// A new session may start from the host's default tool set: diff against it again.
 		this.#toolsSynced = undefined;
@@ -267,9 +271,27 @@ export class AutobioRuntime {
 
 	/** Appends a session-local config entry (merged over the current one) and applies it. */
 	async updateSessionConfig(ctx: ExtensionContext, patch: Partial<AutobioSessionConfigEntry>): Promise<void> {
+		// Same-session active→active config changes during a running loop (e.g. `/autobio attach` or `/autobio detach`
+		// between tool steps) do not change the host's committed wire system prompt until the next prompt; preserve the
+		// applied-Head lock and in-session anchor baselines until the open loop closes.
+		const preserveRun =
+			this.active && !ctx.isIdle() && this.#runLockedToAppliedHead && this.#appliedHead !== undefined
+				? {
+						loopOpen: this.#loopOpen,
+						appliedHead: this.#appliedHead,
+						anchorFixedOverhead: new Map(this.#anchorFixedOverhead),
+					}
+				: undefined;
 		const entry: AutobioSessionConfigEntry = { ...this.#sessionEntry, ...patch, version: 1 };
 		this.pi.appendEntry(CONFIG_ENTRY_TYPE, entry);
 		await this.rehydrate(ctx);
+		if (preserveRun && this.active) {
+			this.#loopOpen = preserveRun.loopOpen;
+			this.#appliedHead = preserveRun.appliedHead;
+			this.#runLockedToAppliedHead = true;
+			for (const [id, overhead] of preserveRun.anchorFixedOverhead) this.#anchorFixedOverhead.set(id, overhead);
+			this.refreshWidget(ctx);
+		}
 	}
 
 	/** Carries the session's enablement and profile binding across `/clear`, which fences older entries. */
@@ -288,6 +310,7 @@ export class AutobioRuntime {
 		this.#wireToolCache = undefined;
 		this.#anchorFixedOverhead.clear();
 		this.#appliedHead = undefined;
+		this.#runLockedToAppliedHead = false;
 		this.#lastTurnEnd = undefined;
 		this.#hardNudgeRunId = -1;
 		// response finishing after the change is fenced instead of anchoring the new view.
@@ -573,11 +596,16 @@ export class AutobioRuntime {
 		return value;
 	}
 
+	/** True while the active run/tool-loop is bound to `#appliedHead` (pending profile edits take effect next prompt). */
+	#headLockedToRun(): boolean {
+		return this.active && this.#appliedHead !== undefined && this.#runLockedToAppliedHead;
+	}
+
 	#resolveFixedOverhead(ctx: ExtensionContext, systemPromptOverride?: readonly string[]): FixedOverheadBreakdown {
 		if (systemPromptOverride) return this.#fixedOverhead(systemPromptOverride, ctx.model);
 		const system = ctx.getSystemPrompt();
 		if (!this.active) return this.#fixedOverhead(system, ctx.model);
-		const head = this.#headBlock(ctx).block;
+		const head = this.#headLockedToRun() ? this.#appliedHead! : this.#headBlock(ctx).block;
 		// Strip any stale Autobio Head block (e.g. after a profile edit before the next prompt) so two Heads are never counted.
 		const base = system.filter(
 			block => block !== this.#appliedHead && !block.startsWith("# Autobiographical Context (omp-autobio)"),
@@ -611,9 +639,16 @@ export class AutobioRuntime {
 		const snapshot = this.snapshot(ctx);
 		const budgets = computeEffectiveBudgets(this.config, windowTokens, fixedOverhead.total);
 		const plan = partitionBranchForFold(snapshot, budgets, snapshot.state, model);
-		const headDigestMatches =
-			!this.active ||
-			(snapshot.state.lastSystemPromptDigest !== null && this.#headBlock(ctx).digest === snapshot.state.lastSystemPromptDigest);
+		const headLockedToRun = this.#headLockedToRun();
+		const liveHead = headLockedToRun ? undefined : this.#headBlock(ctx);
+		const headStatus: HeadAnchorStatus = !this.active
+			? "matched"
+			: !snapshot.state.lastSystemPromptDigest
+				? "inactive-prior"
+				: headLockedToRun || liveHead!.digest === snapshot.state.lastSystemPromptDigest
+					? "matched"
+					: "changed";
+		const liveHeadTokens = headStatus === "changed" && liveHead ? countTokensExact(liveHead.block, model) : undefined;
 		// Exclude an unvalidated in-flight assistant reply (already persisted before `turn_end` while its
 		// tool runs) if its prepared view was stale, failed open, or spanned multiple provider attempts.
 		const inFlight = this.#inFlightRequest;
@@ -624,7 +659,8 @@ export class AutobioRuntime {
 			(!this.#preparedMatchesSnapshot(inFlight, sessionId, snapshot) || inFlight.providerAttempts > 1);
 		const contextMeasurement = measureCompiledContext(snapshot, plan, fixedOverhead, model, {
 			fixedOverheadAtAnchor: entryId => this.#anchorFixedOverhead.get(entryId),
-			headDigestMatches,
+			headStatus,
+			...(liveHeadTokens !== undefined ? { liveHeadTokens } : {}),
 			...(inFlightInvalid ? { maxAnchorBranchIndex: inFlight.leafIndexBeforeRequest } : {}),
 		});
 		return {
@@ -665,10 +701,14 @@ export class AutobioRuntime {
 			unfitReason: this.unfitReason,
 			lastError: this.lastError,
 			budgets: measured?.budgets,
-			headTokens: fixed + (measured?.plan.headTokens ?? 0),
+			headTokens: fixed + Math.max(0, (measured?.plan.headTokens ?? 0) - (measured?.contextMeasurement.scrubbedHeadTokens ?? 0)),
+			compactionSummaryTokens: measured?.snapshot.compactionSummaryTokens ?? 0,
 			middleTokens: measured?.plan.middleSegmentTokens ?? 0,
 			unfoldedMiddleTokens: measured?.plan.unfoldedMiddleTokens ?? 0,
 			tailTokens: measured?.plan.tailTokens ?? 0,
+			scrubbedPreChangeTokens: measured?.contextMeasurement.scrubbedPreChangeTokens ?? 0,
+			scrubbedHeadTokens: measured?.contextMeasurement.scrubbedHeadTokens ?? 0,
+			scrubbedVerbatimTokens: measured?.contextMeasurement.scrubbedVerbatimTokens ?? 0,
 			compiledTokens: measured?.compiledTokens ?? 0,
 			localCompiledTokens: measured?.localCompiledTokens ?? 0,
 			tokenSource: measured?.tokenSource ?? "tokenizer",
@@ -703,6 +743,8 @@ export class AutobioRuntime {
 			commitLeafEntryId: null,
 			prefixCommitLeafEntryId: ctx.sessionManager.getLeafId(),
 			lastSystemPromptDigest: live.lastSystemPromptDigest ?? null,
+			lastHeadTokens: live.lastHeadTokens ?? null,
+			lastHeadModelKey: live.lastHeadModelKey ?? null,
 			prefixGeneration: live.prefixGeneration + 1,
 			stats: { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
 		});
@@ -914,16 +956,21 @@ export class AutobioRuntime {
 			}
 			await this.syncTools();
 			if (inactive) {
+				this.#runLockedToAppliedHead = false;
 				// This prompt goes out without the Head. Record that, so whatever it produces is fenced
 				// behind a prefix change when autobiographical context becomes active again.
 				const state = this.snapshot(ctx).state;
-				if (state.lastSystemPromptDigest) this.appendState({ ...state, lastSystemPromptDigest: null });
+				if (state.lastSystemPromptDigest) {
+					this.appendState({ ...state, lastSystemPromptDigest: null, lastHeadTokens: null, lastHeadModelKey: null });
+				}
 				return;
 			}
 			this.#suppression?.enforce();
 			this.publishStaged(ctx);
 			const head = this.#headBlock(ctx);
 			const state = this.snapshot(ctx).state;
+			const liveHeadTokens = countTokensExact(head.block, ctx.model);
+			const liveHeadModelKey = ctx.model ? formatModelKey(ctx.model) : null;
 			if (head.digest !== state.lastSystemPromptDigest) {
 				// The Head changed before every earlier reply: all of them now sit behind a new prefix.
 				this.appendState({
@@ -931,10 +978,23 @@ export class AutobioRuntime {
 					prefixGeneration: state.prefixGeneration + 1,
 					prefixCommitLeafEntryId: ctx.sessionManager.getLeafId(),
 					lastSystemPromptDigest: head.digest,
+					lastHeadTokens: liveHeadTokens,
+					lastHeadModelKey: liveHeadModelKey,
+				});
+			} else if (
+				liveHeadModelKey !== null &&
+				(state.lastHeadModelKey !== liveHeadModelKey || state.lastHeadTokens !== liveHeadTokens)
+			) {
+				// Backfill exact Head token baseline for this model without bumping prefixGeneration.
+				this.appendState({
+					...state,
+					lastHeadTokens: liveHeadTokens,
+					lastHeadModelKey: liveHeadModelKey,
 				});
 			}
 			const systemPrompt = [...event.systemPrompt, head.block];
 			this.#appliedHead = head.block;
+			this.#runLockedToAppliedHead = true;
 			this.refreshWidget(ctx);
 			return { systemPrompt };
 		});
@@ -946,7 +1006,46 @@ export class AutobioRuntime {
 		});
 
 		pi.on("context", (event, ctx) => {
-			if (this.enter(ctx)) return;
+			const inactive = this.enter(ctx);
+			if (inactive) {
+				// Even when inactive (e.g. disabled mid-tool-loop without a new before_agent_start), this request
+				// bypasses compiled context and sends raw history. Persist the cleared digest/baseline BEFORE the
+				// reply lands so: (1) a crash before `turn_end` still fails closed (`inactive-prior`), and (2)
+				// re-enabling with the same Head advances `prefixCommitLeafEntryId`, scrubbing signed reasoning
+				// produced under the raw-history view before replaying under the folded prefix.
+				const snapshot = this.snapshot(ctx);
+				const hadAppliedDigest =
+					Boolean(snapshot.state.lastSystemPromptDigest) ||
+					snapshot.state.lastHeadTokens != null ||
+					snapshot.state.lastHeadModelKey != null;
+				if (hadAppliedDigest) {
+					this.appendState({
+						...snapshot.state,
+						lastSystemPromptDigest: null,
+						lastHeadTokens: null,
+						lastHeadModelKey: null,
+					});
+				}
+				if (snapshot.state.segments.length > 0 || hadAppliedDigest) {
+					const fresh = hadAppliedDigest ? this.snapshot(ctx) : snapshot;
+					const leafIndexBeforeRequest =
+						fresh.leafEntryId !== null
+							? (fresh.entryIndexById.get(fresh.leafEntryId) ?? fresh.activeStartIndex - 1)
+							: fresh.activeStartIndex - 1;
+					this.#inFlightRequest = {
+						sessionId: ctx.sessionManager.getSessionId(),
+						generation: this.#generation,
+						prefixGeneration: fresh.state.prefixGeneration,
+						nextSeq: fresh.state.nextSeq,
+						segmentIds: fresh.state.segments.map(s => s.id).join(","),
+						failedOpen: true,
+						fixedOverhead: this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model),
+						leafIndexBeforeRequest,
+						providerAttempts: 0,
+					};
+				}
+				return;
+			}
 			if (this.fold.hasStaged) {
 				if (!this.#loopOpen) this.publishStaged(ctx);
 				else if (openLoopSurvivesPrefixChange(event.messages, ctx.model)) {
@@ -968,7 +1067,7 @@ export class AutobioRuntime {
 				nextSeq: snapshot.state.nextSeq,
 				segmentIds: snapshot.state.segments.map(s => s.id).join(","),
 				failedOpen: compiled.failOpenReason !== undefined,
-				fixedOverhead: this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model).total,
+				fixedOverhead: this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model),
 				leafIndexBeforeRequest,
 				providerAttempts: 0,
 			};
@@ -988,13 +1087,13 @@ export class AutobioRuntime {
 					const pruneDescriptions = this.#prunesToolDescriptions(ctx.model);
 					this.#wireToolCache = { model: ctx.model, activeToolsKey, pruneDescriptions, tokens: wireTokens };
 					this.#fixedOverheadCache = undefined;
-					inFlight.fixedOverhead = this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model).total;
+					inFlight.fixedOverhead = this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model);
 				} else if (this.#wireToolCache !== undefined) {
 					// Unrecognized wire payload: clear any cached wire count (e.g. an earlier empty `tools: []`)
 					// and fall back to local schema accounting for this request's baseline.
 					this.#wireToolCache = undefined;
 					this.#fixedOverheadCache = undefined;
-					inFlight.fixedOverhead = this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model).total;
+					inFlight.fixedOverhead = this.#fixedOverhead(ctx.getSystemPrompt(), ctx.model);
 				}
 			}
 			if (!this.active) return;
@@ -1014,6 +1113,7 @@ export class AutobioRuntime {
 		pi.on("turn_end", (event, ctx) => {
 			this.#turnRunId = this.#runId;
 			this.#loopOpen = event.toolResults.length > 0;
+			this.#runLockedToAppliedHead = this.#loopOpen;
 			const turnMsg = event.message as unknown;
 			this.#lastTurnEnd = {
 				runId: this.#runId,
@@ -1105,12 +1205,14 @@ export class AutobioRuntime {
 			if (event.willContinue) {
 				if (awaitingAsyncWork && !inactive) {
 					this.#loopOpen = false;
+					this.#runLockedToAppliedHead = false;
 					this.publishStaged(ctx);
 					this.refreshWidget(ctx);
 				}
 				return;
 			}
 			this.#loopOpen = false;
+			this.#runLockedToAppliedHead = false;
 			if (!inactive) {
 				const stagedBefore = this.fold.stagedSummary;
 				// Before any await: nothing may start a request between this check and the publication.

@@ -1,6 +1,6 @@
 {
   "name": "omp-autobio",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": false,
   "type": "module",
   "description": "Autobiographical context compression extension for oh-my-pi (omp): pinned head, same-model folded middle without hindsight bias, verbatim recent tail, and lossless raw history retrieval with parallel scouts.",

@@ -380,8 +380,11 @@ export function isValidAutobioState(
 	for (const field of ["headEndEntryId", "commitLeafEntryId"]) {
 		if (state[field] !== null && typeof state[field] !== "string") return false;
 	}
-	for (const field of ["prefixCommitLeafEntryId", "anchorFenceEntryId", "lastSystemPromptDigest"]) {
+	for (const field of ["prefixCommitLeafEntryId", "anchorFenceEntryId", "lastSystemPromptDigest", "lastHeadModelKey"]) {
 		if (state[field] !== undefined && state[field] !== null && typeof state[field] !== "string") return false;
+	}
+	if (state.lastHeadTokens !== undefined && state.lastHeadTokens !== null) {
+		if (!isFiniteNumber(state.lastHeadTokens) || state.lastHeadTokens < 0) return false;
 	}
 	const note = state.lastRolloverNote;
 	if (note !== undefined) {
@@ -765,8 +768,12 @@ export interface CompiledContextMeasurement {
 	providerAnchoredTokens?: number;
 	/** Entry ID of the anchoring assistant message, when anchored. */
 	anchorEntryId?: string;
-	/** Local tokens removed by pre-change reasoning scrubbing on verbatim assistant messages. */
+	/** Total local tokens removed by pre-change reasoning scrubbing across locked Head + verbatim turns. */
 	scrubbedPreChangeTokens: number;
+	/** Portion removed from locked Head opening turns (`branchIndex <= headEndIdx`). */
+	scrubbedHeadTokens: number;
+	/** Portion removed from unfolded Middle / Tail verbatim turns (`branchIndex > headEndIdx`). */
+	scrubbedVerbatimTokens: number;
 }
 
 function isoDay(timestamp: number): string | undefined {
@@ -993,6 +1000,8 @@ function estimateProjectedAssistantTokens(
 	return estimateMessageTokens(projected, model);
 }
 
+export type HeadAnchorStatus = "matched" | "changed" | "inactive-prior";
+
 /**
  * Computes the compiled context token count for the next request, combining:
  * 1. Local model-tokenizer accounting (fixed overhead + native compaction summary + compiled segments
@@ -1000,28 +1009,80 @@ function estimateProjectedAssistantTokens(
  * 2. Provider-anchored accounting when a settled assistant turn exists STRICTLY AFTER the latest
  *    fold commit, Head/prefix change, anchor fence, native compaction, and folded segment on the
  *    same model/wire (and is not invalidated by a later tool-result prune, multi-attempt thinking-loop
- *    summing, or an implausibly tiny proxy report).
+ *    summing, an inactive-to-active transition, or an implausibly tiny proxy report).
  */
+function projectPreChangeAssistants(
+	records: readonly BranchMessageRecord[],
+	folded: ReadonlySet<number>,
+	prefixCommitIdx: number,
+	foldCommitIdx: number,
+	headEndIdx: number,
+	openLoopCutoffBranchIdx: number,
+	model: Model<Api> | undefined,
+): (AgentMessage | undefined)[] {
+	const kept: (AgentMessage | undefined)[] = new Array(records.length);
+	for (let i = 0; i < records.length; i++) {
+		const record = records[i]!;
+		if (folded.has(record.branchIndex)) continue;
+		const msg = record.message as AgentMessage;
+		kept[i] = msg;
+		if (record.role !== "assistant") continue;
+		const preChange =
+			record.branchIndex <= prefixCommitIdx ||
+			(record.branchIndex <= foldCommitIdx && record.branchIndex > headEndIdx);
+		if (!preChange || record.branchIndex > openLoopCutoffBranchIdx) continue;
+		kept[i] = scrubPreChangeAssistant(msg as AssistantMessage, model);
+	}
+	let floorIndex = records.length - 1;
+	while (floorIndex >= 0 && !carriesReasoningFloor(records[floorIndex]!.message as AgentMessage)) floorIndex--;
+	if (floorIndex > 0 && !carriesReasoningFloor(kept[floorIndex])) {
+		for (let i = 0; i < floorIndex; i++) {
+			const msg = kept[i];
+			if (msg?.role !== "assistant") continue;
+			kept[i] = dropEncryptedResponsesReasoning(msg);
+		}
+	}
+	return kept;
+}
+
+function sameProjectedMessage(a: AgentMessage | undefined, b: AgentMessage | undefined): boolean {
+	if (a === b) return true;
+	if (a === undefined || b === undefined) return false;
+	return JSON.stringify(a) === JSON.stringify(b);
+}
+
 export function measureCompiledContext(
 	snapshot: ActiveBranchSnapshot,
 	plan: PartitionPlan,
 	fixedOverhead: FixedOverheadBreakdown,
 	model?: Model<Api>,
 	options?: {
-		/** Known final-request local fixed-overhead total when `anchorEntryId` ran (for exact in-session deltas). */
-		fixedOverheadAtAnchor?: (entryId: string) => number | undefined;
-		/** False when the live Foundation Head digest differs from `state.lastSystemPromptDigest` (disqualifies older anchors). */
-		headDigestMatches?: boolean;
+		/** Known final-request fixed overhead when `anchorEntryId` ran (for exact in-session deltas & anchor-time floor). */
+		fixedOverheadAtAnchor?: (entryId: string) => FixedOverheadBreakdown | number | undefined;
+		/**
+		 * Relation between the live Foundation Head and the Head active on recent anchors:
+		 * - `"matched"` (default): identical Head digest (or open loop locked to `#appliedHead`).
+		 * - `"changed"`: idle with Autobio active where ONLY the Head text changed (profile edit / kernel upgrade);
+		 *   keeps a provider anchor only when an exact signed fixed-overhead baseline exists AND no pre-anchor
+		 *   assistant carries newly scrubbed reasoning that cannot be isolated from `providerBase`.
+		 * - `"inactive-prior"`: prior turns ran without Autobio active (`lastSystemPromptDigest === null`);
+		 *   disqualifies all older provider anchors.
+		 */
+		headStatus?: HeadAnchorStatus;
+		/** Token count of the live Foundation Head block under `model` (paired with `state.lastHeadTokens` across restarts). */
+		liveHeadTokens?: number;
 		/** Upper bound on branchIndex for eligible anchors (excludes unvalidated in-flight replies before `turn_end`). */
 		maxAnchorBranchIndex?: number;
 	},
 ): CompiledContextMeasurement {
 	const { records, state, entryIndexById } = snapshot;
+	const headStatus: HeadAnchorStatus = options?.headStatus ?? "matched";
 	const indexOf = (entryId: string | null | undefined): number => (entryId ? (entryIndexById.get(entryId) ?? -1) : -1);
 	const foldCommitIdx = indexOf(state.commitLeafEntryId);
 	const prefixCommitIdx = indexOf(state.prefixCommitLeafEntryId);
 	const anchorFenceIdx = indexOf(state.anchorFenceEntryId);
 	const headEndIdx = indexOf(state.headEndEntryId);
+	const displayHeadEndIdx = indexOf(plan.headEndEntryId);
 	const lastSegment = state.segments[state.segments.length - 1];
 	const lastSegmentEndIdx = lastSegment ? indexOf(lastSegment.endEntryId) : -1;
 	const rewriteIdx = Math.max(
@@ -1033,48 +1094,56 @@ export function measureCompiledContext(
 	);
 
 	// Exact local pre-change reasoning scrub projection mirroring `compileContextView` (`align.ts`).
-	let openLoopStart = records.length - 1;
-	while (openLoopStart >= 0 && !recordClosesOpenLoop(records[openLoopStart]!)) openLoopStart--;
-	const openLoopStartBranchIdx = openLoopStart >= 0 ? records[openLoopStart]!.branchIndex : -1;
+	// Only an actually open tool loop (trailing toolResult or pending toolUse) protects the tail assistant;
+	// when idle after a completed turn, the upcoming prompt opens a new turn after `records.at(-1)`.
+	const lastRecord = records[records.length - 1];
+	const tailLoopOpen =
+		lastRecord !== undefined &&
+		(lastRecord.role === "toolResult" ||
+			(lastRecord.role === "assistant" && isRecord(lastRecord.message) && lastRecord.message.stopReason === "toolUse"));
+	let openLoopCutoff = Number.POSITIVE_INFINITY;
+	if (tailLoopOpen) {
+		let openLoopStart = records.length - 1;
+		while (openLoopStart >= 0 && !recordClosesOpenLoop(records[openLoopStart]!)) openLoopStart--;
+		openLoopCutoff = openLoopStart >= 0 ? records[openLoopStart]!.branchIndex : -1;
+	}
+
+	const folded = new Set<number>();
+	for (const seg of state.segments) {
+		const lo = indexOf(seg.startEntryId);
+		const hi = indexOf(seg.endEntryId);
+		if (lo >= 0 && hi >= lo) for (let b = lo; b <= hi; b++) folded.add(b);
+	}
+	const leafIdx = indexOf(snapshot.leafEntryId);
+	const effectivePrefixCommitIdx = headStatus === "changed" ? Math.max(prefixCommitIdx, leafIdx) : prefixCommitIdx;
+	const needsAlreadyProjection = prefixCommitIdx >= 0 || foldCommitIdx >= 0 || state.segments.length > 0;
+	const alreadyKept: (AgentMessage | undefined)[] = needsAlreadyProjection
+		? projectPreChangeAssistants(records, folded, prefixCommitIdx, foldCommitIdx, headEndIdx, openLoopCutoff, model)
+		: records.map(r => (folded.has(r.branchIndex) ? undefined : (r.message as AgentMessage)));
+	const projectedKept: (AgentMessage | undefined)[] =
+		headStatus === "changed" && effectivePrefixCommitIdx >= 0
+			? projectPreChangeAssistants(records, folded, effectivePrefixCommitIdx, foldCommitIdx, headEndIdx, Number.POSITIVE_INFINITY, model)
+			: alreadyKept;
+
 	let scrubbedPreChangeTokens = 0;
-	if (prefixCommitIdx >= 0 || foldCommitIdx >= 0 || state.segments.length > 0) {
-		const folded = new Set<number>();
-		for (const seg of state.segments) {
-			const lo = indexOf(seg.startEntryId);
-			const hi = indexOf(seg.endEntryId);
-			if (lo >= 0 && hi >= lo) for (let b = lo; b <= hi; b++) folded.add(b);
+	let scrubbedHeadTokens = 0;
+	let firstNewlyScrubbedIdx = -1;
+	for (let i = 0; i < records.length; i++) {
+		const record = records[i]!;
+		if (folded.has(record.branchIndex) || record.role !== "assistant") continue;
+		const projected = projectedKept[i] as AssistantMessage | undefined;
+		if (headStatus === "changed" && firstNewlyScrubbedIdx < 0 && !sameProjectedMessage(alreadyKept[i], projected)) {
+			firstNewlyScrubbedIdx = i;
 		}
-		const kept: (AgentMessage | undefined)[] = new Array(records.length);
-		for (let i = 0; i < records.length; i++) {
-			const record = records[i]!;
-			if (folded.has(record.branchIndex)) continue;
-			const msg = record.message as AgentMessage;
-			kept[i] = msg;
-			if (record.role !== "assistant") continue;
-			const preChange =
-				record.branchIndex <= prefixCommitIdx ||
-				(record.branchIndex <= foldCommitIdx && record.branchIndex > headEndIdx);
-			if (!preChange || record.branchIndex > openLoopStartBranchIdx) continue;
-			kept[i] = scrubPreChangeAssistant(msg as AssistantMessage, model);
-		}
-		let floorIndex = records.length - 1;
-		while (floorIndex >= 0 && !carriesReasoningFloor(records[floorIndex]!.message as AgentMessage)) floorIndex--;
-		if (floorIndex > 0 && !carriesReasoningFloor(kept[floorIndex])) {
-			for (let i = 0; i < floorIndex; i++) {
-				const msg = kept[i];
-				if (msg?.role !== "assistant") continue;
-				kept[i] = dropEncryptedResponsesReasoning(msg);
-			}
-		}
-		for (let i = 0; i < records.length; i++) {
-			const record = records[i]!;
-			if (folded.has(record.branchIndex) || record.role !== "assistant") continue;
-			const projected = kept[i] as AssistantMessage | undefined;
-			if (projected === record.message) continue;
-			const projectedTokens = estimateProjectedAssistantTokens(record.message as AssistantMessage, projected, model);
-			if (projectedTokens < record.estimatedTokens) scrubbedPreChangeTokens += record.estimatedTokens - projectedTokens;
+		if (projected === record.message) continue;
+		const projectedTokens = estimateProjectedAssistantTokens(record.message as AssistantMessage, projected, model);
+		if (projectedTokens < record.estimatedTokens) {
+			const removed = record.estimatedTokens - projectedTokens;
+			scrubbedPreChangeTokens += removed;
+			if (displayHeadEndIdx >= 0 && record.branchIndex <= displayHeadEndIdx) scrubbedHeadTokens += removed;
 		}
 	}
+	const scrubbedVerbatimTokens = scrubbedPreChangeTokens - scrubbedHeadTokens;
 	const localCompiledTokens = Math.max(
 		0,
 		fixedOverhead.total + snapshot.compactionSummaryTokens + plan.totalMessageTokens - scrubbedPreChangeTokens,
@@ -1087,18 +1156,30 @@ export function measureCompiledContext(
 			newestPrunedAt = Math.max(newestPrunedAt, record.message.prunedAt);
 		}
 	}
-	if (options?.headDigestMatches === false) {
+	if (headStatus === "inactive-prior") {
 		return {
 			compiledTokens: localCompiledTokens,
 			localCompiledTokens,
 			tokenSource: "tokenizer",
 			scrubbedPreChangeTokens,
+			scrubbedHeadTokens,
+			scrubbedVerbatimTokens,
 		};
 	}
 
-	// Conservation floor: every real full-prompt report includes the system prompt (input + cacheRead + cacheWrite).
-	// Reject implausibly tiny proxy stubs (e.g. `{ input: 1 }` or uncached-only reports missing cacheRead).
-	const minPlausiblePrompt = Math.max(1, Math.floor(fixedOverhead.systemPromptTokens * 0.5));
+	// Exact persisted Head delta across restarts: valid only when `state.lastHeadTokens` was computed by the active model.
+	const activeModelKey = model ? `${model.provider}/${model.id}` : undefined;
+	const persistedHeadTokens =
+		typeof state.lastHeadTokens === "number" &&
+		Number.isFinite(state.lastHeadTokens) &&
+		state.lastHeadTokens >= 0 &&
+		(activeModelKey === undefined || state.lastHeadModelKey === activeModelKey)
+			? state.lastHeadTokens
+			: undefined;
+	const signedHeadDelta =
+		headStatus === "changed" && persistedHeadTokens !== undefined && options?.liveHeadTokens !== undefined
+			? options.liveHeadTokens - persistedHeadTokens
+			: undefined;
 
 	const maxAnchorIdx = options?.maxAnchorBranchIndex;
 	for (let i = records.length - 1; i >= 0; i--) {
@@ -1111,6 +1192,29 @@ export function measureCompiledContext(
 		if (!matchesAnchorModel(candidate, model)) continue;
 		if (record.timestamp <= newestPrunedAt) continue;
 		const ctxSnap = isRecord(candidate.contextSnapshot) ? candidate.contextSnapshot : undefined;
+		const rawAnchorFixed = options?.fixedOverheadAtAnchor?.(record.entryId);
+		const anchorFixed: FixedOverheadBreakdown | undefined =
+			typeof rawAnchorFixed === "number"
+				? {
+						total: rawAnchorFixed,
+						systemPromptTokens: Math.max(0, rawAnchorFixed - fixedOverhead.toolSchemaTokens),
+						toolSchemaTokens: fixedOverhead.toolSchemaTokens,
+					}
+				: rawAnchorFixed;
+		const snapNonMsg =
+			typeof ctxSnap?.nonMessageTokens === "number" && Number.isFinite(ctxSnap.nonMessageTokens) && ctxSnap.nonMessageTokens >= 0
+				? ctxSnap.nonMessageTokens
+				: undefined;
+		const snapToolSchemas =
+			typeof ctxSnap?.toolSchemaTokens === "number" && Number.isFinite(ctxSnap.toolSchemaTokens) && ctxSnap.toolSchemaTokens >= 0
+				? ctxSnap.toolSchemaTokens
+				: undefined;
+		// When the Head changed, require an exact signed baseline: in-session `anchorFixed`, or cross-restart
+		// `contextSnapshot.nonMessageTokens` paired with persisted `state.lastHeadTokens` for the active model.
+		if (headStatus === "changed" && anchorFixed === undefined && (snapNonMsg === undefined || signedHeadDelta === undefined)) {
+			continue;
+		}
+
 		const snapPrompt =
 			typeof ctxSnap?.promptTokens === "number" && Number.isFinite(ctxSnap.promptTokens) && ctxSnap.promptTokens > 0
 				? ctxSnap.promptTokens
@@ -1126,6 +1230,16 @@ export function measureCompiledContext(
 		const promptFieldsSum = usage.input + usage.cacheRead + usage.cacheWrite;
 		const baseRaw = snapPrompt ?? calculatePromptTokens(usage);
 		const providerBase = Math.max(0, baseRaw - rewriteRemoved);
+		// Conservation floor: validate `providerBase` against the anchor's OWN historical system-prompt size when known
+		// (never against a smaller current prompt after a Head shrink, which would admit an uncached-only stub).
+		const anchorSysBaseline =
+			anchorFixed !== undefined
+				? anchorFixed.systemPromptTokens
+				: snapNonMsg !== undefined
+					? Math.max(0, snapNonMsg - (snapToolSchemas ?? 0))
+					: 0;
+		const expectedAnchorSys = anchorSysBaseline > 0 ? anchorSysBaseline : fixedOverhead.systemPromptTokens;
+		const minPlausiblePrompt = Math.max(1, Math.floor(expectedAnchorSys * 0.5));
 		if (providerBase < minPlausiblePrompt) continue;
 		if (looksLikeMultiAttemptUsage(candidate, providerBase, hasContextTokens, model)) continue;
 
@@ -1134,30 +1248,50 @@ export function measureCompiledContext(
 		// fallback already covers the turn's output, so start the local tail after this record.
 		const promptOnly = !hasContextTokens && promptFieldsSum > 0;
 		const tailStart = promptOnly ? i : i + 1;
+		// If an upcoming Head change will newly scrub reasoning from any assistant already baked into `providerBase`
+		// (index < tailStart: strictly before `i` for prompt-only usage, or `<= i` when usage includes reply output),
+		// its share of `providerBase` cannot be isolated reliably across providers; fail closed to local projection.
+		if (headStatus === "changed" && firstNewlyScrubbedIdx >= 0 && firstNewlyScrubbedIdx < tailStart) continue;
 		let postAnchorTokens = 0;
 		for (let j = tailStart; j < records.length; j++) {
-			postAnchorTokens += records[j]!.estimatedTokens;
+			const rec = records[j]!;
+			if (headStatus === "changed" && rec.role === "assistant" && projectedKept[j] !== rec.message) {
+				postAnchorTokens += estimateProjectedAssistantTokens(
+					rec.message as AssistantMessage,
+					projectedKept[j] as AssistantMessage | undefined,
+					model,
+				);
+			} else {
+				postAnchorTokens += rec.estimatedTokens;
+			}
 		}
-		const anchorFixed = options?.fixedOverheadAtAnchor?.(record.entryId);
-		const snapNonMsg =
-			typeof ctxSnap?.nonMessageTokens === "number" && Number.isFinite(ctxSnap.nonMessageTokens) && ctxSnap.nonMessageTokens >= 0
-				? ctxSnap.nonMessageTokens
-				: undefined;
-		const snapToolSchemas =
-			typeof ctxSnap?.toolSchemaTokens === "number" && Number.isFinite(ctxSnap.toolSchemaTokens) && ctxSnap.toolSchemaTokens >= 0
-				? ctxSnap.toolSchemaTokens
-				: undefined;
 		let deltaFixed = 0;
 		if (anchorFixed !== undefined) {
-			deltaFixed = fixedOverhead.total - anchorFixed;
+			deltaFixed = fixedOverhead.total - anchorFixed.total;
 		} else if (snapNonMsg !== undefined) {
-			// Reconcile cross-restart system/tool overhead changes using host's persisted non-message snapshot.
-			deltaFixed =
-				snapToolSchemas === undefined
-					? Math.max(0, fixedOverhead.total - snapNonMsg)
-					: Math.max(0, fixedOverhead.systemPromptTokens - Math.max(0, snapNonMsg - snapToolSchemas)) +
-						fixedOverhead.toolSchemaTokens -
-						snapToolSchemas;
+			if (signedHeadDelta !== undefined && persistedHeadTokens !== undefined && options?.liveHeadTokens !== undefined) {
+				// Exact signed Head delta (growth OR shrink) + host-compatible non-Head system growth & tool schema delta.
+				if (snapToolSchemas === undefined) {
+					const anchorNonHead = Math.max(0, snapNonMsg - persistedHeadTokens);
+					const liveNonHead = Math.max(0, fixedOverhead.total - options.liveHeadTokens);
+					deltaFixed = signedHeadDelta + Math.max(0, liveNonHead - anchorNonHead);
+				} else {
+					const anchorNonHeadSys = Math.max(0, snapNonMsg - snapToolSchemas - persistedHeadTokens);
+					const liveNonHeadSys = Math.max(0, fixedOverhead.systemPromptTokens - options.liveHeadTokens);
+					deltaFixed =
+						signedHeadDelta +
+						Math.max(0, liveNonHeadSys - anchorNonHeadSys) +
+						(fixedOverhead.toolSchemaTokens - snapToolSchemas);
+				}
+			} else {
+				// Reconcile cross-restart system/tool overhead changes using host's persisted non-message snapshot.
+				deltaFixed =
+					snapToolSchemas === undefined
+						? Math.max(0, fixedOverhead.total - snapNonMsg)
+						: Math.max(0, fixedOverhead.systemPromptTokens - Math.max(0, snapNonMsg - snapToolSchemas)) +
+							fixedOverhead.toolSchemaTokens -
+							snapToolSchemas;
+			}
 		}
 		const providerAnchoredTokens = Math.max(0, providerBase + deltaFixed) + postAnchorTokens;
 		return {
@@ -1167,6 +1301,8 @@ export function measureCompiledContext(
 			providerAnchoredTokens,
 			anchorEntryId: record.entryId,
 			scrubbedPreChangeTokens,
+			scrubbedHeadTokens,
+			scrubbedVerbatimTokens,
 		};
 	}
 
@@ -1175,6 +1311,8 @@ export function measureCompiledContext(
 		localCompiledTokens,
 		tokenSource: "tokenizer",
 		scrubbedPreChangeTokens,
+		scrubbedHeadTokens,
+		scrubbedVerbatimTokens,
 	};
 }
 

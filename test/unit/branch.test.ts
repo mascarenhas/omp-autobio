@@ -1061,4 +1061,224 @@ describe("measureCompiledContext (provider-anchored + tokenizer accounting)", ()
 		expect(asAnthropic.compactionIndex).toBe(4);
 		expect(asAnthropic.records.map(r => r.entryId)).toEqual(["u_mid", "a_mid", "u1"]);
 	});
+
+	test("headStatus validates anchor-time floor, applies signed cross-restart deltas, and fails closed on newly scrubbed pre-anchor reasoning", () => {
+		const baseState = (lastHeadTokens: number | null, lastHeadModelKey: string | null = "anthropic/claude-opus-5-5"): Entry => ({
+			type: "custom",
+			id: "st1",
+			parentId: "u1",
+			timestamp: new Date(10).toISOString(),
+			customType: STATE_ENTRY_TYPE,
+			data: {
+				version: 1,
+				headEndEntryId: null,
+				segments: [],
+				nextSeq: 1,
+				commitLeafEntryId: null,
+				prefixCommitLeafEntryId: null,
+				lastSystemPromptDigest: "digest-1",
+				lastHeadTokens,
+				lastHeadModelKey,
+				prefixGeneration: 1,
+				stats: { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
+			},
+		});
+
+		const withSnap: Entry[] = [
+			user("u1", 10, "turn one"),
+			baseState(2_000),
+			assistant("a1", 11, [text("ok")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(450_932, 400),
+				contextSnapshot: { promptTokens: 450_932, nonMessageTokens: 26_628, toolSchemaTokens: 1_988 },
+			}),
+		];
+		const snap = buildActiveBranchSnapshot(withSnap, claudeModel);
+		const upgradedFixed = { total: 26_670, systemPromptTokens: 24_682, toolSchemaTokens: 1_988 };
+		const plan = partitionBranchForFold(snap, budgets({ fixedOverheadTokens: upgradedFixed.total }), snap.state, claudeModel);
+
+		// Cross-restart Head kernel/profile upgrade (+42 tok): stays provider-anchored via persisted lastHeadTokens + contextSnapshot.
+		const upgraded = measureCompiledContext(snap, plan, upgradedFixed, claudeModel, {
+			headStatus: "changed",
+			liveHeadTokens: 2_042,
+		});
+		expect(upgraded.tokenSource).toBe("provider-anchored");
+		expect(upgraded.compiledTokens).toBe(450_932 + 42 + snap.records[1]!.estimatedTokens);
+
+		// Cross-restart Head shrink (-1,500 tok): applies exact signed negative delta (not clamped to 0!).
+		const shrunkRestartFixed = { total: 25_128, systemPromptTokens: 23_140, toolSchemaTokens: 1_988 };
+		const shrunkRestart = measureCompiledContext(snap, plan, shrunkRestartFixed, claudeModel, {
+			headStatus: "changed",
+			liveHeadTokens: 500,
+		});
+		expect(shrunkRestart.tokenSource).toBe("provider-anchored");
+		expect(shrunkRestart.compiledTokens).toBe(450_932 - 1_500 + snap.records[1]!.estimatedTokens);
+
+		// Without persisted lastHeadTokens across restart, headStatus: "changed" fails closed instead of clamping shrink to 0.
+		const noPersistedHead = buildActiveBranchSnapshot([withSnap[0]!, withSnap[2]!], claudeModel);
+		const noHeadPlan = partitionBranchForFold(
+			noPersistedHead,
+			budgets({ fixedOverheadTokens: shrunkRestartFixed.total }),
+			noPersistedHead.state,
+			claudeModel,
+		);
+		expect(
+			measureCompiledContext(noPersistedHead, noHeadPlan, shrunkRestartFixed, claudeModel, {
+				headStatus: "changed",
+				liveHeadTokens: 500,
+			}).tokenSource,
+		).toBe("tokenizer");
+
+		// In-session Head shrink (-500 tok) with fixedOverheadAtAnchor applies exact signed delta.
+		const shrunkFixed = { total: 26_128, systemPromptTokens: 24_140, toolSchemaTokens: 1_988 };
+		const shrunk = measureCompiledContext(snap, plan, shrunkFixed, claudeModel, {
+			headStatus: "changed",
+			fixedOverheadAtAnchor: id => (id === "a1" ? { total: 26_628, systemPromptTokens: 24_640, toolSchemaTokens: 1_988 } : undefined),
+		});
+		expect(shrunk.tokenSource).toBe("provider-anchored");
+		expect(shrunk.compiledTokens).toBe(450_932 - 500 + snap.records[1]!.estimatedTokens);
+
+		// BLOCKING regression: invalid uncached-only 8k report from a 40k historical Head MUST fail the anchor-time
+		// 20k floor even after the current Head shrinks to 4k (never validated against the smaller 4k current floor!).
+		const invalidShrinkEntries: Entry[] = [
+			user("u1", 10, "hi"),
+			baseState(36_000),
+			assistant("a1", 11, [text("ok")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(8_000, 50),
+				contextSnapshot: { promptTokens: 8_000, nonMessageTokens: 40_000, toolSchemaTokens: 0 },
+			}),
+		];
+		const invSnap = buildActiveBranchSnapshot(invalidShrinkEntries, claudeModel);
+		const tinyCurrentFixed = { total: 4_000, systemPromptTokens: 4_000, toolSchemaTokens: 0 };
+		const invPlan = partitionBranchForFold(invSnap, budgets({ fixedOverheadTokens: tinyCurrentFixed.total }), invSnap.state, claudeModel);
+		expect(
+			measureCompiledContext(invSnap, invPlan, tinyCurrentFixed, claudeModel, {
+				headStatus: "changed",
+				fixedOverheadAtAnchor: id => (id === "a1" ? { total: 40_000, systemPromptTokens: 40_000, toolSchemaTokens: 0 } : undefined),
+			}).tokenSource,
+		).toBe("tokenizer");
+		expect(
+			measureCompiledContext(invSnap, invPlan, tinyCurrentFixed, claudeModel, {
+				headStatus: "changed",
+				liveHeadTokens: 0,
+			}).tokenSource,
+		).toBe("tokenizer");
+
+		// Attaching a large profile (+30k) does not falsely reject a valid pre-attach 12k anchor against the new Head floor.
+		const preAttach: Entry[] = [
+			user("u1", 10, "hi"),
+			baseState(1_000),
+			assistant("a1", 11, [text("ok")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(12_000, 50),
+				contextSnapshot: { promptTokens: 12_000, nonMessageTokens: 10_000, toolSchemaTokens: 1_000 },
+			}),
+		];
+		const paSnap = buildActiveBranchSnapshot(preAttach, claudeModel);
+		const bigProfileFixed = { total: 40_000, systemPromptTokens: 39_000, toolSchemaTokens: 1_000 };
+		const paPlan = partitionBranchForFold(paSnap, budgets({ fixedOverheadTokens: bigProfileFixed.total }), paSnap.state, claudeModel);
+		const attached = measureCompiledContext(paSnap, paPlan, bigProfileFixed, claudeModel, {
+			headStatus: "changed",
+			liveHeadTokens: 31_000,
+		});
+		expect(attached.tokenSource).toBe("provider-anchored");
+		expect(attached.compiledTokens).toBe(12_000 + 30_000 + paSnap.records[1]!.estimatedTokens);
+
+		// Newly scrubbed signed thinking on an earlier assistant (`a1`) disqualifies `a2` (whose `providerBase` baked
+		// `a1`'s signed thinking in). Because `a1` is prompt-only, walking back to `a1` keeps a clean `providerBase`
+		// and projects `a1` scrubbed in `postAnchorTokens`.
+		const signedEntries: Entry[] = [
+			user("u1", 10, "turn one"),
+			baseState(1_000),
+			assistant("a1", 11, [{ type: "thinking", thinking: "deep thought ".repeat(60), thinkingSignature: "sig-1" }, text("first")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(10_000, 200),
+				contextSnapshot: { promptTokens: 10_000, nonMessageTokens: 10_000, toolSchemaTokens: 1_000 },
+			}),
+			user("u2", 12, "turn two"),
+			assistant("a2", 13, [text("second")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(12_000, 50),
+				contextSnapshot: { promptTokens: 12_000, nonMessageTokens: 10_000, toolSchemaTokens: 1_000 },
+			}),
+		];
+		const signedSnap = buildActiveBranchSnapshot(signedEntries, claudeModel);
+		const signedPlan = partitionBranchForFold(signedSnap, budgets({ fixedOverheadTokens: 10_200 }), signedSnap.state, claudeModel);
+		const signedMeasured = measureCompiledContext(signedSnap, signedPlan, { total: 10_200, systemPromptTokens: 9_200, toolSchemaTokens: 1_000 }, claudeModel, {
+			headStatus: "changed",
+			liveHeadTokens: 1_200,
+		});
+		expect(signedMeasured.tokenSource).toBe("provider-anchored");
+		expect(signedMeasured.anchorEntryId).toBe("a1");
+		expect(signedMeasured.scrubbedPreChangeTokens).toBeGreaterThan(0);
+		const rawTailFromA1 =
+			signedSnap.records[1]!.estimatedTokens + signedSnap.records[2]!.estimatedTokens + signedSnap.records[3]!.estimatedTokens;
+		expect(signedMeasured.compiledTokens).toBeLessThan(10_000 + 200 + rawTailFromA1);
+
+		// When `a1` itself baked its signed thinking into `usage.contextTokens` (so `tailStart = i + 1`), NEITHER `a2`
+		// NOR `a1` can isolate the newly scrubbed reasoning -> fails closed to local tokenizer projection.
+		const bakedSignedEntries: Entry[] = [
+			user("u1", 10, "turn one"),
+			baseState(1_000),
+			assistant("a1", 11, [{ type: "thinking", thinking: "deep thought ".repeat(60), thinkingSignature: "sig-1" }, text("first")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: { ...usage(10_000, 200), contextTokens: 10_200 },
+				contextSnapshot: { promptTokens: 10_200, nonMessageTokens: 10_000, toolSchemaTokens: 1_000 },
+			}),
+			user("u2", 12, "turn two"),
+			assistant("a2", 13, [text("second")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(12_000, 50),
+				contextSnapshot: { promptTokens: 12_000, nonMessageTokens: 10_000, toolSchemaTokens: 1_000 },
+			}),
+		];
+		const bakedSnap = buildActiveBranchSnapshot(bakedSignedEntries, claudeModel);
+		const bakedPlan = partitionBranchForFold(bakedSnap, budgets({ fixedOverheadTokens: 10_200 }), bakedSnap.state, claudeModel);
+		const bakedMeasured = measureCompiledContext(bakedSnap, bakedPlan, { total: 10_200, systemPromptTokens: 9_200, toolSchemaTokens: 1_000 }, claudeModel, {
+			headStatus: "changed",
+			liveHeadTokens: 1_200,
+		});
+		expect(bakedMeasured.tokenSource).toBe("tokenizer");
+		expect(bakedMeasured.scrubbedPreChangeTokens).toBeGreaterThan(0);
+		// If ONLY the prompt-only anchor itself (not an earlier turn baked into providerBase) carries newly scrubbed
+		// signed thinking, the anchor stays valid and post-anchor replay uses the projected scrubbed token count.
+		const anchorOnlySigned: Entry[] = [
+			user("u1", 10, "turn one"),
+			baseState(1_000),
+			assistant("a1", 11, [{ type: "thinking", thinking: "deep thought ".repeat(60), thinkingSignature: "sig-1" }, text("first")], {
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				api: "anthropic-messages",
+				usage: usage(10_000, 200),
+				contextSnapshot: { promptTokens: 10_000, nonMessageTokens: 10_000, toolSchemaTokens: 1_000 },
+			}),
+		];
+		const aoSnap = buildActiveBranchSnapshot(anchorOnlySigned, claudeModel);
+		const aoPlan = partitionBranchForFold(aoSnap, budgets({ fixedOverheadTokens: 10_200 }), aoSnap.state, claudeModel);
+		const aoMeasured = measureCompiledContext(aoSnap, aoPlan, { total: 10_200, systemPromptTokens: 9_200, toolSchemaTokens: 1_000 }, claudeModel, {
+			headStatus: "changed",
+			liveHeadTokens: 1_200,
+		});
+		expect(aoMeasured.tokenSource).toBe("provider-anchored");
+		expect(aoMeasured.scrubbedPreChangeTokens).toBeGreaterThan(0);
+		expect(aoMeasured.compiledTokens).toBeLessThan(10_000 + 200 + aoSnap.records[1]!.estimatedTokens);
+
+		// Prior turns run while Autobio was inactive ("inactive-prior") ALWAYS fail closed even with contextSnapshot.
+		expect(measureCompiledContext(snap, plan, upgradedFixed, claudeModel, { headStatus: "inactive-prior" }).tokenSource).toBe("tokenizer");
+	});
 });

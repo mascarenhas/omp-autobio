@@ -163,6 +163,10 @@ export interface AutobioStateV1 {
 	anchorFenceEntryId?: string | null;
 	/** SHA-256 digest of the last Foundation Head block actually applied in before_agent_start. */
 	lastSystemPromptDigest?: string | null;
+	/** Token count of that applied Foundation Head block under `lastHeadModelKey` (for exact signed cross-restart deltas). */
+	lastHeadTokens?: number | null;
+	/** Model key (`provider/id`) whose tokenizer produced `lastHeadTokens`. */
+	lastHeadModelKey?: string | null;
 	prefixGeneration: number;
 	lastRolloverNote?: RolloverNote;
 	stats: AutobioStats;
@@ -291,9 +295,17 @@ export interface RuntimeStatusSnapshot {
 	lastError?: string;
 	budgets?: EffectiveBudgets;
 	headTokens: number;
+	/** Estimated token cost of an active pre-Autobio native compaction summary, or 0. */
+	compactionSummaryTokens?: number;
 	middleTokens: number;
 	unfoldedMiddleTokens: number;
 	tailTokens: number;
+	/** Total tokens locally projected as removed by pre-change assistant reasoning scrubbing, or 0. */
+	scrubbedPreChangeTokens?: number;
+	/** Portion of `scrubbedPreChangeTokens` removed from locked Head opening turns (already subtracted from `headTokens`). */
+	scrubbedHeadTokens?: number;
+	/** Portion of `scrubbedPreChangeTokens` removed from unfolded Middle / Tail verbatim turns. */
+	scrubbedVerbatimTokens?: number;
 	/** Authoritative compiled context tokens for the next request (provider-anchored when valid, else tokenizer). */
 	compiledTokens: number;
 	/** Local tokenizer-only sum of fixed overhead + compiled messages (for transparency alongside provider anchors). */

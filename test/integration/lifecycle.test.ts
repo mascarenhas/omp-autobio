@@ -2090,9 +2090,67 @@ describe("retrieval tools and reports", () => {
 		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
 		await h.runtime.rehydrate(h.ctx());
 		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+
+		// Case 5: Disabling mid-tool-loop without another before_agent_start causes the continuation request to run
+		// inactive on raw history; context + turn_end MUST still fence that reply so re-enabling with the same Head
+		// cannot anchor folded context on raw-history usage.
+		await h.prompt("turn 7 seed", [
+			{
+				text: "seeded",
+				usage: { input: 2_500, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 2_520, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			},
+		]);
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("provider-anchored");
+		// On a signed model, disable mid-tool-loop -> inactive continuation MUST clear lastSystemPromptDigest on disk
+		// BEFORE the reply lands (protecting against a crash before turn_end) AND trigger prefix-change reasoning
+		// scrubbing when re-enabled with the same Head.
+		const wsMidDisable = workspace({ ...FOLDING_CONFIG, budgetTokens: 20_000, autoThresholdRatio: 0.9, tailTokens: 400 });
+		const hm = await host(wsMidDisable, { model: SIGNED });
+		await hm.prompt(turnText(1), [{ text: "ok 1" }]);
+		await hm.prompt(turnText(2), [{ text: "ok 2" }]);
+		await hm.command("fold --force");
+		expect(hm.segments()).toHaveLength(1);
+		await hm.prompt("turn 3 seed", [
+			{
+				text: "seeded",
+				usage: { input: 2_500, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 2_520, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			},
+		]);
+		expect(hm.runtime.status(hm.ctx()).tokenSource).toBe("provider-anchored");
+		let digestBeforeReplyLanded: string | null | undefined = "sentinel";
+		await hm.prompt("turn 4 tool loop", [
+			{
+				tools: [{ name: "autobio_timeline" }],
+				usage: { input: 2_600, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 2_620, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				afterTurn: async fh => {
+					await fh.command("disable");
+				},
+			},
+			{
+				// Second provider request in the same tool loop runs while inactive (no before_agent_start!) on raw history.
+				thinking: "inactive raw-history reasoning",
+				signature: "sig-inactive-raw",
+				text: "inactive tool-loop continuation",
+				usage: { input: 19_000, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 19_020, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				beforeFinish: async fh => {
+					// Digest MUST already be cleared on disk BEFORE the reply lands or turn_end runs!
+					digestBeforeReplyLanded = fh.runtime.snapshot(fh.ctx()).state.lastSystemPromptDigest;
+				},
+			},
+		]);
+		expect(digestBeforeReplyLanded).toBeNull();
+		await hm.command("enable");
+		expect(hm.runtime.status(hm.ctx()).tokenSource).toBe("tokenizer");
+		await hm.runtime.rehydrate(hm.ctx());
+		expect(hm.runtime.status(hm.ctx()).tokenSource).toBe("tokenizer");
+		// Next prompt after re-enable with the SAME Head MUST scrub the inactive continuation's signed reasoning
+		// before replaying it under the folded prefix!
+		const afterReenableWire = await hm.prompt("turn 5 after re-enable", [{ text: "back on folded view" }]);
+		expect(afterReenableWire[0]!.text).not.toContain("sig-inactive-raw");
+		expect(afterReenableWire[0]!.text).toContain("Autobiographical Memory L1-001");
 	});
 
-	test("final-request fixed overhead avoids double-counting later extensions and profile edits avoid double-Head counting", async () => {
+	test("final-request fixed overhead avoids double-counting, profile edits reconcile provider anchors, and inactive-prior turns fail closed", async () => {
 		const ws = workspace({ enabled: true, agentProfile: "vega" });
 		writeProfile(ws, "vega", "Initial Vega identity.");
 		const h = await host(ws);
@@ -2111,12 +2169,119 @@ describe("retrieval tools and reports", () => {
 		const lastRec = after.snapshot.records.at(-1)!;
 		expect(after.compiledTokens).toBe(5_000 + lastRec.estimatedTokens);
 
-		// Editing the profile before the next prompt replaces the old Head cleanly (never counts both Heads).
+		// Editing the profile in-session replaces the old Head cleanly (no double-Head) AND preserves the
+		// provider anchor with the exact signed Head delta (+delta) via in-memory anchorFixed.
 		const beforeEditFixed = after.fixedOverhead.systemPromptTokens;
-		writeProfile(ws, "vega", "Updated Vega identity.");
-		const afterEditFixed = h.runtime.measure(h.ctx())!.fixedOverhead.systemPromptTokens;
-		expect(Math.abs(afterEditFixed - beforeEditFixed)).toBeLessThan(20);
-		// And the stale pre-edit provider anchor is invalidated immediately because headDigestMatches is false.
+		writeProfile(ws, "vega", `Updated Vega identity. ${"principle ".repeat(80)}`);
+		const afterEdit = h.runtime.measure(h.ctx())!;
+		const editDelta = afterEdit.fixedOverhead.systemPromptTokens - beforeEditFixed;
+		expect(editDelta).toBeGreaterThan(50);
+		expect(editDelta).toBeLessThan(200);
+		expect(afterEdit.tokenSource).toBe("provider-anchored");
+		expect(afterEdit.compiledTokens).toBe(5_000 + editDelta + lastRec.estimatedTokens);
+
+		// Across restart (rehydrate clears anchorFixed) WITHOUT contextSnapshot, changed Head falls back to tokenizer.
+		await h.runtime.rehydrate(h.ctx());
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
+
+		// Across restart WITH host contextSnapshot.nonMessageTokens (real omp sessions), changed Head stays provider-anchored
+		// for BOTH growth AND shrink via persisted state.lastHeadTokens.
+		const a1Entry = [...h.sm.data.entries.values()].findLast(e => e.type === "message" && e.message?.role === "assistant")!;
+		a1Entry.message!.contextSnapshot = {
+			promptTokens: 5_000,
+			nonMessageTokens: after.fixedOverhead.total,
+			toolSchemaTokens: after.fixedOverhead.toolSchemaTokens,
+		};
+		await h.runtime.rehydrate(h.ctx());
+		const afterRestartGrowth = h.runtime.measure(h.ctx())!;
+		expect(afterRestartGrowth.tokenSource).toBe("provider-anchored");
+		expect(afterRestartGrowth.compiledTokens).toBe(5_000 + editDelta + lastRec.estimatedTokens);
+
+		// Now shrink the profile across a restart: exact negative delta (not clamped to 0!).
+		writeProfile(ws, "vega", "Tiny.");
+		await h.runtime.rehydrate(h.ctx());
+		const afterRestartShrink = h.runtime.measure(h.ctx())!;
+		const shrinkDelta = afterRestartShrink.fixedOverhead.systemPromptTokens - beforeEditFixed;
+		expect(shrinkDelta).toBeLessThan(0);
+		expect(afterRestartShrink.tokenSource).toBe("provider-anchored");
+		expect(afterRestartShrink.compiledTokens).toBe(5_000 + shrinkDelta + lastRec.estimatedTokens);
+
+		// Mid-loop profile shrink MUST NOT alter measure() while the open loop is still locked to #appliedHead.
+		writeProfile(ws, "vega", `Large applied profile. ${"tenet ".repeat(300)}`);
+		let midLoopFixedBefore = 0;
+		let midLoopFixedAfterShrink = 0;
+		let midLoopTokensAfterShrink = 0;
+		await h.prompt("turn 1b mid-loop profile edit", [
+			{
+				tools: [{ name: "autobio_timeline" }],
+				usage: { input: 6_000, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 6_020, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				afterTurn: async fh => {
+					midLoopFixedBefore = fh.runtime.measure(fh.ctx())!.fixedOverhead.systemPromptTokens;
+					writeProfile(ws, "vega", "Tiny.");
+					const m = fh.runtime.measure(fh.ctx())!;
+					midLoopFixedAfterShrink = m.fixedOverhead.systemPromptTokens;
+					midLoopTokensAfterShrink = m.compiledTokens;
+				},
+			},
+			{
+				text: "finished loop",
+				usage: { input: 6_100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 6_120, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			},
+		]);
+		expect(midLoopFixedAfterShrink).toBe(midLoopFixedBefore);
+		expect(midLoopTokensAfterShrink).toBeGreaterThanOrEqual(6_000);
+		// Once the loop finishes (idle), measure() projects the smaller next-prompt Head immediately.
+		const postLoop = h.runtime.measure(h.ctx())!;
+		expect(postLoop.fixedOverhead.systemPromptTokens).toBeLessThan(midLoopFixedBefore - 200);
+		expect(postLoop.tokenSource).toBe("provider-anchored");
+		expect(postLoop.compiledTokens).toBeLessThan(6_100);
+
+		// Mid-loop `/autobio detach` command (calls updateSessionConfig -> rehydrate) MUST preserve the applied-Head
+		// lock until the open loop closes, then project the smaller detached Head once idle.
+		writeProfile(ws, "vega", `Detached test profile. ${"rule ".repeat(350)}`);
+		await h.command("attach vega");
+		let beforeDetachFixed = 0;
+		let afterDetachMidLoopFixed = 0;
+		let afterDetachMidLoopTokens = 0;
+		await h.prompt("turn 1c mid-loop detach command", [
+			{
+				tools: [{ name: "autobio_timeline" }],
+				usage: { input: 7_000, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 7_020, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				afterTurn: async fh => {
+					beforeDetachFixed = fh.runtime.measure(fh.ctx())!.fixedOverhead.systemPromptTokens;
+					await fh.command("detach");
+					const m = fh.runtime.measure(fh.ctx())!;
+					afterDetachMidLoopFixed = m.fixedOverhead.systemPromptTokens;
+					afterDetachMidLoopTokens = m.compiledTokens;
+				},
+			},
+			{
+				text: "finished detach loop",
+				usage: { input: 7_100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 7_120, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			},
+		]);
+		expect(afterDetachMidLoopFixed).toBe(beforeDetachFixed);
+		expect(afterDetachMidLoopTokens).toBeGreaterThanOrEqual(7_000);
+		const postDetachLoop = h.runtime.measure(h.ctx())!;
+		expect(postDetachLoop.fixedOverhead.systemPromptTokens).toBeLessThan(beforeDetachFixed - 200);
+		expect(postDetachLoop.tokenSource).toBe("provider-anchored");
+		expect(postDetachLoop.compiledTokens).toBeLessThan(7_100);
+		// Re-attach vega before the disable check below.
+		await h.command("attach vega");
+		await h.command("disable");
+		await h.prompt("turn 2 while disabled", [
+			{
+				text: "inactive reply",
+				usage: { input: 9_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 9_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			},
+		]);
+		const a2Entry = [...h.sm.data.entries.values()].findLast(e => e.type === "message" && e.message?.role === "assistant")!;
+		a2Entry.message!.contextSnapshot = {
+			promptTokens: 9_000,
+			nonMessageTokens: after.fixedOverhead.total,
+			toolSchemaTokens: after.fixedOverhead.toolSchemaTokens,
+		};
+		await h.command("enable");
 		expect(h.runtime.status(h.ctx()).tokenSource).toBe("tokenizer");
 	});
 
@@ -2155,5 +2320,203 @@ describe("retrieval tools and reports", () => {
 		});
 		expect(condensedLine).toContain("[condensed staged]");
 		expect(condensedLine).not.toContain("[+1 staged]");
+	});
+
+	test("widget, /autobio status, and autobio_timeline reconcile T with provider-anchored wire total when downstream omits tool results", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 600_000, tailTokens: 70_000 });
+		const h = await host(ws, { hasUI: true });
+		const baseStatus = h.runtime.status(h.ctx());
+		// Pure widget check: bridge omits ~243k of raw toolResults -> widget T reconciles to 319k so 27k + 27k + 319k = 373k.
+		const bridgedLine = formatWidgetLine({
+			...baseStatus,
+			budgets: {
+				windowTokens: 1_000_000,
+				effectiveBudget: 600_000,
+				fixedOverheadTokens: 27_000,
+				headConvTargetTokens: 0,
+				tailTargetTokens: 70_000,
+				middleBudgetTokens: 263_000,
+				softThresholdTokens: 330_000,
+				autoThresholdTokens: 450_000,
+				hardThresholdTokens: 510_000,
+				targetTokens: 360_000,
+			},
+			headTokens: 27_000,
+			middleTokens: 27_000,
+			unfoldedMiddleTokens: 495_000,
+			tailTokens: 67_000,
+			compiledTokens: 373_000,
+			localCompiledTokens: 605_000,
+			tokenSource: "provider-anchored",
+			segmentCount: 8,
+		});
+		expect(bridgedLine).toContain("H 27k · M 27k (8 segs) · T 319k · 373k/600k (62%)");
+		expect(bridgedLine).not.toContain("T 562k");
+
+		// Native compaction summary C is shown separately in the widget so H + C + M + T reconciles with status/timeline.
+		const compactedLine = formatWidgetLine({
+			...baseStatus,
+			budgets: {
+				windowTokens: 1_000_000,
+				effectiveBudget: 600_000,
+				fixedOverheadTokens: 20_000,
+				headConvTargetTokens: 0,
+				tailTargetTokens: 70_000,
+				middleBudgetTokens: 263_000,
+				softThresholdTokens: 330_000,
+				autoThresholdTokens: 450_000,
+				hardThresholdTokens: 510_000,
+				targetTokens: 360_000,
+			},
+			headTokens: 20_000,
+			compactionSummaryTokens: 4_000,
+			middleTokens: 10_000,
+			unfoldedMiddleTokens: 0,
+			tailTokens: 50_000,
+			compiledTokens: 64_000,
+			localCompiledTokens: 84_000,
+			tokenSource: "provider-anchored",
+			segmentCount: 2,
+		});
+		expect(compactedLine).toContain("H 20k · C 4k · M 10k (2 segs) · T 30k · 64k/600k (11%)");
+
+		// Edge case: when local static estimates (H + M) exceed the provider total, disclose T as local rather than
+		// clamping to 0 and claiming 20k + 5k + 0 = 22k.
+		const discrepancyLine = formatWidgetLine({
+			...baseStatus,
+			budgets: {
+				windowTokens: 1_000_000,
+				effectiveBudget: 600_000,
+				fixedOverheadTokens: 20_000,
+				headConvTargetTokens: 0,
+				tailTargetTokens: 70_000,
+				middleBudgetTokens: 263_000,
+				softThresholdTokens: 330_000,
+				autoThresholdTokens: 450_000,
+				hardThresholdTokens: 510_000,
+				targetTokens: 360_000,
+			},
+			headTokens: 20_000,
+			middleTokens: 5_000,
+			unfoldedMiddleTokens: 0,
+			tailTokens: 200,
+			compiledTokens: 22_000,
+			localCompiledTokens: 25_200,
+			tokenSource: "provider-anchored",
+			segmentCount: 1,
+		});
+		expect(discrepancyLine).toContain("H 20k · M 5k (1 seg) · T ~200 (local) · 22k/600k");
+
+		// Live host integration: huge raw turn + smaller provider-anchored wire total -> status & timeline show wire-implied verbatim.
+		await h.prompt(`big raw turn ${"payload ".repeat(2_500)}`, [
+			{
+				text: "ok",
+				usage: { input: 1_500, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 1_510, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			},
+		]);
+		const st = h.runtime.status(h.ctx());
+		expect(st.tokenSource).toBe("provider-anchored");
+		expect(st.compiledTokens).toBeLessThan(st.localCompiledTokens - 1_000);
+		expect(h.widget).not.toContain(`T ${Math.round((st.tailTokens + st.unfoldedMiddleTokens) / 1000)}k`);
+		await h.command("status");
+		const statusText = h.sentMessages.at(-1)!.content;
+		expect(statusText).toContain("raw tokens");
+		expect(statusText).toContain("wire-implied verbatim ~");
+		const tlTool = h.tools.get("autobio_timeline")!;
+		const tl = (await tlTool.execute("t-wire", {}, undefined, undefined, h.ctx())) as { content: { text: string }[] };
+		expect(tl.content.map(c => c.text).join("")).toContain("wire-implied verbatim ~");
+
+		// Tokenizer post-scrub view: both status and timeline disclose the post-scrub verbatim count and scrubbed delta.
+		const wsScrub = workspace({ ...FOLDING_CONFIG, agentProfile: "vega", budgetTokens: 20_000, tailTokens: 400 });
+		writeProfile(wsScrub, "vega", "Vega v1.");
+		const hs = await host(wsScrub, { hasUI: true, model: SIGNED });
+		await hs.prompt("signed turn", [
+			{ thinking: "hidden chain ".repeat(80), signature: "sig-a", text: "answered" },
+		]);
+		writeProfile(wsScrub, "vega", "Vega v2 updated.");
+		const stScrub = hs.runtime.status(hs.ctx());
+		expect(stScrub.tokenSource).toBe("tokenizer");
+		expect(stScrub.scrubbedPreChangeTokens).toBeGreaterThan(0);
+		await hs.command("status");
+		expect(hs.sentMessages.at(-1)!.content).toContain("post-scrub verbatim ~");
+		expect(hs.sentMessages.at(-1)!.content).toContain("pre-change reasoning scrubbed");
+		const tlScrub = (await hs.tools.get("autobio_timeline")!.execute("t-scrub", {}, undefined, undefined, hs.ctx())) as {
+			content: { text: string }[];
+		};
+		expect(tlScrub.content.map(c => c.text).join("")).toContain("post-scrub verbatim ~");
+
+		// Locked Head turn scrubbing MUST be charged to H, NEVER subtracted from untouched Tail T.
+		const wsHeadScrub = workspace({
+			...FOLDING_CONFIG,
+			agentProfile: "vega",
+			budgetTokens: 20_000,
+			headConversationTokens: 1_200,
+			tailTokens: 100,
+		});
+		writeProfile(wsHeadScrub, "vega", "Vega head v1.");
+		const hh = await host(wsHeadScrub, { hasUI: true, model: SIGNED });
+		await hh.prompt("locked opening turn", [
+			{ thinking: "locked head thinking ".repeat(120), signature: "sig-head-only", text: "opening reply" },
+		]);
+		await hh.prompt(turnText(2), [{ text: "middle reply 1" }]);
+		await hh.prompt(turnText(3), [{ text: "middle reply 2" }]);
+		await hh.prompt("untouched tail prompt", [{ text: "untouched tail reply" }]);
+		await hh.command("fold --force");
+		expect(hh.segments()).toHaveLength(1);
+		expect(hh.runtime.snapshot(hh.ctx()).state.headEndEntryId).not.toBeNull();
+		// Edit profile so the locked opening turn's signed thinking is scrubbed, while the plain tail turn is untouched.
+		writeProfile(wsHeadScrub, "vega", "Vega head v2.");
+		const mHead = hh.runtime.measure(hh.ctx())!;
+		const stHead = hh.runtime.status(hh.ctx());
+		expect(stHead.tokenSource).toBe("tokenizer");
+		expect(stHead.scrubbedHeadTokens).toBeGreaterThan(200);
+		expect(stHead.scrubbedVerbatimTokens).toBe(0);
+		// Head reflects post-scrub locked turns; residual equals the EXACT untouched Tail (never reduced by Head scrubbing!).
+		expect(stHead.headTokens).toBe(mHead.fixedOverhead.total + mHead.plan.headTokens - stHead.scrubbedHeadTokens!);
+		expect(stHead.compiledTokens - stHead.headTokens - stHead.middleTokens).toBe(
+			stHead.unfoldedMiddleTokens + stHead.tailTokens,
+		);
+		await hh.command("status");
+		const headStatusText = hh.sentMessages.at(-1)!.content;
+		expect(headStatusText).toContain(`-${stHead.scrubbedHeadTokens} pre-change reasoning scrubbed`);
+		expect(headStatusText).not.toContain("post-scrub verbatim");
+		const tlHead = (await hh.tools.get("autobio_timeline")!.execute("t-head-scrub", {}, undefined, undefined, hh.ctx())) as {
+			content: { text: string }[];
+		};
+		const tlHeadText = tlHead.content.map(c => c.text).join("");
+		expect(tlHeadText).toContain(`-${stHead.scrubbedHeadTokens} scrubbed`);
+		expect(tlHeadText).not.toContain("post-scrub verbatim");
+
+		// Same invariant BEFORE fold #1 (when state.headEndEntryId is still null, but plan.headEndEntryId already
+		// assigns opening turns to Head): scrubbing in the planned Head MUST still charge H, not T!
+		const wsPreFoldHead = workspace({
+			...FOLDING_CONFIG,
+			agentProfile: "vega",
+			budgetTokens: 20_000,
+			headConversationTokens: 1_200,
+			tailTokens: 100,
+		});
+		writeProfile(wsPreFoldHead, "vega", "Vega pre-fold v1.");
+		const hp = await host(wsPreFoldHead, { hasUI: true, model: SIGNED });
+		await hp.prompt("planned head turn", [
+			{ thinking: "planned head thinking ".repeat(120), signature: "sig-planned-head", text: "planned opening reply" },
+		]);
+		await hp.prompt("untouched pre-fold tail prompt", [{ text: "untouched pre-fold tail reply" }]);
+		expect(hp.runtime.snapshot(hp.ctx()).state.headEndEntryId).toBeNull();
+		expect(hp.segments()).toHaveLength(0);
+		writeProfile(wsPreFoldHead, "vega", "Vega pre-fold v2.");
+		const mPre = hp.runtime.measure(hp.ctx())!;
+		const stPre = hp.runtime.status(hp.ctx());
+		expect(mPre.plan.headEndEntryId).not.toBeNull();
+		expect(stPre.tokenSource).toBe("tokenizer");
+		expect(stPre.scrubbedHeadTokens).toBeGreaterThan(200);
+		expect(stPre.scrubbedVerbatimTokens).toBe(0);
+		expect(stPre.headTokens).toBe(mPre.fixedOverhead.total + mPre.plan.headTokens - stPre.scrubbedHeadTokens!);
+		expect(stPre.compiledTokens - stPre.headTokens - stPre.middleTokens).toBe(
+			stPre.unfoldedMiddleTokens + stPre.tailTokens,
+		);
+		await hp.command("status");
+		expect(hp.sentMessages.at(-1)!.content).toContain(`-${stPre.scrubbedHeadTokens} pre-change reasoning scrubbed`);
+		expect(hp.sentMessages.at(-1)!.content).not.toContain("post-scrub verbatim");
 	});
 });

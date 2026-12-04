@@ -111,6 +111,9 @@ export function updateReadme(raw: string, version: string): { next: string; chan
 		[new RegExp(`(\\[omp\\]\\(https://omp\\.sh\\) \\*\\*)${SEMVER_PART}(\\*\\*)`, "g"), `$1${version}$2`],
 		[new RegExp(`(omp \\*\\*)${SEMVER_PART}(\\*\\*)`, "g"), `$1${version}$2`],
 		[new RegExp(`(\`omp/)${SEMVER_PART}(\`)`, "g"), `$1${version}$2`],
+		[new RegExp(`(\\[\`oh-my-pi\` \\(\`omp\`\\)\\]\\(https://github\\.com/can1357/oh-my-pi\\) \\(\`)${SEMVER_PART}(\`\\))`, "g"), `$1${version}$2`],
+		[new RegExp(`(\\[\`omp\` \`)${SEMVER_PART}(\`\\]\\(https://github\\.com/can1357/oh-my-pi/releases/tag/v)${SEMVER_PART}(\\))`, "g"), `$1${version}$2${version}$3`],
+		[new RegExp(`(\`omp\` )${SEMVER_PART}( hook grounding)`, "g"), `$1${version}$2`],
 	];
 	let next = raw;
 	let matched = 0;

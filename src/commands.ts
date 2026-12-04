@@ -55,9 +55,16 @@ function compactTokens(tokens: number): string {
 	return String(Math.round(tokens));
 }
 
+function formatWidgetLabel(profileName: string | undefined, viewedAgentId: string | undefined): string {
+	const agent = viewedAgentId?.trim();
+	if (!agent) return profileName ? `[${profileName}]` : "";
+	if (!profileName || agent === profileName || agent.endsWith(`~${profileName}`)) return `[${agent}]`;
+	return `[${agent} · ${profileName}]`;
+}
+
 /** `autobio[vega]: H 27k · M 7k (3 segs) · T 62k · 96k/600k (16%) [+1 staged]` */
-export function formatWidgetLine(status: RuntimeStatusSnapshot): string {
-	const name = status.agentProfile ? `[${status.agentProfile.name}]` : "";
+export function formatWidgetLine(status: RuntimeStatusSnapshot, options?: { agentId?: string }): string {
+	const name = formatWidgetLabel(status.agentProfile?.name, options?.agentId);
 	if (!status.enabled) return `autobio${name}: off`;
 	if (!status.active) return `autobio${name}: inactive (${status.inactiveReason ?? "unknown reason"})`;
 	const budget = status.budgets?.effectiveBudget ?? 0;

@@ -16,7 +16,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { formatWidgetLine } from "../../src/commands.ts";
 import { AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, EXTENSION_NAME, STATE_ENTRY_TYPE, SUMMARIZE_RANGE_EVENT } from "../../src/env.ts";
 import type { CompleteFn } from "../../src/fold.ts";
-import { type AutobioRuntime, installAutobio } from "../../src/index.ts";
+import { type AutobioRuntime, AutobioRuntimeRegistry, installAutobio } from "../../src/index.ts";
 import { SUPPRESSED_SETTING_IDS } from "../../src/suppression.ts";
 import { OWNED_TOOL_NAMES } from "../../src/tools.ts";
 import type { AutobioSessionConfigEntry, AutobioStateV1, FoldSegment, SummarizeRangeEventPayload, SummarizeRangeResult } from "../../src/types.ts";
@@ -69,10 +69,11 @@ interface SessionStore {
 	nextEntry: number;
 	nextSession: number;
 	clock: number;
+	registry: AutobioRuntimeRegistry;
 }
 
 function createStore(): SessionStore {
-	return { sessions: new Map(), nextEntry: 0, nextSession: 0, clock: T0 };
+	return { sessions: new Map(), nextEntry: 0, nextSession: 0, clock: T0, registry: new AutobioRuntimeRegistry() };
 }
 
 class FakeSessionManager {
@@ -125,10 +126,11 @@ class FakeSessionManager {
 		return this.#append({
 			type: "custom_message",
 			customType,
+			content,
+			display,
+			details,
 			...(excludeFromContext ? { excludeFromContext: true } : {}),
-			data: { content, display, details },
-			message: { role: "custom", customType, content, display, details, ...(excludeFromContext ? { excludeFromContext: true } : {}) },
-		});
+		} as unknown as Pick<Entry, "type"> & Partial<Entry>);
 	}
 	appendBoundary(type: "reset_boundary"): string {
 		return this.#append({ type });
@@ -211,8 +213,11 @@ interface HostOptions {
 	model?: Model | undefined;
 	settings?: Settings;
 	kind?: "main" | "sub";
+	agentId?: string;
 	/** False models a headless (`-p`) run. */
 	hasUI?: boolean;
+	/** Explicit registry override; pass `null` to exercise the default process-local registry. */
+	registry?: AutobioRuntimeRegistry | null;
 }
 
 type Handler = (event: Record<string, unknown>, ctx: ExtensionCommandContext) => unknown;
@@ -244,6 +249,7 @@ class FakeHost {
 	model: Model | undefined;
 	thinkingLevel: string | undefined;
 	kind: "main" | "sub";
+	agentId: string;
 	hasUI: boolean;
 	modeOverride: "tui" | "print" | "json" | "rpc" | undefined;
 	/** Active system prompt committed after before_agent_start (mirrors AgentSession.getSystemPrompt()). */
@@ -295,6 +301,7 @@ class FakeHost {
 		this.settings = options.settings ?? Settings.isolated({ "secrets.enabled": "off" });
 		this.model = "model" in options ? options.model : PERSONA;
 		this.kind = options.kind ?? "main";
+		this.agentId = options.agentId ?? (this.kind === "main" ? "Main" : "0-Tan");
 		this.hasUI = options.hasUI ?? true;
 		// A provider that answers late and ignores cancellation: the worst case for a cancelled fold.
 		const complete: CompleteFn = async (requestModel, context, callOptions) => {
@@ -373,7 +380,14 @@ class FakeHost {
 				this.thinkingLevel = level;
 			},
 		} as unknown as ExtensionAPI;
-		this.runtime = installAutobio(pi, { complete, settings: () => this.settings, env: options.env, now: () => this.sm.store.clock });
+		const registry = options.registry === null ? undefined : (options.registry ?? this.sm.store.registry);
+		this.runtime = installAutobio(pi, {
+			complete,
+			settings: () => this.settings,
+			env: options.env,
+			now: () => this.sm.store.clock,
+			...(registry !== undefined ? { registry } : {}),
+		});
 	}
 
 	ctx(): ExtensionCommandContext {
@@ -400,7 +414,7 @@ class FakeHost {
 				resolve: (spec: string) =>
 					spec === "@smol" ? host.smol : [PERSONA, OTHER, SIGNED, CURSOR].find(m => `${m.provider}/${m.id}` === spec),
 			},
-			agent: { kind: host.kind, id: host.kind === "main" ? "Main" : "0-Tan", name: host.kind, depth: 0 },
+			agent: { kind: host.kind, id: host.agentId, name: host.kind, depth: 0 },
 			isIdle: () => host.idle,
 			hasPendingMessages: () => host.pendingMessages,
 			getSystemPrompt: () => host.committedSystemPrompt,
@@ -431,6 +445,9 @@ class FakeHost {
 	async start(): Promise<this> {
 		await this.emit("session_start");
 		return this;
+	}
+	async focusAgent(agentId: string | undefined, sessionId: string, previousAgentId?: string): Promise<void> {
+		await this.emit("agent_view_changed", { agentId, previousAgentId, sessionId });
 	}
 
 	command(args: string): Promise<void> {
@@ -2977,5 +2994,373 @@ describe("v0.2.0: profileReadOnly, inherited Head preservation, autobio-pin, and
 		await h.runtime.fold.whenIdle();
 		expect(starts).toBe(1);
 		expect(h.foldCalls.length).toBe(before);
+	});
+});
+
+describe("v0.2.1: subagent transcript widget routing (agent_view_changed)", () => {
+	test("formatWidgetLine labels main, matching swarm workers, forked workers, and profileless subagents cleanly", () => {
+		const base = {
+			enabled: true,
+			active: true,
+			transport: { supported: true },
+			secretsPaused: false,
+			foldingInFlight: false,
+			headTokens: 10_000,
+			middleTokens: 3_000,
+			unfoldedMiddleTokens: 0,
+			tailTokens: 5_000,
+			compiledTokens: 18_000,
+			localCompiledTokens: 18_000,
+			tokenSource: "provider-anchored" as const,
+			segmentCount: 1,
+			budgets: {
+				windowTokens: 200_000,
+				effectiveBudget: 100_000,
+				fixedOverheadTokens: 10_000,
+				headConvTargetTokens: 0,
+				tailTargetTokens: 10_000,
+				middleBudgetTokens: 40_000,
+				softThresholdTokens: 55_000,
+				autoThresholdTokens: 75_000,
+				hardThresholdTokens: 85_000,
+				targetTokens: 40_000,
+			},
+			suppression: { settingsOverridden: [], suppressedCompactions: 0, scrubbedProviderPayloads: 0 },
+		};
+		const withProfile = (name: string) => ({ ...base, agentProfile: { name, path: `/p/${name}.md`, loaded: true, tokens: 400 } });
+
+		expect(formatWidgetLine(withProfile("orion"))).toStartWith("autobio[orion]: ");
+		expect(formatWidgetLine(base)).toStartWith("autobio: ");
+		// Standalone swarm worker whose agentId suffix matches its profile name avoids redundant duplication.
+		expect(formatWidgetLine(withProfile("archivist"), { agentId: "swarm~archivist" })).toStartWith("autobio[swarm~archivist]: ");
+		// Forked swarm worker inheriting parent profile shows both worker id and inherited profile name.
+		expect(formatWidgetLine(withProfile("orion"), { agentId: "swarm~explorer" })).toStartWith("autobio[swarm~explorer · orion]: ");
+		// Subagent without a profile shows its agentId.
+		expect(formatWidgetLine(base, { agentId: "0-Researcher" })).toStartWith("autobio[0-Researcher]: ");
+		// /tan fork inheriting a profile shows both.
+		expect(formatWidgetLine(withProfile("lyra"), { agentId: "0-Tan" })).toStartWith("autobio[0-Tan · lyra]: ");
+	});
+
+	test("enabled main shows viewed autobio worker live stats, ignores main updates while focused, and restores main on return", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 12_000, enableInSubagents: false });
+		const orionPath = writeProfile(ws, "orion", "I am Orion, the orchestrator.");
+		const workerPath = writeProfile(ws, "archivist", "I am Archivist, a swarm worker.");
+		const store = createStore();
+
+		const main = await host(ws, { store });
+		await main.runtime.updateSessionConfig(main.ctx(), {
+			enabled: true,
+			agentProfile: { name: "orion", path: orionPath },
+		});
+		await main.prompt("hello from orion", [{ text: "main ready" }]);
+		expect(main.widget).toStartWith("autobio[orion]: ");
+		expect(main.widget).toContain("/12k");
+
+		// Spawn an autobio swarm worker (hasUI: false, distinct budget 6k).
+		const worker = await host(ws, { store, kind: "sub", agentId: "swarm~archivist", hasUI: false });
+		await worker.runtime.updateSessionConfig(worker.ctx(), {
+			enabled: true,
+			agentProfile: { name: "archivist", path: workerPath },
+			overrides: { enableInSubagents: true, budgetTokens: 6_000, tailTokens: 500, softThresholdRatio: 0.4, autoThresholdRatio: 0.5, targetRatio: 0.3 },
+		});
+		await worker.prompt(turnText(1), [{ text: "worker turn 1" }]);
+		// While Main is still focused, worker activity does not hijack Main's widget.
+		expect(main.widget).toStartWith("autobio[orion]: ");
+		expect(main.widget).toContain("/12k");
+
+		// Switch view to the autobio worker: widget immediately switches to archivist's stats.
+		await main.focusAgent("swarm~archivist", worker.sm.getSessionId());
+		expect(main.widget).toStartWith("autobio[swarm~archivist]: ");
+		expect(main.widget).toContain("/6k");
+		expect(main.widget).toContain("(0 segs)");
+		const snapshotBeforeMainTurn = main.widget;
+
+		// Main activity while user is viewing worker MUST NOT overwrite the worker's widget.
+		await main.prompt(turnText(1), [{ text: "main background work" }]);
+		expect(main.widget).toBe(snapshotBeforeMainTurn);
+
+		// Trigger a live gated fold on the worker while focused: Main's widget shows [folding...],
+		// then [+1 staged] while mid-turn, then updates to (1 seg) once published on agent_end!
+		const gate = Promise.withResolvers<void>();
+		worker.foldGate = gate.promise;
+		await worker.prompt(turnText(2), [{ text: "worker turn 2" }]);
+		worker.idle = false;
+		await worker.emit("agent_start", {});
+		await worker.emit("turn_end", {
+			message: { role: "assistant", content: [], stopReason: "toolUse", timestamp: Date.now() },
+			toolResults: [{ role: "toolResult", toolCallId: "tc-w1", toolName: "read", content: [], isError: false, timestamp: Date.now() }],
+		});
+		const foldPromise = worker.runtime.requestFold(worker.ctx(), { force: true, tailTokens: 0 });
+		await nextMacrotask();
+		expect(main.widget).toStartWith("autobio[swarm~archivist]: ");
+		expect(main.widget).toContain("[folding...]");
+
+		gate.resolve();
+		const outcome = await foldPromise;
+		expect(outcome.result.status).toBe("folded");
+		expect(outcome.deferred).toBe(true);
+		expect(main.widget).toStartWith("autobio[swarm~archivist]: ");
+		expect(main.widget).toContain("[+1 staged]");
+		expect(main.widget).not.toContain("[folding...]");
+
+		worker.idle = true;
+		await worker.emit("turn_end", {
+			message: { role: "assistant", content: [], stopReason: "stop", timestamp: Date.now() },
+			toolResults: [],
+		});
+		await worker.emit("agent_end", { messages: [] });
+		expect(main.widget).toStartWith("autobio[swarm~archivist]: ");
+		expect(main.widget).toContain("(1 seg)");
+		expect(main.widget).not.toContain("[+1 staged]");
+
+		// Returning to Main restores Main's own widget immediately (reflecting its updated turns).
+		await main.focusAgent(undefined, main.sm.getSessionId(), "swarm~archivist");
+		expect(main.widget).toStartWith("autobio[orion]: ");
+		expect(main.widget).toContain("/12k");
+	});
+
+	test("forked autobio worker shows both worker agentId and inherited read-only profile plus pinned tokens", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 12_000 });
+		const orionPath = writeProfile(ws, "orion", "I am Orion.");
+		const store = createStore();
+
+		const main = await host(ws, { store });
+		await main.runtime.updateSessionConfig(main.ctx(), {
+			enabled: true,
+			agentProfile: { name: "orion", path: orionPath },
+		});
+		await main.prompt("trunk turn", [{ text: "ok" }]);
+
+		const fork = await host(ws, { store, kind: "sub", agentId: "swarm~explorer", hasUI: false });
+		await fork.runtime.updateSessionConfig(fork.ctx(), {
+			enabled: true,
+			agentProfile: { name: "orion", path: orionPath },
+			overrides: { enableInSubagents: true, profileReadOnly: true, budgetTokens: 8_000 },
+		});
+		fork.sm.appendCustomMessageEntry(AUTOBIO_PIN_CUSTOM_TYPE, "Fork identity: explorer — verify edge cases.", true, { label: "fork:explorer" });
+		await fork.prompt("begin fork task", [{ text: "working" }]);
+
+		await main.focusAgent("swarm~explorer", fork.sm.getSessionId());
+		expect(main.widget).toStartWith("autobio[swarm~explorer · orion]: ");
+		expect(main.widget).toContain(" · P ");
+		expect(main.widget).toContain("/8k");
+
+		await main.focusAgent(undefined, main.sm.getSessionId(), "swarm~explorer");
+		expect(main.widget).toStartWith("autobio[orion]: ");
+		expect(main.widget).toContain("/12k");
+	});
+
+	test("focusing non-autobio subagents (unregistered, disabled, or enableInSubagents=false) clears widget cleanly", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, enabled: true, enableInSubagents: false });
+		const lyraPath = writeProfile(ws, "lyra", "I am Lyra.");
+		const store = createStore();
+
+		const main = await host(ws, { store });
+		await main.runtime.updateSessionConfig(main.ctx(), {
+			enabled: true,
+			agentProfile: { name: "lyra", path: lyraPath },
+		});
+		expect(main.widget).toStartWith("autobio[lyra]: ");
+
+		// 1. Unregistered subagent (e.g. autobio:false swarm worker or worker-thread subagent)
+		await main.focusAgent("swarm~plain", "unregistered-session-id");
+		expect(main.widget).toBeUndefined();
+
+		// 2. Subagent with omp-autobio loaded, inherited global enabled:true, but enableInSubagents:false
+		const nativeSub = await host(ws, { store, kind: "sub", agentId: "0-Scout", hasUI: false });
+		await main.focusAgent("0-Scout", nativeSub.sm.getSessionId(), "swarm~plain");
+		expect(main.widget).toBeUndefined();
+
+		// 3. Subagent explicitly disabled via session config
+		const disabledSub = await host(ws, { store, kind: "sub", agentId: "swarm~off", hasUI: false });
+		await disabledSub.runtime.updateSessionConfig(disabledSub.ctx(), { enabled: false, overrides: { enableInSubagents: true } });
+		await main.focusAgent("swarm~off", disabledSub.sm.getSessionId(), "0-Scout");
+		expect(main.widget).toBeUndefined();
+
+		// Returning to Main restores Main's widget
+		await main.focusAgent(undefined, main.sm.getSessionId(), "swarm~off");
+		expect(main.widget).toStartWith("autobio[lyra]: ");
+	});
+
+	test("disabled main still renders live widget when viewing an enabled autobio worker, and clears on return", async () => {
+		const ws = workspace({ enabled: false });
+		const workerPath = writeProfile(ws, "worker-1", "I am Worker 1.");
+		const store = createStore();
+
+		const main = await host(ws, { store });
+		expect(main.widget).toBeUndefined();
+
+		const worker = await host(ws, { store, kind: "sub", agentId: "swarm~worker-1", hasUI: false });
+		await worker.runtime.updateSessionConfig(worker.ctx(), {
+			enabled: true,
+			agentProfile: { name: "worker-1", path: workerPath },
+			overrides: { enableInSubagents: true, budgetTokens: 9_000 },
+		});
+		await worker.prompt("task", [{ text: "done" }]);
+		expect(main.widget).toBeUndefined();
+
+		await main.focusAgent("swarm~worker-1", worker.sm.getSessionId());
+		expect(main.widget).toStartWith("autobio[swarm~worker-1]: ");
+		expect(main.widget).toContain("/9k");
+
+		await main.focusAgent(undefined, main.sm.getSessionId(), "swarm~worker-1");
+		expect(main.widget).toBeUndefined();
+	});
+
+	test("direct subagent-to-subagent focus jump unwatches previous worker so stale worker updates never clobber current view", async () => {
+		const ws = workspace({ enabled: false });
+		const p1 = writeProfile(ws, "alpha", "I am Alpha.");
+		const p2 = writeProfile(ws, "beta", "I am Beta.");
+		const store = createStore();
+
+		const main = await host(ws, { store });
+		const w1 = await host(ws, { store, kind: "sub", agentId: "swarm~alpha", hasUI: false });
+		await w1.runtime.updateSessionConfig(w1.ctx(), {
+			enabled: true,
+			agentProfile: { name: "alpha", path: p1 },
+			overrides: { enableInSubagents: true, budgetTokens: 7_000 },
+		});
+		const w2 = await host(ws, { store, kind: "sub", agentId: "swarm~beta", hasUI: false });
+		await w2.runtime.updateSessionConfig(w2.ctx(), {
+			enabled: true,
+			agentProfile: { name: "beta", path: p2 },
+			overrides: { enableInSubagents: true, budgetTokens: 11_000 },
+		});
+
+		await main.focusAgent("swarm~alpha", w1.sm.getSessionId());
+		expect(main.widget).toStartWith("autobio[swarm~alpha]: ");
+		expect(main.widget).toContain("/7k");
+
+		// Jump directly from alpha -> beta without returning to Main.
+		await main.focusAgent("swarm~beta", w2.sm.getSessionId(), "swarm~alpha");
+		expect(main.widget).toStartWith("autobio[swarm~beta]: ");
+		expect(main.widget).toContain("/11k");
+
+		// Alpha updating now must NOT overwrite Beta's widget.
+		await w1.prompt("alpha later turn", [{ text: "ok" }]);
+		expect(main.widget).toStartWith("autobio[swarm~beta]: ");
+		expect(main.widget).toContain("/11k");
+
+		// Beta updating DOES refresh the widget.
+		await w2.prompt(turnText(1), [{ text: "beta reply" }]);
+		expect(main.widget).toStartWith("autobio[swarm~beta]: ");
+		expect(main.widget).toContain("/11k");
+	});
+
+	test("focused subagent shutdown clears widget, while late shutdown of a superseded runtime does not evict a revived worker", async () => {
+		const ws = workspace({ enabled: true, budgetTokens: 12_000 });
+		const p1 = writeProfile(ws, "w1", "I am W1.");
+		const store = createStore();
+
+		const main = await host(ws, { store });
+		const w1Old = await host(ws, { store, kind: "sub", agentId: "swarm~w1", hasUI: false });
+		await w1Old.runtime.updateSessionConfig(w1Old.ctx(), {
+			enabled: true,
+			agentProfile: { name: "w1", path: p1 },
+			overrides: { enableInSubagents: true, budgetTokens: 6_000 },
+		});
+		const sid = w1Old.sm.getSessionId();
+
+		await main.focusAgent("swarm~w1", sid);
+		expect(main.widget).toStartWith("autobio[swarm~w1]: ");
+
+		// Revive race: a new runtime opens the exact same sessionId before the old runtime finishes shutting down.
+		const w1Revived = await host(ws, { store, sessionId: sid, kind: "sub", agentId: "swarm~w1", hasUI: false });
+		await w1Old.emit("session_shutdown");
+		// Old shutdown must NOT evict the revived runtime or clear Main's widget!
+		expect(store.registry.get(sid)).toBe(w1Revived.runtime);
+		expect(main.widget).toStartWith("autobio[swarm~w1]: ");
+
+		// Shutting down the active revived runtime clears the widget cleanly.
+		await w1Revived.emit("session_shutdown");
+		expect(store.registry.get(sid)).toBeUndefined();
+		expect(main.widget).toBeUndefined();
+	});
+
+	test("main session_switch and session_clear while focused drop subagent watch and restore main widget", async () => {
+		const ws = workspace({ enabled: true, budgetTokens: 12_000 });
+		const p1 = writeProfile(ws, "worker", "I am Worker.");
+		const store = createStore();
+
+		const main = await host(ws, { store });
+		const worker = await host(ws, { store, kind: "sub", agentId: "swarm~worker", hasUI: false });
+		await worker.runtime.updateSessionConfig(worker.ctx(), {
+			enabled: true,
+			agentProfile: { name: "worker", path: p1 },
+			overrides: { enableInSubagents: true, budgetTokens: 6_000 },
+		});
+
+		await main.focusAgent("swarm~worker", worker.sm.getSessionId());
+		expect(main.widget).toStartWith("autobio[swarm~worker]: ");
+
+		// /clear resets viewedAgent back to Main.
+		main.sm.appendBoundary("reset_boundary");
+		await main.emit("session_clear");
+		expect(main.widget).toStartWith("autobio: ");
+		expect(main.widget).toContain("/12k");
+		await worker.prompt("worker after clear", [{ text: "ok" }]);
+		expect(main.widget).toStartWith("autobio: ");
+
+		// Re-focus worker, then trigger session_switch on Main.
+		await main.focusAgent("swarm~worker", worker.sm.getSessionId());
+		expect(main.widget).toStartWith("autobio[swarm~worker]: ");
+		main.sm.startNew();
+		await main.emit("session_switch", { reason: "new" });
+		expect(main.widget).toStartWith("autobio: ");
+		expect(main.widget).toContain("/12k");
+		await worker.prompt("worker after switch", [{ text: "ok" }]);
+		expect(main.widget).toStartWith("autobio: ");
+	});
+
+	test("focused subagent transitioning active -> inactive updates main widget even with an inherited Head block", async () => {
+		const ws = workspace({ enabled: false });
+		const p1 = writeProfile(ws, "w1", "I am W1.");
+		const store = createStore();
+
+		const main = await host(ws, { store });
+		const worker = await host(ws, { store, kind: "sub", agentId: "swarm~w1", hasUI: false });
+		await worker.runtime.updateSessionConfig(worker.ctx(), {
+			enabled: true,
+			agentProfile: { name: "w1", path: p1 },
+			overrides: { enableInSubagents: true, budgetTokens: 6_000 },
+		});
+		const [firstReq] = await worker.prompt("hello", [{ text: "ok" }]);
+		// Simulate an inherited systemPrompt that already contains the Autobio Head block.
+		worker.committedSystemPrompt = [...firstReq!.system];
+
+		await main.focusAgent("swarm~w1", worker.sm.getSessionId());
+		expect(main.widget).toStartWith("autobio[swarm~w1]: H ");
+
+		// Switch worker to unsupported transport and run before_agent_start.
+		worker.model = CURSOR;
+		await worker.emit("before_agent_start", { systemPrompt: [...worker.committedSystemPrompt] });
+		expect(main.widget).toStartWith("autobio[swarm~w1]: inactive (");
+	});
+
+	test("default process-local registry coordinates runtimes without explicit deps.registry and cleans up on shutdown", async () => {
+		const ws = workspace({ enabled: false });
+		const p1 = writeProfile(ws, "proc-worker", "I am Proc Worker.");
+		const mainId = `proc-main-${Date.now()}`;
+		const workerId = `proc-worker-${Date.now()}`;
+		const store = createStore();
+		store.sessions.set(mainId, { entries: new Map(), leafId: null, name: undefined, onDisk: false });
+		store.sessions.set(workerId, { entries: new Map(), leafId: null, name: undefined, onDisk: false });
+
+		const main = await host(ws, { store, sessionId: mainId, registry: null });
+		const worker = await host(ws, { store, sessionId: workerId, kind: "sub", agentId: "swarm~proc-worker", hasUI: false, registry: null });
+		try {
+			await worker.runtime.updateSessionConfig(worker.ctx(), {
+				enabled: true,
+				agentProfile: { name: "proc-worker", path: p1 },
+				overrides: { enableInSubagents: true, budgetTokens: 5_000 },
+			});
+			await main.focusAgent("swarm~proc-worker", workerId);
+			expect(main.widget).toStartWith("autobio[swarm~proc-worker]: ");
+			expect(main.widget).toContain("/5k");
+		} finally {
+			await worker.emit("session_shutdown");
+			await main.emit("session_shutdown");
+		}
+		expect(main.widget).toBeUndefined();
 	});
 });

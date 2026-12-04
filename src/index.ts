@@ -85,6 +85,8 @@ export interface AutobioDeps {
 	settings?: () => Settings | undefined;
 	env?: Record<string, string | undefined>;
 	now?: () => number;
+	/** Process-local registry coordinating Main's UI widget across focused subagents (default: shared per-process). */
+	registry?: AutobioRuntimeRegistry;
 }
 
 export interface FoldRequestOptions {
@@ -186,6 +188,55 @@ interface InFlightRequest {
 	/** Provider HTTP attempts observed via `before_provider_request` within this turn (>1 => multi-attempt spend). */
 	providerAttempts: number;
 }
+/**
+ * Process-local map of active `AutobioRuntime` instances keyed by `sessionId`, plus UI-owning
+ * viewers currently focused on a subagent transcript via `agent_view_changed`.
+ */
+export class AutobioRuntimeRegistry {
+	readonly #runtimes = new Map<string, AutobioRuntime>();
+	readonly #viewers = new Map<string, Set<AutobioRuntime>>();
+
+	get(sessionId: string): AutobioRuntime | undefined {
+		return this.#runtimes.get(sessionId);
+	}
+
+	register(sessionId: string, runtime: AutobioRuntime): void {
+		this.#runtimes.set(sessionId, runtime);
+	}
+
+	unregister(sessionId: string, runtime: AutobioRuntime): void {
+		if (this.#runtimes.get(sessionId) !== runtime) return;
+		this.#runtimes.delete(sessionId);
+		this.notifyViewers(sessionId, runtime);
+	}
+
+	watch(sessionId: string, viewer: AutobioRuntime): void {
+		let set = this.#viewers.get(sessionId);
+		if (!set) {
+			set = new Set();
+			this.#viewers.set(sessionId, set);
+		}
+		set.add(viewer);
+	}
+
+	unwatch(sessionId: string, viewer: AutobioRuntime): void {
+		const set = this.#viewers.get(sessionId);
+		if (!set) return;
+		set.delete(viewer);
+		if (set.size === 0) this.#viewers.delete(sessionId);
+	}
+
+	notifyViewers(sessionId: string, exclude?: AutobioRuntime): void {
+		const set = this.#viewers.get(sessionId);
+		if (!set || set.size === 0) return;
+		for (const viewer of [...set]) {
+			if (viewer !== exclude) viewer.renderViewedWidget();
+		}
+	}
+}
+
+const PROCESS_RUNTIME_REGISTRY = new AutobioRuntimeRegistry();
+
 let warnedVersion = false;
 
 export class AutobioRuntime {
@@ -245,10 +296,14 @@ export class AutobioRuntime {
 	readonly #activeRangeSummaries = new Set<AbortController>();
 	readonly #denseSingleSegments = new Set<string>();
 	readonly #warned = new Set<string>();
+	readonly #registry: AutobioRuntimeRegistry;
+	#registeredSessionId: string | undefined;
+	#viewedAgent: { agentId: string; sessionId: string } | undefined;
 
 	constructor(pi: ExtensionAPI, deps: AutobioDeps = {}) {
 		this.pi = pi;
 		this.deps = deps;
+		this.#registry = deps.registry ?? PROCESS_RUNTIME_REGISTRY;
 		this.resolved = resolveAutobioConfig({ cwd: process.cwd(), env: deps.env });
 	}
 
@@ -293,6 +348,37 @@ export class AutobioRuntime {
 	#bind(ctx: ExtensionContext): void {
 		this.#ctx = ctx;
 		this.#settings = this.deps.settings?.() ?? findScopedSettings() ?? this.#settings;
+		this.#syncRegistration(ctx);
+	}
+
+	#syncRegistration(ctx: ExtensionContext): void {
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (this.#registeredSessionId === sessionId) return;
+		if (this.#registeredSessionId !== undefined) this.#registry.unregister(this.#registeredSessionId, this);
+		this.#registeredSessionId = sessionId;
+		this.#registry.register(sessionId, this);
+	}
+
+	#unregisterRuntime(): void {
+		if (this.#registeredSessionId === undefined) return;
+		const id = this.#registeredSessionId;
+		this.#registeredSessionId = undefined;
+		this.#registry.unregister(id, this);
+	}
+
+	#setViewedAgent(agentId: string, sessionId: string): void {
+		if (this.#viewedAgent && this.#viewedAgent.sessionId !== sessionId) {
+			this.#registry.unwatch(this.#viewedAgent.sessionId, this);
+		}
+		this.#viewedAgent = { agentId, sessionId };
+		this.#registry.watch(sessionId, this);
+	}
+
+	#clearViewedAgent(): void {
+		if (!this.#viewedAgent) return;
+		const prev = this.#viewedAgent.sessionId;
+		this.#viewedAgent = undefined;
+		this.#registry.unwatch(prev, this);
 	}
 
 	/** Re-reads config, profile binding and state from the branch after any session-identity change. */
@@ -347,6 +433,7 @@ export class AutobioRuntime {
 
 	/** Carries the session's enablement and profile binding across `/clear`, which fences older entries. */
 	async onSessionClear(ctx: ExtensionContext): Promise<void> {
+		this.#clearViewedAgent();
 		this.#abortRangeSummaries();
 		const carried = this.#sessionEntry;
 		this.#snapshotCache = undefined;
@@ -773,9 +860,43 @@ export class AutobioRuntime {
 		};
 	}
 
-	refreshWidget(ctx: ExtensionContext | undefined = this.#ctx): void {
+	/**
+	 * Returns widget lines when rendered inside another UI-owning session via `agent_view_changed`,
+	 * or `undefined` when this runtime is not configured/enabled for subagent autobiographical context.
+	 */
+	widgetLinesForViewer(viewedAgentId: string, expectedSessionId: string): string[] | undefined {
+		const ctx = this.#ctx;
+		if (!ctx || !this.#configured) return undefined;
+		if (ctx.sessionManager.getSessionId() !== expectedSessionId) return undefined;
+		if (!this.config.enabled) return undefined;
+		if (ctx.agent.kind !== "main" && !this.config.enableInSubagents) return undefined;
+		return [formatWidgetLine(this.status(ctx), { agentId: viewedAgentId })];
+	}
+
+	/** Re-renders this runtime's UI widget if it owns a UI (invoked by registry notifications). */
+	renderViewedWidget(): void {
+		const ctx = this.#ctx;
 		if (!ctx?.hasUI) return;
+		this.#renderWidget(ctx);
+	}
+
+	#renderWidget(ctx: ExtensionContext): void {
+		if (!ctx.hasUI) return;
+		const viewed = this.#viewedAgent;
+		if (viewed) {
+			const target = this.#registry.get(viewed.sessionId);
+			const lines = target ? target.widgetLinesForViewer(viewed.agentId, viewed.sessionId) : undefined;
+			ctx.ui.setWidget(EXTENSION_NAME, lines);
+			return;
+		}
 		ctx.ui.setWidget(EXTENSION_NAME, this.config.enabled ? [formatWidgetLine(this.status(ctx))] : undefined);
+	}
+
+	refreshWidget(ctx: ExtensionContext | undefined = this.#ctx): void {
+		const live = ctx ?? this.#ctx;
+		if (live?.hasUI && !this.#viewedAgent) this.#renderWidget(live);
+		const sessionId = this.#registeredSessionId;
+		if (sessionId && this.#registry.get(sessionId) === this) this.#registry.notifyViewers(sessionId, this);
 	}
 
 	appendState(state: AutobioStateV1): void {
@@ -907,6 +1028,7 @@ export class AutobioRuntime {
 				if (recheck) return { result: { status: "blocked", reason: recheck }, deferred: false };
 				if (this.fold.hasStaged) {
 					if (ctx.isIdle() && !this.#loopOpen && this.publishStaged(ctx)) {
+						this.refreshWidget(ctx);
 						return { result: { status: "noop", reason: "a completed background fold was just activated" }, deferred: false };
 					}
 					return {
@@ -1030,20 +1152,35 @@ export class AutobioRuntime {
 		const pi = this.pi;
 
 		pi.on("session_start", (_event, ctx) => this.rehydrate(ctx));
-		pi.on("session_switch", (_event, ctx) => this.rehydrate(ctx));
+		pi.on("session_switch", (_event, ctx) => {
+			this.#clearViewedAgent();
+			return this.rehydrate(ctx);
+		});
 		pi.on("session_tree", (_event, ctx) => this.rehydrate(ctx));
 		pi.on("session_branch", (_event, ctx) => this.rehydrate(ctx));
 		pi.on("session_clear", (_event, ctx) => this.onSessionClear(ctx));
 
+		pi.on("agent_view_changed", (event, ctx) => {
+			this.#bind(ctx);
+			if (!ctx.hasUI) return;
+			const agentId = event.agentId?.trim();
+			if (!agentId) this.#clearViewedAgent();
+			else this.#setViewedAgent(agentId, event.sessionId);
+			this.#renderWidget(ctx);
+		});
+
 		pi.on("session_shutdown", async (_event, ctx) => {
+			this.#clearViewedAgent();
 			this.#unsubscribeEvents?.();
 			this.#unsubscribeEvents = undefined;
 			this.#abortRangeSummaries();
 			await this.#awaitFold(SHUTDOWN_FOLD_WAIT_MS);
 			if (this.active) this.publishStaged(ctx);
+			this.#generation++;
 			this.fold.invalidate();
 			this.#suppression?.restore();
 			this.#suppression = undefined;
+			this.#unregisterRuntime();
 		});
 
 		this.#unsubscribeEvents = pi.events?.on(SUMMARIZE_RANGE_EVENT, data => {
@@ -1061,6 +1198,7 @@ export class AutobioRuntime {
 		pi.on("before_agent_start", async (event, ctx) => {
 			// A revive discards the result, and its prompt reuses the prepared policy.
 			if (event.reason === "revive") return;
+			const wasActive = this.active;
 			const inactive = this.enter(ctx);
 			if (this.#loopOpen && this.#appliedHead !== undefined && !inactive) {
 				// A queued batch dequeued mid tool loop: the open loop keeps the prefix it was generated against.
@@ -1076,6 +1214,7 @@ export class AutobioRuntime {
 				if (state.lastSystemPromptDigest) {
 					this.appendState({ ...state, lastSystemPromptDigest: null, lastHeadTokens: null, lastHeadModelKey: null });
 				}
+				if (wasActive) this.refreshWidget(ctx);
 				// If an inherited systemPrompt still carried an Autobio Head block (e.g. a fork later disabled), strip it.
 				if (event.systemPrompt.some(isAutobioHeadBlock)) {
 					return { systemPrompt: event.systemPrompt.filter(block => !isAutobioHeadBlock(block)) };
@@ -1164,11 +1303,13 @@ export class AutobioRuntime {
 				return;
 			}
 			if (this.fold.hasStaged) {
-				if (!this.#loopOpen) this.publishStaged(ctx);
+				let published = false;
+				if (!this.#loopOpen) published = this.publishStaged(ctx);
 				else if (openLoopSurvivesPrefixChange(event.messages, ctx.model)) {
 					const measured = this.measure(ctx);
-					if (measured && measured.compiledTokens >= measured.budgets.hardThresholdTokens) this.publishStaged(ctx);
+					if (measured && measured.compiledTokens >= measured.budgets.hardThresholdTokens) published = this.publishStaged(ctx);
 				}
+				if (published) this.refreshWidget(ctx);
 			}
 			const snapshot = this.snapshot(ctx);
 			const compiled = compileContextView({ messages: event.messages, snapshot, model: ctx.model });
@@ -1236,6 +1377,7 @@ export class AutobioRuntime {
 				runId: this.#runId,
 				stopReason: isRecord(turnMsg) && typeof turnMsg.stopReason === "string" ? turnMsg.stopReason : undefined,
 			};
+			const wasActive = this.active;
 			const inactive = this.enter(ctx);
 			// Settle request provenance BEFORE checking `inactive`: a mid-stream reset + disable MUST still
 			// persist `anchorFenceEntryId` so re-enabling later cannot anchor restored raw history to stale usage.
@@ -1267,7 +1409,10 @@ export class AutobioRuntime {
 					}
 				}
 			}
-			if (inactive) return;
+			if (inactive) {
+				if (wasActive) this.refreshWidget(ctx);
+				return;
+			}
 			this.#maybeAutoFold(ctx);
 			// On signed/prefix-bound models in interactive TUI, if a staged fold cannot publish mid tool loop
 			// and occupancy reached the hard threshold, queue ONE stable persisted aside at this step boundary

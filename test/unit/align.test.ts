@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, filterProviderReplayMessages } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { convertMessages as convertGoogleMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
+import { convertMessages as convertCompletionsMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent";
 import { compileContextView, estimateMemorySegmentTokens, renderMemorySegmentText } from "../../src/align.ts";
-import { type BranchEntryLike, buildActiveBranchSnapshot, createEmptyAutobioState } from "../../src/branch.ts";
+import { type BranchEntryLike, buildActiveBranchSnapshot, createEmptyAutobioState, findOpenLoopAssistantIndices } from "../../src/branch.ts";
 import type { AutobioStateV1, FoldSegment } from "../../src/types.ts";
 
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
@@ -78,6 +82,7 @@ function requestFor(branch: Entry[]): AgentMessage[] {
 				customType: entry.customType,
 				content: entry.content,
 				display: true,
+				...(entry.attribution !== undefined ? { attribution: entry.attribution } : {}),
 				timestamp: Date.parse(entry.timestamp),
 			});
 		}
@@ -558,23 +563,50 @@ describe("compileContextView: generation-boundary scrubbing", () => {
 		expect(result.scrubbedAssistants).toBe(1);
 	});
 
-	test("a custom prompt the user wrote closes the previous turn; agent-sent custom messages do not", () => {
-		const branch = [...conversation(), assistant("a4b", 43, [signedThinking("t4b"), text("fourth answer")])];
-		const state = stateWith({ prefixCommitLeafEntryId: "a4b", prefixGeneration: 1 });
-		const snapshot = buildActiveBranchSnapshot(branch);
-		const custom = (customType: string, attribution: string) =>
-			({ role: "custom", customType, content: "/skill:review", display: true, attribution, timestamp: at(50) }) as AgentMessage;
+	test("custom message open-loop semantics: mid-loop agent asides preserve the open loop; post-stop wakes and user-attributed prompts close it", () => {
+		const custom = (customType: string, attribution: string, ts = 50) =>
+			({ role: "custom", customType, content: "wake or note", display: true, attribution, timestamp: at(ts) }) as AgentMessage;
 
-		for (const prompt of [custom("skill-prompt", "user"), custom("collab-prompt", "user")]) {
-			const result = compileContextView({ messages: [...requestFor(branch), prompt], snapshot, state });
-			expect(result.scrubbedAssistants).toBe(6);
-			expect(blockTypes(result.messages![11])).toEqual(["text"]);
-		}
-		// An agent-attributed skill load or a reminder is part of the running turn (a4, a4b follow u4).
-		for (const note of [custom("skill-prompt", "agent"), custom("advisor-note", "user")]) {
-			const result = compileContextView({ messages: [...requestFor(branch), note], snapshot, state });
+		// 1. Mid-tool-loop (`u4 -> a4(toolUse) -> t4(toolResult)`): agent-attributed asides/nudges/pins directly after
+		//    toolResult stay inside the open loop (Anthropic upgrades them to `system`), so a4 keeps its signed thinking.
+		const openBranch = conversation();
+		const openState = stateWith({ prefixCommitLeafEntryId: "t4", prefixGeneration: 1 });
+		const openSnapshot = buildActiveBranchSnapshot(openBranch);
+		for (const aside of [
+			custom("skill-prompt", "agent"),
+			custom("mid-run-todo-nudge", "agent"),
+			custom("autobio-nudge", "agent"),
+			custom("autobio-pin", "agent"),
+			custom("swarm-wake", "agent"),
+		]) {
+			const result = compileContextView({ messages: [...requestFor(openBranch), aside], snapshot: openSnapshot, state: openState });
 			expect(result.scrubbedAssistants).toBe(4);
-			expect(blockTypes(result.messages![11])).toEqual(["thinking", "text"]);
+			expect(blockTypes(result.messages![9])).toEqual(["thinking", "text", "toolCall"]);
+		}
+		// User-attributed prompts and `irc:incoming` emit as wire `user` even after toolResult -> close the open loop.
+		for (const prompt of [custom("skill-prompt", "user"), custom("collab-prompt", "user"), custom("autobio-resume", "user"), custom("irc:incoming", "agent")]) {
+			const result = compileContextView({ messages: [...requestFor(openBranch), prompt], snapshot: openSnapshot, state: openState });
+			expect(result.scrubbedAssistants).toBe(5);
+			expect(blockTypes(result.messages![9])).toEqual(["text", "toolCall"]);
+		}
+
+		// 2. After a completed assistant (`a4b`, stopReason !== "toolUse"): agent-attributed wakes (`swarm-wake`,
+		//    `async-result`, `advisor`) open a brand-new turn (wire `user` on Anthropic/Gemini, new input on Responses)
+		//    and close the previous turn so pre-change reasoning on a4 and a4b is scrubbed.
+		const closedBranch = [...conversation(), assistant("a4b", 43, [signedThinking("t4b"), text("fourth answer")])];
+		const closedState = stateWith({ prefixCommitLeafEntryId: "a4b", prefixGeneration: 1 });
+		const closedSnapshot = buildActiveBranchSnapshot(closedBranch);
+		for (const wake of [
+			custom("skill-prompt", "user"),
+			custom("collab-prompt", "user"),
+			custom("swarm-wake", "agent"),
+			custom("async-result", "agent"),
+			custom("advisor", "agent"),
+		]) {
+			const result = compileContextView({ messages: [...requestFor(closedBranch), wake], snapshot: closedSnapshot, state: closedState });
+			expect(result.scrubbedAssistants).toBe(6);
+			expect(blockTypes(result.messages![9])).toEqual(["text", "toolCall"]);
+			expect(blockTypes(result.messages![11])).toEqual(["text"]);
 		}
 	});
 
@@ -664,12 +696,12 @@ describe("compileContextView: generation-boundary scrubbing", () => {
 				},
 			},
 		);
-	/** The `input[]` the host's real Responses encoder builds, warm native replay on, as JSON. */
-	const encode = (messages: AgentMessage[]) =>
+	/** The `input[]` the host's real `convertToLlm` -> replay filter -> Responses encoder builds, warm native replay on, as JSON. */
+	const encode = (messages: AgentMessage[], model: Model = responsesModel) =>
 		JSON.stringify(
 			buildResponsesInput({
-				model: responsesModel,
-				context: { messages, systemPrompt: [] } as never,
+				model: model as Model<"openai-responses">,
+				context: { messages: filterProviderReplayMessages(convertToLlm(messages, model)), systemPrompt: [] },
 				strictResponsesPairing: false,
 				supportsImageDetailOriginal: false,
 				nativeHistory: { replay: true, filterReasoning: false },
@@ -795,6 +827,517 @@ describe("compileContextView: generation-boundary scrubbing", () => {
 		const wire = encode(result.messages!);
 		expect(wire).not.toContain("BLOB-");
 		expect(wire).toContain("visible a1");
+	});
+
+	test("Responses worker woken by agent-attributed swarm-wake after fold scrubs pre-fold encrypted reasoning across all steps of the new turn", () => {
+		const swarmWake = (id: string, sec: number, content: string): Entry => ({
+			type: "custom_message",
+			id,
+			timestamp: new Date(at(sec)).toISOString(),
+			customType: "swarm-wake",
+			content,
+			display: true,
+			attribution: "agent",
+		});
+		const branch: Entry[] = [
+			user("u1", 10, "initial brief"),
+			responsesTurn("a1", 11, "BLOB-FOLDED", "call_1"),
+			toolResult("t1", 12, "call_1|fc_call_1", "out1"),
+			assistant("a1b", 13, [text("done turn 1")], { api: responsesModel.api, provider: responsesModel.provider, model: responsesModel.id }),
+			// Pre-fold unfolded tail turn whose Responses reasoning predates fold commit at a2b.
+			swarmWake("w2", 20, "async-result wake"),
+			responsesTurn("a2", 21, "BLOB-PRE-FOLD", "call_2"),
+			toolResult("t2", 22, "call_2|fc_call_2", "out2"),
+			assistant("a2b", 23, [text("done turn 2")], { api: responsesModel.api, provider: responsesModel.provider, model: responsesModel.id }),
+			// Fold commits at a2b; then a new turn starts via agent-attributed swarm-wake, calls tools, and receives a mid-loop swarm-wake!
+			swarmWake("w3", 30, "board post wake"),
+			responsesTurn("a3", 31, "BLOB-POST-FOLD", "call_3"),
+			toolResult("t3", 32, "call_3|fc_call_3", "out3"),
+			swarmWake("w3b", 33, "mid-loop board wake"),
+		];
+		const state = stateWith({
+			segments: [segment("L1-001", "u1", "a1b")],
+			nextSeq: 2,
+			commitLeafEntryId: "a2b",
+			prefixGeneration: 2,
+		});
+
+		// Request 1 right after w3 (before a3 exists): a2 must be scrubbed!
+		const beforeA3 = branch.slice(0, 9);
+		const first = compileContextView({
+			messages: requestFor(beforeA3),
+			snapshot: buildActiveBranchSnapshot(beforeA3),
+			state,
+			model: responsesModel,
+		});
+		expect(first.scrubbedAssistants).toBe(1);
+		const wire1 = encode(first.messages!);
+		expect(wire1).toContain("board post wake");
+		expect(wire1).not.toContain("BLOB-FOLDED");
+		expect(wire1).not.toContain("BLOB-PRE-FOLD");
+
+		// Request 2 mid-turn after a3 -> t3 -> mid-loop w3b: a2 is STILL scrubbed, while post-fold a3 keeps its blob!
+		const second = compileContextView({
+			messages: requestFor(branch),
+			snapshot: buildActiveBranchSnapshot(branch),
+			state,
+			model: responsesModel,
+		});
+		expect(second.scrubbedAssistants).toBe(1);
+		const wire2 = encode(second.messages!);
+		expect(wire2).toContain("board post wake");
+		expect(wire2).toContain("mid-loop board wake");
+		expect(wire2).not.toContain("BLOB-PRE-FOLD");
+		expect(wire2).toContain("BLOB-POST-FOLD");
+	});
+
+	test("wire-exact open-loop parity across real Anthropic, Responses, Codex, and Gemini encoders", () => {
+		const claude = getBundledModels("anthropic").find(m => m.reasoning && m.api === "anthropic-messages")! as Model<"anthropic-messages">;
+		const gemini = getBundledModels("google").find(m => m.reasoning && m.api === "google-generative-ai")! as Model<"google-generative-ai">;
+		const codex = getBundledModels("openai-codex").find(m => m.reasoning && m.api === "openai-codex-responses")!;
+		const encodeAnthropic = (messages: AgentMessage[]) =>
+			JSON.stringify(convertAnthropicMessages(filterProviderReplayMessages(convertToLlm(messages, claude)), claude, false));
+		const encodeGoogle = (messages: AgentMessage[]) =>
+			JSON.stringify(
+				convertGoogleMessages(gemini, { messages: filterProviderReplayMessages(convertToLlm(messages, gemini)) }),
+			);
+
+		const aSigned = assistant("a1", 11, [signedThinking("live-sig"), text("calling"), call("c1")], {
+			api: claude.api,
+			provider: claude.provider,
+			model: claude.id,
+			stopReason: "toolUse",
+		});
+		const tr1 = toolResult("t1", 12, "c1", "ok");
+		const baseAnthropic: Entry[] = [user("u1", 10, "brief"), aSigned, tr1];
+
+		// 1. Wire-invisible trailing records on Anthropic (truncated length thinking-only, whitespace user custom, API refusal)
+		//    must NOT close the live signed tool loop: signature survives on the real Anthropic wire.
+		const invisibleTrailers: Entry[] = [
+			assistant("x_len", 13, [signedThinking("cut")], { api: claude.api, provider: claude.provider, model: claude.id, stopReason: "length" }),
+			{ type: "custom_message", id: "x_ws", timestamp: iso(13), customType: "note", content: "   \n ", display: true, attribution: "user" },
+			assistant("x_ref", 13, [text("refused")], {
+				api: claude.api,
+				provider: claude.provider,
+				model: claude.id,
+				stopReason: "error",
+				stopDetails: { type: "refusal" },
+			}),
+		];
+		for (const trailer of invisibleTrailers) {
+			const branch = [...baseAnthropic, trailer];
+			const state = stateWith({ prefixCommitLeafEntryId: "t1", prefixGeneration: 1 });
+			const res = compileContextView({ messages: requestFor(branch), snapshot: buildActiveBranchSnapshot(branch), state, model: claude });
+			expect(res.scrubbedAssistants).toBe(0);
+			const wire = encodeAnthropic(res.messages ?? requestFor(branch));
+			expect(wire).toContain("sig-live-sig");
+		}
+
+		// 2. [user, A(toolCall), agent pin] without a matching toolResult yet: transformMessages synthesizes the missing
+		//    tool_result before the pin, Anthropic upgrades the pin to `system`, and A's signature survives on wire.
+		const pinNoTr: Entry[] = [
+			user("u1", 10, "brief"),
+			aSigned,
+			{ type: "custom_message", id: "p1", timestamp: iso(12), customType: "autobio-pin", content: "PIN-TEXT", display: true, attribution: "agent" },
+		];
+		const pinRes = compileContextView({
+			messages: requestFor(pinNoTr),
+			snapshot: buildActiveBranchSnapshot(pinNoTr),
+			state: stateWith({ prefixCommitLeafEntryId: "a1", prefixGeneration: 1 }),
+			model: claude,
+		});
+		expect(pinRes.scrubbedAssistants).toBe(0);
+		const pinWire = encodeAnthropic(pinRes.messages ?? requestFor(pinNoTr));
+		expect(pinWire).toContain("sig-live-sig");
+		expect(pinWire).toContain("PIN-TEXT");
+
+		// 3. Image-bearing agent custom after toolResult splits out a wire `user` turn -> closes loop and scrubs signature.
+		const imgBranch: Entry[] = [
+			...baseAnthropic,
+			{
+				type: "custom_message",
+				id: "img1",
+				timestamp: iso(13),
+				customType: "note",
+				content: [text("see img"), { type: "image", data: "AA==", mimeType: "image/png" }],
+				display: true,
+				attribution: "agent",
+			},
+		];
+		const imgRes = compileContextView({
+			messages: requestFor(imgBranch),
+			snapshot: buildActiveBranchSnapshot(imgBranch),
+			state: stateWith({ prefixCommitLeafEntryId: "t1", prefixGeneration: 1 }),
+			model: claude,
+		});
+		expect(imgRes.scrubbedAssistants).toBe(1);
+		expect(encodeAnthropic(imgRes.messages!)).not.toContain("sig-live-sig");
+
+		// 4. Two consecutive agent asides after toolResult on Anthropic: first stays wire `user` while second upgrades to `system` -> scrubs signature.
+		const twoAsideBranch: Entry[] = [
+			...baseAnthropic,
+			{ type: "custom_message", id: "n1", timestamp: iso(13), customType: "note", content: "aside one", display: true, attribution: "agent" },
+			{ type: "custom_message", id: "n2", timestamp: iso(14), customType: "note", content: "aside two", display: true, attribution: "agent" },
+		];
+		const twoAsideRes = compileContextView({
+			messages: requestFor(twoAsideBranch),
+			snapshot: buildActiveBranchSnapshot(twoAsideBranch),
+			state: stateWith({ prefixCommitLeafEntryId: "t1", prefixGeneration: 1 }),
+			model: claude,
+		});
+		expect(twoAsideRes.scrubbedAssistants).toBe(1);
+		expect(encodeAnthropic(twoAsideRes.messages!)).not.toContain("sig-live-sig");
+
+		// 5. Orphan toolResult after a completed Responses assistant becomes `<stale-tool-result>` user turn -> scrubs pre-change blob.
+		const aRespStop = assistant(
+			"a_stop",
+			11,
+			[{ type: "thinking", thinking: "t", thinkingSignature: JSON.stringify(encryptedReasoning("PRECHANGE_BLOB")) }, text("done")],
+			{
+				api: responsesModel.api,
+				provider: responsesModel.provider,
+				model: responsesModel.id,
+				stopReason: "stop",
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					provider: responsesModel.provider,
+					dt: true,
+					items: [
+						encryptedReasoning("PRECHANGE_BLOB"),
+						{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done", annotations: [] }] },
+					],
+				},
+			},
+		);
+		const orphanBranch: Entry[] = [user("u1", 10, "q"), aRespStop, toolResult("tr_orphan", 12, "no_such_call", "late output")];
+		const orphanRes = compileContextView({
+			messages: requestFor(orphanBranch),
+			snapshot: buildActiveBranchSnapshot(orphanBranch),
+			state: stateWith({ prefixCommitLeafEntryId: "a_stop", prefixGeneration: 1 }),
+			model: responsesModel,
+		});
+		expect(orphanRes.scrubbedAssistants).toBe(1);
+		const orphanWire = encode(orphanRes.messages!);
+		expect(orphanWire).toContain("<stale-tool-result");
+		expect(orphanWire).not.toContain("PRECHANGE_BLOB");
+
+		// 6. Anthropic `clearAt` control on user-attributed developer message upgrades to `system` (via hasAnthropicMessageControls)
+		//    so the live signed tool loop stays open and keeps its signature on the real Anthropic wire.
+		const clearAtBranch: Entry[] = [
+			...baseAnthropic,
+			{
+				type: "message",
+				id: "dev_clear",
+				timestamp: iso(13),
+				message: {
+					role: "developer",
+					content: "hint",
+					attribution: "user",
+					providerPayload: { type: "anthropicMessage", clearAt: "next_user_message" },
+					timestamp: at(13),
+				},
+			},
+		];
+		const clearAtRes = compileContextView({
+			messages: requestFor(clearAtBranch),
+			snapshot: buildActiveBranchSnapshot(clearAtBranch),
+			state: stateWith({ prefixCommitLeafEntryId: "t1", prefixGeneration: 1 }),
+			model: claude,
+		});
+		expect(clearAtRes.scrubbedAssistants).toBe(0);
+		const clearAtWire = encodeAnthropic(clearAtRes.messages ?? requestFor(clearAtBranch));
+		expect(clearAtWire).toContain("sig-live-sig");
+		expect(clearAtWire).toContain('"role":"system"');
+		expect(clearAtWire).toContain("hint");
+
+		// 7. Plain-text agent aside after toolResult: emits as wire `user` on Gemini & generic Responses (scrubs),
+		//    AND starts a new turn on Codex (`isCodexWithinTurnContinuation` breaks on `developer`, so pre-fence
+		//    encrypted reasoning is scrubbed while post-fence encrypted reasoning survives).
+		const gTurn = assistant("ag1", 11, [signedThinking("g-sig"), text("call"), call("gc1", { thoughtSignature: "g-ts-1" })], {
+			api: gemini.api,
+			provider: gemini.provider,
+			model: gemini.id,
+			stopReason: "toolUse",
+		});
+		const gAsideBranch: Entry[] = [
+			user("u1", 10, "q"),
+			gTurn,
+			toolResult("gt1", 12, "gc1", "out"),
+			{ type: "custom_message", id: "gn1", timestamp: iso(13), customType: "note", content: "agent aside", display: true, attribution: "agent" },
+		];
+		const gRes = compileContextView({
+			messages: requestFor(gAsideBranch),
+			snapshot: buildActiveBranchSnapshot(gAsideBranch),
+			state: stateWith({ prefixCommitLeafEntryId: "gt1", prefixGeneration: 1 }),
+			model: gemini,
+		});
+		expect(gRes.scrubbedAssistants).toBe(1);
+		const gWire = encodeGoogle(gRes.messages!);
+		expect(gWire).toContain("agent aside");
+		expect(gWire).not.toContain("g-ts-1");
+
+		// 8. Image-bearing Gemini toolResult when `multimodalFunctionResponse` is false: google-shared.ts hoists
+		//    a trailing `role: "user"` image carrier turn, closing the loop so pre-change signatures are scrubbed.
+		const geminiNonMultimodal = (getBundledModels("google").find(
+			m =>
+				m.reasoning &&
+				m.api === "google-generative-ai" &&
+				m.input.includes("image") &&
+				m.compat !== undefined &&
+				"multimodalFunctionResponse" in m.compat &&
+				!m.compat.multimodalFunctionResponse,
+		) ?? {
+			...gemini,
+			input: ["text", "image"],
+			compat: { ...gemini.compat, multimodalFunctionResponse: false },
+		}) as Model<"google-generative-ai">;
+		const gImgTrBranch: Entry[] = [
+			user("u1", 10, "q"),
+			assistant("ag2", 11, [signedThinking("g-img-sig"), text("call"), call("gc2", { thoughtSignature: "g-img-ts" })], {
+				api: geminiNonMultimodal.api,
+				provider: geminiNonMultimodal.provider,
+				model: geminiNonMultimodal.id,
+				stopReason: "toolUse",
+			}),
+			{
+				type: "message",
+				id: "gt2",
+				timestamp: iso(12),
+				message: {
+					role: "toolResult",
+					toolCallId: "gc2",
+					toolName: "read",
+					content: [{ type: "text", text: "img" }, { type: "image", data: "AA==", mimeType: "image/png" }],
+					isError: false,
+					timestamp: at(12),
+				},
+			},
+		];
+		const gImgRes = compileContextView({
+			messages: requestFor(gImgTrBranch),
+			snapshot: buildActiveBranchSnapshot(gImgTrBranch),
+			state: stateWith({ prefixCommitLeafEntryId: "gt2", prefixGeneration: 1 }),
+			model: geminiNonMultimodal,
+		});
+		expect(gImgRes.scrubbedAssistants).toBe(1);
+		const gImgWire = JSON.stringify(
+			convertGoogleMessages(geminiNonMultimodal, {
+				messages: filterProviderReplayMessages(convertToLlm(gImgRes.messages!, geminiNonMultimodal)),
+			}),
+		);
+		expect(gImgWire).toContain("Tool result image:");
+		expect(gImgWire).not.toContain("g-img-ts");
+
+		const rAsideBranch: Entry[] = [
+			user("u1", 10, "q"),
+			responsesTurn("ar1", 11, "RESP_ASIDE_BLOB", "rc1"),
+			toolResult("rt1", 12, "rc1|fc_rc1", "out"),
+			{ type: "custom_message", id: "rn1", timestamp: iso(13), customType: "note", content: "agent aside", display: true, attribution: "agent" },
+		];
+		const rGenericRes = compileContextView({
+			messages: requestFor(rAsideBranch),
+			snapshot: buildActiveBranchSnapshot(rAsideBranch),
+			state: stateWith({ prefixCommitLeafEntryId: "rt1", prefixGeneration: 1 }),
+			model: responsesModel,
+		});
+		expect(rGenericRes.scrubbedAssistants).toBe(1);
+		const rGenericWire = encode(rGenericRes.messages!);
+		expect(rGenericWire).toContain("agent aside");
+		expect(rGenericWire).not.toContain("RESP_ASIDE_BLOB");
+
+		// 9. Codex (`openai-codex-responses`): `developer` (swarm-wake) after a toolResult starts a new turn
+		//    (`isCodexWithinTurnContinuation` skips only `toolResult`), so pre-fence encrypted reasoning is scrubbed
+		//    while post-fence encrypted reasoning survives.
+		const codexTurn = (id: string, sec: number, blob: string, callId: string): Entry =>
+			assistant(id, sec, [{ type: "thinking", thinking: "t", thinkingSignature: JSON.stringify(encryptedReasoning(blob)) }, text("call"), call(`${callId}|fc_${callId}`)], {
+				api: codex.api,
+				provider: codex.provider,
+				model: codex.id,
+				stopReason: "toolUse",
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					provider: codex.provider,
+					dt: true,
+					items: [
+						encryptedReasoning(blob),
+						{ type: "function_call", call_id: callId, name: "bash", arguments: '{"command":"ls"}' },
+					],
+				},
+			});
+		const cWakeBranch: Entry[] = [
+			user("u1", 10, "q"),
+			codexTurn("ac1", 11, "CODEX_PRE_BLOB", "cc1"),
+			toolResult("ct1", 12, "cc1|fc_cc1", "out1"),
+			{ type: "custom_message", id: "cn1", timestamp: iso(13), customType: "swarm-wake", content: "wake between steps", display: true, attribution: "agent" },
+			codexTurn("ac2", 14, "CODEX_POST_BLOB", "cc2"),
+			toolResult("ct2", 15, "cc2|fc_cc2", "out2"),
+		];
+		const cWakeRes = compileContextView({
+			messages: requestFor(cWakeBranch),
+			snapshot: buildActiveBranchSnapshot(cWakeBranch),
+			state: stateWith({ prefixCommitLeafEntryId: "ct1", prefixGeneration: 1 }),
+			model: codex,
+		});
+		expect(cWakeRes.scrubbedAssistants).toBe(1);
+		expect(JSON.stringify(cWakeRes.messages)).not.toContain("CODEX_PRE_BLOB");
+		expect(JSON.stringify(cWakeRes.messages)).toContain("CODEX_POST_BLOB");
+		// Also check right after the wake (before ac2): ac1 is scrubbed on Codex too.
+		const cBeforePost = cWakeBranch.slice(0, 4);
+		const cBeforeRes = compileContextView({
+			messages: requestFor(cBeforePost),
+			snapshot: buildActiveBranchSnapshot(cBeforePost),
+			state: stateWith({ prefixCommitLeafEntryId: "ct1", prefixGeneration: 1 }),
+			model: codex,
+		});
+		expect(cBeforeRes.scrubbedAssistants).toBe(1);
+		expect(JSON.stringify(cBeforeRes.messages)).not.toContain("CODEX_PRE_BLOB");
+
+		// 10. OpenAI Completions: array-content converted custom_message emits `role: "user"` (closes loop even with
+		//     `supportsDeveloperRole: true`), and declared dotted tool names stay open when `declaredToolNames` is passed.
+		const completionsDevModel = (getBundledModels("openai").find(
+			m =>
+				m.api === "openai-completions" &&
+				m.compat !== undefined &&
+				"supportsDeveloperRole" in m.compat &&
+				m.compat.supportsDeveloperRole,
+		) ?? {
+			id: "gpt-4o",
+			name: "gpt-4o",
+			api: "openai-completions",
+			provider: "openai",
+			baseUrl: "",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 4_096,
+			compat: { supportsDeveloperRole: true },
+		} as unknown as Model<"openai-completions">);
+		const pinAfterTr: Entry[] = [
+			user("u1", 10, "q"),
+			aSigned,
+			tr1,
+			{ type: "custom_message", id: "p_arr", timestamp: iso(13), customType: "autobio-pin", content: "note", display: true, attribution: "agent" },
+		];
+		const compWirePin = convertCompletionsMessages(
+			completionsDevModel as Model<"openai-completions">,
+			{ messages: filterProviderReplayMessages(convertToLlm(requestFor(pinAfterTr), completionsDevModel)) },
+			(completionsDevModel as Model<"openai-completions">).compat,
+		);
+		expect(compWirePin.at(-1)?.role).toBe("user");
+		expect([...findOpenLoopAssistantIndices(requestFor(pinAfterTr), { model: completionsDevModel })]).toEqual([]);
+
+		const dottedBranch: Entry[] = [
+			user("u1", 10, "q"),
+			assistant("a_dot", 11, [signedThinking("dot-sig"), { type: "toolCall", id: "tc_dot", name: "some.tool", arguments: {} }], {
+				api: claude.api,
+				provider: claude.provider,
+				model: claude.id,
+				stopReason: "toolUse",
+			}),
+			{
+				type: "message",
+				id: "tr_dot",
+				timestamp: iso(12),
+				message: { role: "toolResult", toolCallId: "tc_dot", toolName: "some.tool", content: [{ type: "text", text: "ok" }], isError: false, timestamp: at(12) },
+			},
+		];
+		const compWireDot = convertCompletionsMessages(
+			completionsDevModel as Model<"openai-completions">,
+			{
+				messages: filterProviderReplayMessages(convertToLlm(requestFor(dottedBranch), completionsDevModel)),
+				tools: [{ name: "some.tool", description: "dotted", parameters: {} as never }],
+			},
+			(completionsDevModel as Model<"openai-completions">).compat,
+		);
+		expect(compWireDot.some(m => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length === 1)).toBe(true);
+		expect([
+			...findOpenLoopAssistantIndices(requestFor(dottedBranch), {
+				model: completionsDevModel,
+				declaredToolNames: new Set(["some.tool"]),
+			}),
+		]).toEqual([1]);
+
+		// Contrasting Responses & Anthropic outcome: neither encoder forwards `declaredToolNames` to `transformMessages`,
+		// so a dotted `some.tool` call is stripped on wire (no function call/output) and pre-change encrypted reasoning is scrubbed.
+		const dottedRespBranch: Entry[] = [
+			user("u1", 10, "q"),
+			assistant(
+				"a_rdot",
+				11,
+				[
+					{ type: "thinking", thinking: "t", thinkingSignature: JSON.stringify(encryptedReasoning("DOTTED_OLD_BLOB")) },
+					text("calling dotted"),
+					{ type: "toolCall", id: "tc_rdot|fc_rdot", name: "some.tool", arguments: {} },
+				],
+				{
+					api: responsesModel.api,
+					provider: responsesModel.provider,
+					model: responsesModel.id,
+					stopReason: "toolUse",
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: responsesModel.provider,
+						dt: true,
+						items: [
+							encryptedReasoning("DOTTED_OLD_BLOB"),
+							{ type: "message", role: "assistant", content: [{ type: "output_text", text: "calling dotted", annotations: [] }] },
+							{ type: "function_call", call_id: "tc_rdot", name: "some.tool", arguments: "{}" },
+						],
+					},
+				},
+			),
+			{
+				type: "message",
+				id: "tr_rdot",
+				timestamp: iso(12),
+				message: { role: "toolResult", toolCallId: "tc_rdot|fc_rdot", toolName: "some.tool", content: [{ type: "text", text: "ok" }], isError: false, timestamp: at(12) },
+			},
+		];
+		const dottedRespRes = compileContextView({
+			messages: requestFor(dottedRespBranch),
+			snapshot: buildActiveBranchSnapshot(dottedRespBranch),
+			state: stateWith({ prefixCommitLeafEntryId: "tr_rdot", prefixGeneration: 1 }),
+			model: responsesModel,
+			declaredToolNames: new Set(["some.tool"]),
+		});
+		expect(dottedRespRes.scrubbedAssistants).toBe(1);
+		const dottedRespWire = encode(dottedRespRes.messages!);
+		expect(dottedRespWire).not.toContain("DOTTED_OLD_BLOB");
+		expect(dottedRespWire).not.toContain("function_call");
+
+		// 11. Guarded Completions vision model (`input: ["text", "image"]`, `compat.stripImageInput: true`):
+		//     `openai-completions` omits the tool-result image with no trailing `user` message, so the signed loop stays open.
+		const guardedCompletions = {
+			...(completionsDevModel as Model<"openai-completions">),
+			input: ["text", "image"] as ("text" | "image")[],
+			compat: { ...(completionsDevModel as Model<"openai-completions">).compat, stripImageInput: true },
+		} as Model<"openai-completions">;
+		const guardedImgBranch: Entry[] = [
+			user("u1", 10, "q"),
+			aSigned,
+			{
+				type: "message",
+				id: "tr_gimg",
+				timestamp: iso(12),
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "read",
+					content: [{ type: "text", text: "img" }, { type: "image", data: "AA==", mimeType: "image/png" }],
+					isError: false,
+					timestamp: at(12),
+				},
+			},
+		];
+		const guardedWire = convertCompletionsMessages(
+			guardedCompletions,
+			{ messages: filterProviderReplayMessages(convertToLlm(requestFor(guardedImgBranch), guardedCompletions)) },
+			guardedCompletions.compat,
+		);
+		expect(guardedWire.at(-1)?.role).toBe("tool");
+		expect(JSON.stringify(guardedWire.at(-1))).toContain("[image omitted: model does not support vision]");
+		expect([...findOpenLoopAssistantIndices(requestFor(guardedImgBranch), { model: guardedCompletions })]).toEqual([1]);
 	});
 
 	test("clears Google thought signatures and the native replay that would restore them", () => {

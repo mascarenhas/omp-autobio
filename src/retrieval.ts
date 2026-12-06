@@ -262,17 +262,19 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 		lines.push(`Compiled context: ${detail}`);
 	}
 	const { stats } = state;
+	const lastFoldWire = stats.lastFoldWireTokensBefore !== undefined ? `; provider-anchored ~${stats.lastFoldWireTokensBefore}` : "";
 	lines.push(
 		stats.lastFoldAt > 0
-			? `Folds: ${stats.foldCount} L1 pass(es), ${stats.halvingCount} halving merge(s); last ${isoSeconds(stats.lastFoldAt)} (${stats.lastFoldTokensBefore} → ${stats.lastFoldTokensAfter} tok); prefix generation ${state.prefixGeneration}`
+			? `Folds: ${stats.foldCount} L1 pass(es), ${stats.halvingCount} halving merge(s); last ${isoSeconds(stats.lastFoldAt)} (local msg ~${stats.lastFoldTokensBefore} → ~${stats.lastFoldTokensAfter} tok${lastFoldWire}); prefix generation ${state.prefixGeneration}`
 			: "Folds: none yet",
 	);
 	if (status?.stagedFold) {
 		const staged = status.stagedFold;
 		const ids = staged.segmentIds.length ? ` (${staged.segmentIds.join(", ")})` : "";
+		const stagedWire = staged.wireTokensBefore !== undefined ? `; provider-anchored ~${staged.wireTokensBefore}` : "";
 		const size =
 			staged.tokensBefore !== undefined && staged.tokensAfter !== undefined
-				? `, ~${staged.tokensBefore} → ~${staged.tokensAfter} tok`
+				? `, local msg ~${staged.tokensBefore} → ~${staged.tokensAfter} tok${stagedWire}`
 				: "";
 		const summary =
 			staged.halvingSteps > 0 && staged.netSegmentDelta <= 0

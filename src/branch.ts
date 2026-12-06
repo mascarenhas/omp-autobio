@@ -1,13 +1,22 @@
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { calculatePromptTokens, getAnthropicCompactionPayload, isTranscriptUsageAnchor } from "@oh-my-pi/pi-agent-core/compaction";
-import { type Api, type AssistantMessage, type Model, type OpenAIResponsesHistoryPayload, reachesBudgetedHost } from "@oh-my-pi/pi-ai";
+import {
+	type Api,
+	type AssistantMessage,
+	type Message,
+	type Model,
+	type OpenAIResponsesHistoryPayload,
+	reachesBudgetedHost,
+} from "@oh-my-pi/pi-ai";
+import { hasAnthropicMessageControls, normalizeToolCallId, transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
+import { convertMessagesForContextView } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
 	getReadableCompactionEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { AUTOBIO_NUDGE_CUSTOM_TYPE, AUTOBIO_PIN_CUSTOM_TYPE, AUTOBIO_RESUME_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "./env.ts";
+import { AUTOBIO_NUDGE_CUSTOM_TYPE, AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "./env.ts";
 
 type SessionEntry = Parameters<typeof buildSessionContext>[0][number];
 
@@ -388,6 +397,9 @@ export function isValidAutobioState(
 	if (!isFiniteNumber(state.nextSeq) || !isFiniteNumber(state.prefixGeneration)) return false;
 	const stats = state.stats;
 	if (!isRecord(stats) || !STATS_FIELDS.every(field => isFiniteNumber(stats[field]))) return false;
+	if (stats.lastFoldWireTokensBefore !== undefined && (!isFiniteNumber(stats.lastFoldWireTokensBefore) || stats.lastFoldWireTokensBefore < 0)) {
+		return false;
+	}
 	for (const field of ["headEndEntryId", "commitLeafEntryId"]) {
 		if (state[field] !== null && typeof state[field] !== "string") return false;
 	}
@@ -1072,19 +1084,292 @@ export function dropEncryptedResponsesReasoning(message: AssistantMessage): Assi
 	return cleared;
 }
 
-/** Custom messages the host counts as user prompts closing an open tool loop (mirrors `align.ts`). */
-const USER_TURN_CUSTOM_TYPES: Record<string, true> = {
-	"skill-prompt": true,
-	"collab-prompt": true,
-	[AUTOBIO_RESUME_CUSTOM_TYPE]: true,
-};
+const kOpenLoopSourceIndex = Symbol("omp-autobio.openLoopSourceIndex");
 
-function recordClosesOpenLoop(record: BranchMessageRecord): boolean {
-	if (record.role === "user") return true;
-	if (record.role !== "custom" || !record.customType || !Object.hasOwn(USER_TURN_CUSTOM_TYPES, record.customType)) {
+interface TaggedWireMessage {
+	[kOpenLoopSourceIndex]?: number;
+}
+
+function normalizeModelForWire(
+	model: Model<Api> | undefined,
+	messages: readonly AgentMessage[],
+): Model<Api> {
+	if (model && model.compat && Array.isArray(model.input)) return model;
+	let fallbackApi: Api = model?.api ?? "anthropic-messages";
+	let fallbackProvider = model?.provider ?? "anthropic";
+	let fallbackId = model?.id ?? "claude";
+	if (!model) {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const msg = messages[i];
+			if (isRecord(msg) && msg.role === "assistant" && typeof msg.api === "string") {
+				fallbackApi = msg.api as Api;
+				if (typeof msg.provider === "string") fallbackProvider = msg.provider;
+				if (typeof msg.model === "string") fallbackId = msg.model;
+				break;
+			}
+		}
+	}
+	return {
+		id: fallbackId,
+		name: fallbackId,
+		api: fallbackApi,
+		provider: fallbackProvider,
+		baseUrl: "",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 8_192,
+		...model,
+		compat: {
+			supportsMidConversationSystem: fallbackApi === "anthropic-messages",
+			supportsDeveloperRole: fallbackApi === "openai-completions",
+			...(model?.compat ?? {}),
+		} as Model<Api>["compat"],
+	} as Model<Api>;
+}
+
+function isWireVisibleMessage(message: Message): boolean {
+	if (message.role === "toolResult") return true;
+	if (message.role === "assistant") {
+		const payload = isRecord(message.providerPayload) ? message.providerPayload : undefined;
+		if (payload?.type === "openaiResponsesHistory" && Array.isArray(payload.items) && payload.items.length > 0) {
+			return true;
+		}
+		if (payload?.type === "geminiNativeContent" || payload?.type === "anthropicCompaction") return true;
+		if (!Array.isArray(message.content) || message.content.length === 0) return false;
+		for (const block of message.content) {
+			if (!isRecord(block)) continue;
+			if (block.type === "text") {
+				if (typeof block.text === "string" && block.text.trim().length > 0) return true;
+			} else if (block.type === "thinking") {
+				if (
+					(typeof block.thinking === "string" && block.thinking.trim().length > 0) ||
+					(typeof block.thinkingSignature === "string" && block.thinkingSignature.trim().length > 0)
+				) {
+					return true;
+				}
+			} else {
+				return true;
+			}
+		}
 		return false;
 	}
-	return isRecord(record.message) && record.message.attribution === "user" && record.message.excludeFromContext !== true;
+	if (message.role !== "user" && message.role !== "developer") return false;
+	const payload = isRecord(message.providerPayload) ? message.providerPayload : undefined;
+	if (payload?.type === "openaiResponsesHistory" && Array.isArray(payload.items) && payload.items.length > 0) {
+		return true;
+	}
+	if (hasAnthropicMessageControls(message)) return true;
+	if (typeof message.content === "string") return message.content.trim().length > 0;
+	if (Array.isArray(message.content)) {
+		return message.content.some(
+			block => isRecord(block) && (block.type !== "text" || (typeof block.text === "string" && block.text.trim().length > 0)),
+		);
+	}
+	return false;
+}
+
+function isGoogleApi(api: Api): boolean {
+	return (
+		api === "google-generative-ai" ||
+		api === "google-gemini-cli" ||
+		api === "google-vertex" ||
+		api === "google-antigravity"
+	);
+}
+
+function toolResultHoistsUserImageTurn(model: Model<Api>): boolean {
+	if (!Array.isArray(model.input) || !model.input.includes("image")) return false;
+	if (model.api === "openai-completions") {
+		const stripped =
+			model.compat !== undefined &&
+			"stripImageInput" in model.compat &&
+			model.compat.stripImageInput === true;
+		return !stripped;
+	}
+	if (isGoogleApi(model.api)) {
+		const multimodal =
+			model.compat !== undefined &&
+			"multimodalFunctionResponse" in model.compat &&
+			model.compat.multimodalFunctionResponse === true;
+		return !multimodal;
+	}
+	return false;
+}
+
+function toolResultHasImages(message: Message): boolean {
+	return (
+		message.role === "toolResult" &&
+		Array.isArray(message.content) &&
+		message.content.some(block => isRecord(block) && block.type === "image")
+	);
+}
+
+/**
+ * Returns the exact set of source indices in `messages` belonging to surviving assistants in the
+ * currently open wire tool loop. Assistants in this set keep their bound reasoning; assistants NOT
+ * in this set belong to closed turns and are eligible for pre-change scrubbing.
+ *
+ * Runs the host's own conversion, replay-policy filtering, and `transformMessages` repair pass
+ * (`convertMessagesForContextView` -> `transformMessages`), drops wire-invisible empty records,
+ * expands post-encoding hoisted user image carriers (Gemini `multimodalFunctionResponse: false` and
+ * OpenAI Completions vision tool results), and applies the active provider's exact turn-boundary rules:
+ * - Anthropic (`anthropic-messages`): mirrors `encodeAnthropicMessages` right-to-left `developer` ->
+ *   `system` upgrade (`attribution !== "user" || hasAnthropicMessageControls`, neighbor & content
+ *   compatibility, `supportsMidConversationSystem`).
+ * - OpenAI Completions (`openai-completions`): only string-content `developer` preserves the
+ *   `developer` role when `compat.supportsDeveloperRole` is true; array-content `developer` (including
+ *   converted `custom_message`s) emits as wire `user` (`openai-completions.ts:2816–2825,2861–2865`).
+ * - Codex (`openai-codex-responses`), Gemini, generic OpenAI Responses, Bedrock, and completions
+ *   without `supportsDeveloperRole`: `developer` starts a new turn (`isCodexWithinTurnContinuation`
+ *   skips only `toolResult`; Gemini/generic Responses emit `developer` as `user`), closing the loop
+ *   unless `foldUserAfterToolResult` merged it into the preceding `toolResult` inside `transformMessages`.
+ */
+export function findOpenLoopAssistantIndices(
+	messages: readonly AgentMessage[],
+	options?: {
+		model?: Model<Api>;
+		isFolded?: (index: number) => boolean;
+		declaredToolNames?: ReadonlySet<string>;
+	},
+): ReadonlySet<number> {
+	if (messages.length === 0) return new Set();
+	const isFolded = options?.isFolded;
+	const prepared: AgentMessage[] = new Array(messages.length);
+	for (let i = 0; i < messages.length; i++) {
+		const original = messages[i]!;
+		if (isFolded?.(i)) {
+			const ts = isRecord(original) && typeof original.timestamp === "number" ? original.timestamp : 0;
+			prepared[i] = { role: "user", content: "[folded]", timestamp: ts };
+		} else {
+			prepared[i] = original;
+		}
+	}
+	const effectiveModel = normalizeModelForWire(options?.model, prepared);
+	const converted = convertMessagesForContextView(prepared, effectiveModel);
+	const tagged: Message[] = converted.map(item =>
+		Object.assign({ ...item.message }, { [kOpenLoopSourceIndex]: item.sourceIndex }),
+	);
+	const normalizeId = effectiveModel.api === "anthropic-messages" ? (id: string) => normalizeToolCallId(id) : undefined;
+	const transformed = transformMessages(tagged, effectiveModel, normalizeId, {
+		declaredToolNames: effectiveModel.api === "openai-completions" ? options?.declaredToolNames : undefined,
+	});
+	const wire = transformed.filter(isWireVisibleMessage);
+	if (wire.length === 0) return new Set();
+
+	type WireRole = "assistant" | "toolResult" | "user" | "system_aside";
+	interface WireSlot {
+		role: WireRole;
+		msg?: Message;
+		sourceIndex?: number;
+	}
+
+	const hoistsToolImages = toolResultHoistsUserImageTurn(effectiveModel);
+	const slots: WireSlot[] = [];
+	let pendingHoistedToolImage = false;
+	for (const msg of wire) {
+		if (msg.role !== "toolResult" && pendingHoistedToolImage) {
+			slots.push({ role: "user" });
+			pendingHoistedToolImage = false;
+		}
+		if (msg.role === "assistant") {
+			const src = (msg as TaggedWireMessage)[kOpenLoopSourceIndex];
+			slots.push({ role: "assistant", msg, sourceIndex: src });
+		} else if (msg.role === "toolResult") {
+			slots.push({ role: "toolResult", msg });
+			if (hoistsToolImages && toolResultHasImages(msg)) pendingHoistedToolImage = true;
+		} else {
+			slots.push({ role: "user", msg });
+		}
+	}
+	if (pendingHoistedToolImage) slots.push({ role: "user" });
+
+	if (effectiveModel.api === "anthropic-messages") {
+		const slotRoles: Array<"user" | "assistant" | "system"> = slots.map(slot =>
+			slot.role === "assistant" ? "assistant" : "user",
+		);
+		const devCandidates: number[] = [];
+		for (let i = 0; i < slots.length; i++) {
+			const msg = slots[i]!.msg;
+			if (!msg || msg.role !== "developer") continue;
+			if (msg.attribution !== "user" || hasAnthropicMessageControls(msg)) devCandidates.push(i);
+		}
+		if (
+			devCandidates.length > 0 &&
+			effectiveModel.compat !== undefined &&
+			"supportsMidConversationSystem" in effectiveModel.compat &&
+			effectiveModel.compat.supportsMidConversationSystem === true
+		) {
+			for (const idx of devCandidates.toReversed()) {
+				const msg = slots[idx]!.msg;
+				if (!msg || msg.role !== "developer") continue;
+				const payload = msg.providerPayload?.type === "anthropicMessage" ? msg.providerPayload : undefined;
+				const followsUser = slotRoles[idx - 1] === "user";
+				const lastOrBeforeAssistant = idx + 1 >= slots.length || slotRoles[idx + 1] === "assistant";
+				const content = msg.content;
+				const systemCompatible =
+					typeof content === "string" ||
+					(Array.isArray(content) &&
+						content.every(block => {
+							if (!isRecord(block)) return false;
+							const kind: unknown = block.type;
+							return kind === "text" || kind === "tool_addition" || kind === "tool_removal";
+						}));
+				const effortOnly = payload?.effort !== undefined && Array.isArray(content) && content.length === 0;
+				if (!((followsUser && lastOrBeforeAssistant && systemCompatible) || effortOnly)) continue;
+				slotRoles[idx] = "system";
+				slots[idx]!.role = "system_aside";
+			}
+		}
+	} else if (
+		effectiveModel.api === "openai-completions" &&
+		effectiveModel.compat !== undefined &&
+		"supportsDeveloperRole" in effectiveModel.compat &&
+		effectiveModel.compat.supportsDeveloperRole === true
+	) {
+		// openai-completions.ts:2816–2825,2861–2865 only preserves `role: "developer"` for string content;
+		// array content (including converted custom messages) is emitted as `role: "user"`.
+		for (const slot of slots) {
+			if (slot.msg?.role === "developer" && typeof slot.msg.content === "string") {
+				slot.role = "system_aside";
+			}
+		}
+	}
+
+	let cursor = slots.length - 1;
+	while (cursor >= 0 && slots[cursor]!.role === "system_aside") cursor--;
+	if (cursor < 0 || slots[cursor]!.role !== "toolResult") return new Set();
+
+	const open = new Set<number>();
+	let sawToolResult = true;
+	while (cursor >= 0) {
+		const slot = slots[cursor]!;
+		if (slot.role === "toolResult") {
+			sawToolResult = true;
+			cursor--;
+			continue;
+		}
+		if (slot.role === "system_aside") {
+			let prev = cursor - 1;
+			while (prev >= 0 && slots[prev]!.role === "system_aside") prev--;
+			if (prev >= 0 && slots[prev]!.role === "toolResult") {
+				sawToolResult = true;
+				cursor = prev;
+				continue;
+			}
+			break;
+		}
+		if (slot.role === "assistant") {
+			if (!sawToolResult) break;
+			if (typeof slot.sourceIndex === "number") open.add(slot.sourceIndex);
+			sawToolResult = false;
+			cursor--;
+			continue;
+		}
+		break;
+	}
+	return open;
 }
 
 function matchesAnchorModel(assistant: AssistantMessage, model: Model<Api> | undefined): boolean {
@@ -1160,7 +1445,7 @@ function projectPreChangeAssistants(
 	prefixCommitIdx: number,
 	foldCommitIdx: number,
 	headEndIdx: number,
-	openLoopCutoffBranchIdx: number,
+	openLoopAssistantIndices: ReadonlySet<number>,
 	model: Model<Api> | undefined,
 ): (AgentMessage | undefined)[] {
 	const kept: (AgentMessage | undefined)[] = new Array(records.length);
@@ -1173,7 +1458,7 @@ function projectPreChangeAssistants(
 		const preChange =
 			record.branchIndex <= prefixCommitIdx ||
 			(record.branchIndex <= foldCommitIdx && record.branchIndex > headEndIdx);
-		if (!preChange || record.branchIndex > openLoopCutoffBranchIdx) continue;
+		if (!preChange || openLoopAssistantIndices.has(i)) continue;
 		kept[i] = scrubPreChangeAssistant(msg as AssistantMessage, model);
 	}
 	let floorIndex = records.length - 1;
@@ -1216,6 +1501,8 @@ export function measureCompiledContext(
 		liveHeadTokens?: number;
 		/** Upper bound on branchIndex for eligible anchors (excludes unvalidated in-flight replies before `turn_end`). */
 		maxAnchorBranchIndex?: number;
+		/** Active declared tool names for exact `transformMessages` tool-call sanitization parity. */
+		declaredToolNames?: ReadonlySet<string>;
 	},
 ): CompiledContextMeasurement {
 	const { records, state, entryIndexById } = snapshot;
@@ -1236,38 +1523,30 @@ export function measureCompiledContext(
 		snapshot.compactionIndex,
 	);
 
-	// Exact local pre-change reasoning scrub projection mirroring `compileContextView` (`align.ts`).
-	// Only an actually open tool loop (trailing toolResult or pending toolUse) protects the tail assistant;
-	// when idle after a completed turn, the upcoming prompt opens a new turn after `records.at(-1)`.
-	const lastRecord = records[records.length - 1];
-	const tailLoopOpen =
-		lastRecord !== undefined &&
-		(lastRecord.role === "toolResult" ||
-			(lastRecord.role === "assistant" && isRecord(lastRecord.message) && lastRecord.message.stopReason === "toolUse"));
-	let openLoopCutoff = Number.POSITIVE_INFINITY;
-	if (tailLoopOpen) {
-		let openLoopStart = records.length - 1;
-		while (openLoopStart >= 0 && !recordClosesOpenLoop(records[openLoopStart]!)) openLoopStart--;
-		openLoopCutoff = openLoopStart >= 0 ? records[openLoopStart]!.branchIndex : -1;
-	}
-
 	const folded = new Set<number>();
 	for (const seg of state.segments) {
 		const lo = indexOf(seg.startEntryId);
 		const hi = indexOf(seg.endEntryId);
 		if (lo >= 0 && hi >= lo) for (let b = lo; b <= hi; b++) folded.add(b);
 	}
+
+	// Exact local pre-change reasoning scrub projection mirroring `compileContextView` (`align.ts`).
 	const leafIdx = indexOf(snapshot.leafEntryId);
 	const effectivePrefixCommitIdx = headStatus === "changed" ? Math.max(prefixCommitIdx, leafIdx) : prefixCommitIdx;
 	const needsAlreadyProjection = prefixCommitIdx >= 0 || foldCommitIdx >= 0 || state.segments.length > 0;
+	const openLoopAssistants: ReadonlySet<number> = needsAlreadyProjection
+		? findOpenLoopAssistantIndices(
+				records.map(r => r.message as AgentMessage),
+				{ model, isFolded: idx => folded.has(records[idx]!.branchIndex), declaredToolNames: options?.declaredToolNames },
+			)
+		: new Set();
 	const alreadyKept: (AgentMessage | undefined)[] = needsAlreadyProjection
-		? projectPreChangeAssistants(records, folded, prefixCommitIdx, foldCommitIdx, headEndIdx, openLoopCutoff, model)
+		? projectPreChangeAssistants(records, folded, prefixCommitIdx, foldCommitIdx, headEndIdx, openLoopAssistants, model)
 		: records.map(r => (folded.has(r.branchIndex) ? undefined : (r.message as AgentMessage)));
 	const projectedKept: (AgentMessage | undefined)[] =
 		headStatus === "changed" && effectivePrefixCommitIdx >= 0
-			? projectPreChangeAssistants(records, folded, effectivePrefixCommitIdx, foldCommitIdx, headEndIdx, Number.POSITIVE_INFINITY, model)
+			? projectPreChangeAssistants(records, folded, effectivePrefixCommitIdx, foldCommitIdx, headEndIdx, new Set(), model)
 			: alreadyKept;
-
 	const pinnedBranchIndices = new Set<number>();
 	for (const pinTurn of plan.pinnedTurns) {
 		for (const entry of pinTurn.entries) pinnedBranchIndices.add(entry.branchIndex);

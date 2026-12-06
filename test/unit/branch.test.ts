@@ -1285,7 +1285,7 @@ describe("measureCompiledContext (provider-anchored + tokenizer accounting)", ()
 });
 
 describe("pinned fold barriers (autobio-pin)", () => {
-	function pin(id: string, second: number, content: string, label?: string): Entry {
+	function pin(id: string, second: number, content: string, label?: string, attribution: "agent" | "user" = "agent"): Entry {
 		return {
 			type: "custom_message",
 			id,
@@ -1293,7 +1293,7 @@ describe("pinned fold barriers (autobio-pin)", () => {
 			customType: AUTOBIO_PIN_CUSTOM_TYPE,
 			content,
 			display: true,
-			attribution: "user",
+			attribution,
 			...(label ? { details: { label } } : {}),
 		};
 	}
@@ -1476,5 +1476,13 @@ describe("pinned fold barriers (autobio-pin)", () => {
 		const openPlan = partitionBranchForFold(openSnap, budgets, openSnap.state, claude);
 		const openMeasured = measureCompiledContext(openSnap, openPlan, { total: 1_000, systemPromptTokens: 900, toolSchemaTokens: 100 }, claude);
 		expect(openMeasured.scrubbedPreChangeTokens).toBe(0);
+
+		// By contrast, a user-attributed custom message stays wire `user` after `transformMessages` pulls `tr1`
+		// ahead of it, closing the open loop so pre-change signed thinking is scrubbed.
+		const userPinEntries = [entries[0]!, entries[1]!, pin("p1", 3, "USER-PIN", "fork:mid", "user"), entries[3]!];
+		const userPinSnap = buildActiveBranchSnapshot([...userPinEntries, { type: "custom", id: "st3", timestamp: iso(5), customType: STATE_ENTRY_TYPE, data: openState }], claude);
+		const userPinPlan = partitionBranchForFold(userPinSnap, budgets, userPinSnap.state, claude);
+		const userPinMeasured = measureCompiledContext(userPinSnap, userPinPlan, { total: 1_000, systemPromptTokens: 900, toolSchemaTokens: 100 }, claude);
+		expect(userPinMeasured.scrubbedPinnedTokens).toBeGreaterThan(0);
 	});
 });

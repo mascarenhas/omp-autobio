@@ -173,9 +173,10 @@ function parseArgs(raw: string): ParsedArgs {
 
 function formatStagedDetail(staged: NonNullable<RuntimeStatusSnapshot["stagedFold"]>): string {
 	const ids = staged.segmentIds.length ? `: ${staged.segmentIds.join(", ")}` : "";
+	const wire = staged.wireTokensBefore !== undefined ? `; provider-anchored ~${staged.wireTokensBefore}` : "";
 	const size =
 		staged.tokensBefore !== undefined && staged.tokensAfter !== undefined
-			? `; ~${staged.tokensBefore} → ~${staged.tokensAfter} tokens`
+			? `; local msg ~${staged.tokensBefore} → ~${staged.tokensAfter} tokens${wire}`
 			: "";
 	const summary =
 		staged.halvingSteps > 0 && staged.netSegmentDelta <= 0
@@ -267,7 +268,8 @@ function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: 
 			: status.stagedFold
 				? formatStagedDetail(status.stagedFold)
 				: "idle";
-		const foldLine = `${foldPhase}; ${stats.foldCount} fold(s), ${stats.halvingCount} condensation(s)${stats.lastFoldAt ? `, last ${new Date(stats.lastFoldAt).toISOString()} (~${stats.lastFoldTokensBefore} → ~${stats.lastFoldTokensAfter} tokens)` : ""}`;
+		const lastFoldWire = stats.lastFoldWireTokensBefore !== undefined ? `; provider-anchored ~${stats.lastFoldWireTokensBefore}` : "";
+		const foldLine = `${foldPhase}; ${stats.foldCount} fold(s), ${stats.halvingCount} condensation(s)${stats.lastFoldAt ? `, last ${new Date(stats.lastFoldAt).toISOString()} (local msg ~${stats.lastFoldTokensBefore} → ~${stats.lastFoldTokensAfter} tokens${lastFoldWire})` : ""}`;
 		plain.push(`fold: ${foldLine}`);
 		md.push(`- **Fold:** ${foldLine}`);
 	}
@@ -490,6 +492,7 @@ async function run(pi: ExtensionAPI, runtime: AutobioRuntime, raw: string, ctx: 
 	switch (subcommand) {
 		case "status": {
 			const { plain, markdown } = statusReport(runtime, ctx);
+			runtime.refreshWidget(ctx);
 			reportBlock(pi, ctx, "autobio-status", plain, markdown);
 			break;
 		}

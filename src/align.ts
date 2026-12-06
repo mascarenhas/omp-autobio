@@ -5,13 +5,13 @@ import {
 	carriesReasoningFloor,
 	dropEncryptedResponsesReasoning,
 	estimateMemorySegmentTokens,
+	findOpenLoopAssistantIndices,
 	isEmptyFailedAssistant,
 	isRecord,
 	isValidAutobioState,
 	renderMemorySegmentText,
 	scrubPreChangeAssistant,
 } from "./branch.ts";
-import { AUTOBIO_RESUME_CUSTOM_TYPE } from "./env.ts";
 import type { ActiveBranchSnapshot, AutobioStateV1, BranchMessageRecord, FoldSegment } from "./types.ts";
 
 export { estimateMemorySegmentTokens, renderMemorySegmentText };
@@ -24,6 +24,8 @@ export interface CompileContextOptions {
 	state?: AutobioStateV1;
 	/** Active model, for prefix-bound thinking detection. */
 	model?: Model;
+	/** Active declared tool names for exact `transformMessages` tool-call sanitization parity. */
+	declaredToolNames?: ReadonlySet<string>;
 }
 
 export interface CompileContextResult {
@@ -148,22 +150,6 @@ function isHostOmittedAssistant(message: Record<string, unknown>): boolean {
 	return message.role === "assistant" && (Boolean(message.retryRecovery) || isEmptyFailedAssistant(message));
 }
 
-/** Custom messages the host counts as prompts the user wrote (`/skill:` invocations, collab peers, autobio resume). */
-const USER_PROMPT_CUSTOM_TYPES: Record<string, true> = {
-	"skill-prompt": true,
-	"collab-prompt": true,
-	[AUTOBIO_RESUME_CUSTOM_TYPE]: true,
-};
-/** A message that starts a new turn of the user's, closing whatever tool loop came before it. */
-function closesOpenLoop(message: AgentMessage): boolean {
-	if (message.role === "user") return true;
-	return (
-		message.role === "custom" &&
-		!message.excludeFromContext &&
-		message.attribution === "user" &&
-		Object.hasOwn(USER_PROMPT_CUSTOM_TYPES, message.customType)
-	);
-}
 
 // Pre-change assistant scrubbing (`scrubPreChangeAssistant`, `carriesReasoningFloor`,
 // `dropEncryptedResponsesReasoning`) is shared from `./branch.ts` so local token accounting
@@ -281,8 +267,11 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 	const headEndIndex = indexOf(state.headEndEntryId);
 	// The open loop is read off the request, not the branch: the prompt that closes the previous
 	// turn reaches the first request before it is persisted, and the exemption must not flip mid-loop.
-	let openLoopStart = messages.length - 1;
-	while (openLoopStart >= 0 && !closesOpenLoop(messages[openLoopStart]!)) openLoopStart--;
+	const openLoopAssistants = findOpenLoopAssistantIndices(messages, {
+		model: options.model,
+		isFolded: j => recordOfMessage[j]! >= 0 && folded[recordOfMessage[j]!] === 1,
+		declaredToolNames: options.declaredToolNames,
+	});
 
 	// What each request message becomes: itself, a scrubbed copy, or nothing.
 	const kept: (AgentMessage | undefined)[] = new Array(messages.length);
@@ -297,7 +286,7 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 		const preChange =
 			record.branchIndex <= prefixCommitIndex ||
 			(record.branchIndex <= foldCommitIndex && record.branchIndex > headEndIndex);
-		if (!preChange || j > openLoopStart) continue;
+		if (!preChange || openLoopAssistants.has(j)) continue;
 		kept[j] = scrubPreChangeAssistant(message, options.model);
 		if (kept[j] !== message) scrubbedAssistants++;
 	}

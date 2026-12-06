@@ -22,6 +22,7 @@ import {
 	computeNonFoldableTokens,
 	countTokensExact,
 	type FixedOverheadBreakdown,
+	findOpenLoopAssistantIndices,
 	type HeadAnchorStatus,
 	isRecord,
 	measureCompiledContext,
@@ -35,6 +36,7 @@ import {
 	formatModelKey,
 	type ResolvedAutobioConfigDetail,
 	resolveAutobioConfig,
+	shouldFoldUnfoldedRaw,
 } from "./config.ts";
 import {
 	AUTOBIO_NUDGE_CUSTOM_TYPE,
@@ -162,16 +164,39 @@ function mergeHeadIntoSystemPrompt(
 	return { systemPrompt: next, changed };
 }
 
-/**
- */
-function openLoopSurvivesPrefixChange(messages: readonly AgentMessage[], model: Model | undefined): boolean {
-	if (!model || model.thinking?.prefixBinding === true || !Object.hasOwn(UNBOUND_REASONING_APIS, model.api)) return false;
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index]!;
-		if (message.role === "user") break;
-		if (message.role === "assistant" && !Object.hasOwn(UNBOUND_REASONING_APIS, message.api)) return false;
+function collectToolCallNames(messages: readonly AgentMessage[], declaredToolNames?: ReadonlySet<string>): ReadonlySet<string> | undefined {
+	const names = new Set<string>(declaredToolNames);
+	for (const message of messages) {
+		if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+		for (const block of message.content) {
+			if (isRecord(block) && block.type === "toolCall" && typeof block.name === "string" && block.name.trim().length > 0) {
+				names.add(block.name);
+			}
+		}
 	}
-	return true;
+	return names.size > 0 ? names : undefined;
+}
+
+/** True when every surviving assistant in the currently open wire tool loop uses an unbound reasoning API. */
+function openLoopSurvivesPrefixChange(
+	messages: readonly AgentMessage[],
+	model: Model | undefined,
+	declaredToolNames?: ReadonlySet<string>,
+): boolean {
+	if (!model || model.thinking?.prefixBinding === true || !Object.hasOwn(UNBOUND_REASONING_APIS, model.api)) return false;
+	try {
+		// Fail closed if a tool called in the open loop is legal on the wire (e.g. dotted MCP/custom tool name):
+		// pass declared tools unioned with called names so transformMessages never drops an active signed tool call.
+		const conservativeNames = collectToolCallNames(messages, declaredToolNames);
+		const openAssistants = findOpenLoopAssistantIndices(messages, { model, declaredToolNames: conservativeNames });
+		for (const index of openAssistants) {
+			const message = messages[index];
+			if (!message || message.role !== "assistant" || !Object.hasOwn(UNBOUND_REASONING_APIS, message.api)) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 
@@ -287,8 +312,8 @@ export class AutobioRuntime {
 	#lastSettledAssistantId: string | undefined;
 	readonly #anchorFixedOverhead = new Map<string, FixedOverheadBreakdown>();
 	#autoRetryNotBefore = 0;
-	/** Revision key of a halve-only background auto-fold that already hit its density floor. */
-	#autoHalveExhaustedKey: string | undefined;
+	/** Revision key (and unfit reason, if any) of a background auto-fold that already settled as unfit or non-deferred noop. */
+	#autoExhausted: { key: string; unfitReason?: string } | undefined;
 	#snapshotCache:
 		| { sessionId: string; leafId: string | null; model: Model | undefined; pruneMark: number; retainedBudget: number | undefined; snapshot: ActiveBranchSnapshot }
 		| undefined;
@@ -461,7 +486,7 @@ export class AutobioRuntime {
 		// Rebinding, detaching, clearing, disabling and switching all pass through here.
 		this.#overwriteGrant = undefined;
 		this.#autoRetryNotBefore = 0;
-		this.#autoHalveExhaustedKey = undefined;
+		this.#autoExhausted = undefined;
 		this.#denseSingleSegments.clear();
 		this.unfitReason = undefined;
 		this.lastError = undefined;
@@ -795,11 +820,14 @@ export class AutobioRuntime {
 			inFlight !== undefined &&
 			inFlight.sessionId === sessionId &&
 			(!this.#preparedMatchesSnapshot(inFlight, sessionId, snapshot) || inFlight.providerAttempts > 1);
+		const activeTools = this.pi.getActiveTools();
+		const declaredToolNames = activeTools.length > 0 ? new Set(activeTools) : undefined;
 		const contextMeasurement = measureCompiledContext(snapshot, plan, fixedOverhead, model, {
 			fixedOverheadAtAnchor: entryId => this.#anchorFixedOverhead.get(entryId),
 			headStatus,
 			...(liveHeadTokens !== undefined ? { liveHeadTokens } : {}),
 			...(inFlightInvalid ? { maxAnchorBranchIndex: inFlight.leafIndexBeforeRequest } : {}),
+			...(declaredToolNames ? { declaredToolNames } : {}),
 		});
 		return {
 			snapshot,
@@ -911,7 +939,7 @@ export class AutobioRuntime {
 		this.fold.invalidate();
 		this.#abortRangeSummaries();
 		this.#denseSingleSegments.clear();
-		this.#autoHalveExhaustedKey = undefined;
+		this.#autoExhausted = undefined;
 		this.unfitReason = undefined;
 		this.lastError = undefined;
 		this.appendState({
@@ -945,7 +973,7 @@ export class AutobioRuntime {
 		return true;
 	}
 
-	#foldDeps(ctx: ExtensionContext, budgets: EffectiveBudgets, options: FoldRequestOptions): FoldContextDeps {
+	#foldDeps(ctx: ExtensionContext, measured: Measurement, options: FoldRequestOptions): FoldContextDeps {
 		return {
 			sessionId: ctx.sessionManager.getSessionId(),
 			sessionGeneration: this.#generation,
@@ -953,7 +981,7 @@ export class AutobioRuntime {
 			getModel: () => ctx.model,
 			getSnapshot: () => this.snapshot(ctx),
 			config: this.config,
-			budgets,
+			budgets: measured.budgets,
 			isSecretsEnabled: () => this.secretsEnabled(),
 			getApiKeyResolver: (model, sessionId) => ctx.modelRegistry.resolver(model, sessionId),
 			signal: options.signal,
@@ -963,6 +991,7 @@ export class AutobioRuntime {
 			personaName: this.config.personaName ?? this.profileRef?.name,
 			exhaustedSingleSegments: this.#denseSingleSegments,
 			now: this.deps.now,
+			...(measured.tokenSource === "provider-anchored" ? { wireTokensBefore: measured.compiledTokens } : {}),
 		};
 	}
 
@@ -978,8 +1007,21 @@ export class AutobioRuntime {
 		let measured = this.measure(ctx);
 		if (!measured) return { result: { status: "blocked", reason: "no active model or context window" }, deferred: false };
 		const explicitOverride = options.tailTokens !== undefined || options.note !== undefined;
+		const rawOverSoft = shouldFoldUnfoldedRaw({
+			tokenSource: measured.tokenSource,
+			compiledTokens: measured.compiledTokens,
+			localCompiledTokens: measured.localCompiledTokens,
+			unfoldedMiddleTurnsCount: measured.plan.unfoldedMiddleTurns.length,
+			unfoldedMiddleTokens: measured.plan.unfoldedMiddleTokens,
+			budgets: measured.budgets,
+			config: this.config,
+			thresholdTokens: measured.budgets.softThresholdTokens,
+		});
 		const belowSoft =
-			!options.force && options.tailTokens === undefined && measured.compiledTokens < measured.budgets.softThresholdTokens;
+			!options.force &&
+			options.tailTokens === undefined &&
+			measured.compiledTokens < measured.budgets.softThresholdTokens &&
+			!rawOverSoft;
 		if (this.fold.hasStaged) {
 			if (explicitOverride && this.fold.stagedKind === "background" && !belowSoft) {
 				// Explicit Tail or rollover-note intent supersedes a staged detached auto-fold.
@@ -1043,14 +1085,13 @@ export class AutobioRuntime {
 				if (!measured) return { result: { status: "blocked", reason: "no active model or context window" }, deferred: false };
 			}
 		}
-		const pending = this.fold.runImmediate(this.#foldDeps(ctx, measured.budgets, options), { stage: true });
+		const pending = this.fold.runImmediate(this.#foldDeps(ctx, measured, options), { stage: true });
 		this.refreshWidget(ctx);
 		const result = await pending;
 		this.#recordFoldOutcome(result);
 		let deferred = false;
 		if (result.status === "folded") {
-			this.#autoHalveExhaustedKey = undefined;
-			// Inside a running turn the open tool loop must keep its prefix: activation waits for agent_end.
+			this.#autoExhausted = undefined;
 			deferred = !(ctx.isIdle() && !this.#loopOpen && this.publishStaged(ctx));
 		}
 		this.refreshWidget(ctx);
@@ -1100,7 +1141,20 @@ export class AutobioRuntime {
 		const measured = this.measure(ctx);
 		if (!measured) return;
 		const { budgets, plan, compiledTokens } = measured;
-		if (compiledTokens < budgets.autoThresholdTokens) {
+		const wireOverAuto = compiledTokens >= budgets.autoThresholdTokens;
+		const rawOverAuto =
+			!wireOverAuto &&
+			shouldFoldUnfoldedRaw({
+				tokenSource: measured.tokenSource,
+				compiledTokens,
+				localCompiledTokens: measured.localCompiledTokens,
+				unfoldedMiddleTurnsCount: plan.unfoldedMiddleTurns.length,
+				unfoldedMiddleTokens: plan.unfoldedMiddleTokens,
+				budgets,
+				config: this.config,
+				thresholdTokens: budgets.autoThresholdTokens,
+			});
+		if (!wireOverAuto && !rawOverAuto) {
 			this.unfitReason = undefined;
 			return;
 		}
@@ -1114,19 +1168,30 @@ export class AutobioRuntime {
 					: undefined;
 			return;
 		}
-		const halveOnlyKey =
-			plan.unfoldedMiddleTurns.length === 0 && ctx.model
-				? `${measured.snapshot.state.nextSeq}:${formatModelKey(ctx.model)}:${budgets.middleBudgetTokens}`
-				: undefined;
-		if (halveOnlyKey !== undefined && this.#autoHalveExhaustedKey === halveOnlyKey) return;
+		const geometryKey = ctx.model
+			? `${measured.snapshot.state.nextSeq}:${formatModelKey(ctx.model)}:${budgets.effectiveBudget}:${budgets.middleBudgetTokens}:${budgets.fixedOverheadTokens}:${plan.headTokens}:${plan.pinnedTokens}:${plan.retainedVerbatimTokens}:${plan.middleSegmentTokens}`
+			: undefined;
+		const autoExhaustedKey =
+			geometryKey === undefined
+				? undefined
+				: plan.unfoldedMiddleTurns.length === 0
+					? `halve:${geometryKey}`
+					: `unfolded:${geometryKey}:${plan.unfoldedMiddleTurns[0]!.startEntryId}:${plan.unfoldedMiddleTurns.at(-1)!.endEntryId}:${plan.unfoldedMiddleTurns.length}:${plan.unfoldedMiddleTokens}`;
+		if (autoExhaustedKey !== undefined && this.#autoExhausted?.key === autoExhaustedKey) {
+			if (this.#autoExhausted.unfitReason !== undefined) this.unfitReason = this.#autoExhausted.unfitReason;
+			return;
+		}
 		const generation = this.#generation;
-		const started = this.fold.startBackground(this.#foldDeps(ctx, budgets, {}), result => {
+		const started = this.fold.startBackground(this.#foldDeps(ctx, measured, {}), result => {
 			if (generation !== this.#generation) return;
 			if (result.status === "aborted" && this.fold.inFlight) return;
 			this.#recordFoldOutcome(result);
-			if (result.status === "folded") this.#autoHalveExhaustedKey = undefined;
-			else if (halveOnlyKey !== undefined && (result.status === "unfit" || (result.status === "noop" && !result.deferred))) {
-				this.#autoHalveExhaustedKey = halveOnlyKey;
+			if (result.status === "folded") this.#autoExhausted = undefined;
+			else if (autoExhaustedKey !== undefined && (result.status === "unfit" || (result.status === "noop" && !result.deferred))) {
+				this.#autoExhausted = {
+					key: autoExhaustedKey,
+					...(result.status === "unfit" ? { unfitReason: result.reason } : {}),
+				};
 			}
 			if (result.status === "error") this.#autoRetryNotBefore = (this.deps.now ?? Date.now)() + AUTO_FOLD_RETRY_MS;
 			const live = this.#ctx ?? ctx;
@@ -1302,17 +1367,19 @@ export class AutobioRuntime {
 				}
 				return;
 			}
+			const activeTools = this.pi.getActiveTools();
+			const declaredToolNames = activeTools.length > 0 ? new Set(activeTools) : undefined;
 			if (this.fold.hasStaged) {
 				let published = false;
 				if (!this.#loopOpen) published = this.publishStaged(ctx);
-				else if (openLoopSurvivesPrefixChange(event.messages, ctx.model)) {
+				else if (openLoopSurvivesPrefixChange(event.messages, ctx.model, declaredToolNames)) {
 					const measured = this.measure(ctx);
 					if (measured && measured.compiledTokens >= measured.budgets.hardThresholdTokens) published = this.publishStaged(ctx);
 				}
 				if (published) this.refreshWidget(ctx);
 			}
 			const snapshot = this.snapshot(ctx);
-			const compiled = compileContextView({ messages: event.messages, snapshot, model: ctx.model });
+			const compiled = compileContextView({ messages: event.messages, snapshot, model: ctx.model, declaredToolNames });
 			const leafIndexBeforeRequest =
 				snapshot.leafEntryId !== null
 					? (snapshot.entryIndexById.get(snapshot.leafEntryId) ?? snapshot.activeStartIndex - 1)

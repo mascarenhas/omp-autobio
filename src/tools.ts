@@ -117,9 +117,10 @@ export async function syncOwnedTools(pi: ExtensionAPI, enable: boolean): Promise
 export function describeFoldResult(result: FoldResult, deferred: boolean): string {
 	if (result.status !== "folded") return `Fold ${result.status}: ${result.reason}`;
 	const added = (result.addedSegments ?? []).map(s => `${s.id} (turns ${s.startTurn}–${s.endTurn})`).join(", ");
+	const wire = result.wireTokensBefore !== undefined ? ` (provider-anchored ~${result.wireTokensBefore})` : "";
 	const size =
 		result.tokensBefore !== undefined && result.tokensAfter !== undefined
-			? ` Context: ~${result.tokensBefore} → ~${result.tokensAfter} tokens.`
+			? ` Local messages: ~${result.tokensBefore} → ~${result.tokensAfter} tokens${wire}.`
 			: "";
 	const halved = result.halvingSteps ? ` Condensed older memory in ${result.halvingSteps} step(s).` : "";
 	const when = deferred ? " The new memory takes effect when the current turn ends." : "";
@@ -311,6 +312,7 @@ async function foldOp(
 		segments: (result.addedSegments ?? []).map(s => s.id),
 		tokensBefore: result.tokensBefore,
 		tokensAfter: result.tokensAfter,
+		...(result.wireTokensBefore !== undefined ? { wireTokensBefore: result.wireTokensBefore } : {}),
 		deferred: outcome.deferred,
 	};
 	if (result.status === "folded" || result.status === "noop") {
@@ -383,6 +385,7 @@ export function registerAutobioTools(pi: ExtensionAPI, runtime: AutobioRuntime):
 	);
 	define<Record<string, never>>("autobio_timeline", z.object({}), "read", ctx => {
 		const measured = runtime.measure(ctx);
+		runtime.refreshWidget(ctx);
 		return ok(
 			formatTimelineReport(runtime.snapshot(ctx), {
 				budgets: measured?.budgets,

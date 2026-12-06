@@ -7,7 +7,9 @@ import {
 	computeEffectiveBudgets,
 	DEFAULT_PROFILE_CONFIG,
 	formatModelKey,
+	rawMiddleAutoFoldFloor,
 	resolveAutobioConfig,
+	shouldFoldUnfoldedRaw,
 } from "../../src/config.ts";
 import type { AutobioConfigFileV1 } from "../../src/types.ts";
 
@@ -251,4 +253,107 @@ describe("checkTransportSupport", () => {
 
 test("formatModelKey joins provider and id", () => {
 	expect(formatModelKey({ provider: "anthropic", id: "claude-fable-5" })).toBe("anthropic/claude-fable-5");
+});
+
+describe("rawMiddleAutoFoldFloor & shouldFoldUnfoldedRaw", () => {
+	test("scales cleanly across 600k bridge, 200k default, and small-window budgets and refuses ordinary non-bridge estimator drift", () => {
+		const bigCfg = {
+			...DEFAULT_PROFILE_CONFIG,
+			budgetTokens: 600_000,
+			softThresholdRatio: 0.55,
+			autoThresholdRatio: 0.75,
+			hardThresholdRatio: 0.85,
+			targetRatio: 0.4,
+		};
+		const bigBudgets = computeEffectiveBudgets(bigCfg, 1_000_000, 35_000);
+		// halfHeadroom = (450k - 240k) * 0.5 = 105k, capped by maxInputTokensPerPass (100k).
+		expect(rawMiddleAutoFoldFloor(bigBudgets, bigCfg)).toBe(100_000);
+		// Giant Tail behind a trimming bridge pushes localCompiledTokens over 450k while unfolded Middle is tiny (5k) -> do NOT thrash.
+		expect(
+			shouldFoldUnfoldedRaw({
+				tokenSource: "provider-anchored",
+				compiledTokens: 250_000,
+				localCompiledTokens: 460_000,
+				unfoldedMiddleTurnsCount: 1,
+				unfoldedMiddleTokens: 5_000,
+				budgets: bigBudgets,
+				config: bigCfg,
+				thresholdTokens: bigBudgets.autoThresholdTokens,
+			}),
+		).toBe(false);
+		// Material downstream shedding (210k = 45.7% >= 20% and >= 100k floor) + unfolded >= 100k -> fold proactively.
+		expect(
+			shouldFoldUnfoldedRaw({
+				tokenSource: "provider-anchored",
+				compiledTokens: 250_000,
+				localCompiledTokens: 460_000,
+				unfoldedMiddleTurnsCount: 10,
+				unfoldedMiddleTokens: 150_000,
+				budgets: bigBudgets,
+				config: bigCfg,
+				thresholdTokens: bigBudgets.autoThresholdTokens,
+			}),
+		).toBe(true);
+		// Zero unfolded turns -> never fires even with huge shedding.
+		expect(
+			shouldFoldUnfoldedRaw({
+				tokenSource: "provider-anchored",
+				compiledTokens: 250_000,
+				localCompiledTokens: 600_000,
+				unfoldedMiddleTurnsCount: 0,
+				unfoldedMiddleTokens: 200_000,
+				budgets: bigBudgets,
+				config: bigCfg,
+				thresholdTokens: bigBudgets.autoThresholdTokens,
+			}),
+		).toBe(false);
+		// Tokenizer-only mode has no shedding gap -> never fires via the bridge escape hatch.
+		expect(
+			shouldFoldUnfoldedRaw({
+				tokenSource: "tokenizer",
+				compiledTokens: 460_000,
+				localCompiledTokens: 460_000,
+				unfoldedMiddleTurnsCount: 10,
+				unfoldedMiddleTokens: 150_000,
+				budgets: bigBudgets,
+				config: bigCfg,
+				thresholdTokens: bigBudgets.autoThresholdTokens,
+			}),
+		).toBe(false);
+
+		const medBudgets = computeEffectiveBudgets(DEFAULT_PROFILE_CONFIG, 200_000, 20_000);
+		// (160k - 110k) * 0.5 = 25k.
+		expect(rawMiddleAutoFoldFloor(medBudgets, DEFAULT_PROFILE_CONFIG)).toBe(25_000);
+		// Non-bridge 1-token drift (anchored 159,999 vs local 160,000, unfolded 30,000) MUST NOT fold.
+		expect(
+			shouldFoldUnfoldedRaw({
+				tokenSource: "provider-anchored",
+				compiledTokens: 159_999,
+				localCompiledTokens: 160_000,
+				unfoldedMiddleTurnsCount: 6,
+				unfoldedMiddleTokens: 30_000,
+				budgets: medBudgets,
+				config: DEFAULT_PROFILE_CONFIG,
+				thresholdTokens: medBudgets.autoThresholdTokens,
+			}),
+		).toBe(false);
+		// Ordinary +15% tokenizer overestimation (24k < 20% and < 25k floor) MUST NOT fold.
+		expect(
+			shouldFoldUnfoldedRaw({
+				tokenSource: "provider-anchored",
+				compiledTokens: 136_000,
+				localCompiledTokens: 160_000,
+				unfoldedMiddleTurnsCount: 6,
+				unfoldedMiddleTokens: 40_000,
+				budgets: medBudgets,
+				config: DEFAULT_PROFILE_CONFIG,
+				thresholdTokens: medBudgets.autoThresholdTokens,
+			}),
+		).toBe(false);
+
+		const tinyCfg = { ...DEFAULT_PROFILE_CONFIG, budgetTokens: 6_000, softThresholdRatio: 0.5, autoThresholdRatio: 0.6, targetRatio: 0.5 };
+		const tinyBudgets = computeEffectiveBudgets(tinyCfg, 6_000, 1_000);
+		// Clamped at minSummaryTokens * 2 = 800 so tiny slices are never triggered.
+		expect(rawMiddleAutoFoldFloor(tinyBudgets, tinyCfg)).toBe(800);
+	});
 });

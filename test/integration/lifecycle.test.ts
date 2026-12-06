@@ -3364,3 +3364,431 @@ describe("v0.2.1: subagent transcript widget routing (agent_view_changed)", () =
 		expect(main.widget).toBeUndefined();
 	});
 });
+
+describe("v0.2.2: widget refresh, raw/wire fold stats, swarm-wake scrubbing, and bridge raw-Middle auto-fold", () => {
+	test("/autobio status and autobio_timeline refresh a stale Main widget without clobbering a focused subagent widget", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 10_000, autoThresholdRatio: 0.9, tailTokens: 500 });
+		const p1 = writeProfile(ws, "worker-a", "I am Worker A.");
+		const store = createStore();
+		const main = await host(ws, { store });
+		await main.prompt("hello", [{ text: "world" }]);
+
+		// Simulate a stale widget (e.g. dropped TSP update or out-of-band usage mutation).
+		const lastAssistant = [...main.sm.data.entries.values()].findLast(e => e.type === "message" && e.message?.role === "assistant")!;
+		lastAssistant.message!.usage = {
+			input: 2_000,
+			output: 100,
+			cacheRead: 3_000,
+			cacheWrite: 0,
+			totalTokens: 5_100,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		expect(main.widget).not.toContain("5k/10k");
+
+		// `/autobio status` repaints Main's widget immediately.
+		await main.command("status");
+		expect(main.widget).toContain("5k/10k");
+
+		// Mutate again and verify `autobio_timeline` also repaints Main's widget.
+		lastAssistant.message!.usage = {
+			input: 2_000,
+			output: 100,
+			cacheRead: 4_000,
+			cacheWrite: 0,
+			totalTokens: 6_100,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		await main.tools.get("autobio_timeline")!.execute("tl-refresh", {}, undefined, undefined, main.ctx());
+		expect(main.widget).toContain("6k/10k");
+
+		// When Main is focused on a subagent, `/autobio status` on Main must NOT clobber the focused subagent widget.
+		const worker = await host(ws, { store, kind: "sub", agentId: "swarm~worker-a", hasUI: false });
+		await worker.runtime.updateSessionConfig(worker.ctx(), {
+			enabled: true,
+			agentProfile: { name: "worker-a", path: p1 },
+			overrides: { enableInSubagents: true, budgetTokens: 8_000 },
+		});
+		await main.focusAgent("swarm~worker-a", worker.sm.getSessionId());
+		expect(main.widget).toStartWith("autobio[swarm~worker-a]: ");
+		await main.command("status");
+		expect(main.widget).toStartWith("autobio[swarm~worker-a]: ");
+	});
+
+	test("bridge-provider raw-Middle auto-fold triggers when downstream trims wire context, records wireTokensBefore, avoids hard-nudge/thrash", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 10_000,
+			softThresholdRatio: 0.55,
+			autoThresholdRatio: 0.75,
+			hardThresholdRatio: 0.85,
+			targetRatio: 0.4,
+			tailTokens: 500,
+		});
+		// With budget=10k, auto=7.5k, target=4k -> rawMiddleAutoFoldFloor = max(800, (7500-4000)*0.5) = 1750.
+		const h = await host(ws, { model: SIGNED });
+		const trimmedUsage = (promptTokens: number) => ({
+			input: promptTokens,
+			output: 40,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: promptTokens + 40,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+
+		// Anti-thrash: 1 tiny turn in unfolded Middle (~100 tok) + 1 giant Tail turn (~7,500 tok) trimmed to 3,200 on wire.
+		// localCompiledTokens >= 7,500, but unfoldedMiddleTokens < 1,750 -> must NOT trigger auto-fold or hard nudge!
+		await h.prompt("short setup turn", [{ text: "ok", usage: trimmedUsage(2_000) }]);
+		await h.prompt(`giant tail turn ${"tokenword ".repeat(3_800)}`, [{ text: "ok", usage: trimmedUsage(3_200) }]);
+		await h.runtime.fold.whenIdle();
+		expect(h.foldCalls).toHaveLength(0);
+		expect(h.runtime.unfitReason).toBeUndefined();
+		expect(h.runtime.status(h.ctx()).tokenSource).toBe("provider-anchored");
+
+		// Now push the giant turn out of Tail into unfolded Middle with a third short turn (still trimmed to 3,400 on wire,
+		// well below soft=5.5k and auto=7.5k!). localCompiledTokens >= 7.5k AND unfoldedMiddleTokens >= 1,750 -> triggers auto-fold!
+		await h.prompt("next turn pushing giant turn into unfolded middle", [{ text: "ok", usage: trimmedUsage(3_400) }]);
+		await h.runtime.fold.whenIdle();
+		expect(h.foldCalls).toHaveLength(1);
+		expect(h.segments().map(s => s.id)).toEqual(["L1-001"]);
+
+		// Recorded stats carry BOTH local message tokens and provider-anchored wireTokensBefore; status and timeline distinguish them clearly.
+		const lastStats = h.states().at(-1)!.stats;
+		expect(lastStats.lastFoldTokensBefore).toBeGreaterThan(5_000);
+		expect(lastStats.lastFoldWireTokensBefore).toBeGreaterThanOrEqual(3_400);
+		expect(lastStats.lastFoldWireTokensBefore).toBeLessThan(5_000);
+		await h.command("status");
+		const statusText = h.sentMessages.at(-1)!.content;
+		expect(statusText).toContain(`local msg ~${lastStats.lastFoldTokensBefore} → ~${lastStats.lastFoldTokensAfter} tokens; provider-anchored ~${lastStats.lastFoldWireTokensBefore}`);
+		const tl = (await h.tools.get("autobio_timeline")!.execute("tl-wire-fold", {}, undefined, undefined, h.ctx())) as {
+			content: { text: string }[];
+		};
+		expect(tl.content.map(c => c.text).join("")).toContain(`local msg ~${lastStats.lastFoldTokensBefore} → ~${lastStats.lastFoldTokensAfter} tok; provider-anchored ~${lastStats.lastFoldWireTokensBefore}`);
+	});
+
+	test("manual /autobio fold without --force succeeds when unfolded raw Middle crosses soft threshold behind a trimming bridge", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 10_000,
+			softThresholdRatio: 0.55,
+			autoThresholdRatio: 0.85,
+			hardThresholdRatio: 0.9,
+			targetRatio: 0.4,
+			tailTokens: 500,
+		});
+		// rawMiddleAutoFoldFloor = max(800, (8500-4000)*0.5) = 2250.
+		const h = await host(ws);
+		const trimmedUsage = (promptTokens: number) => ({
+			input: promptTokens,
+			output: 40,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: promptTokens + 40,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+		await h.prompt(`unfolded raw turn ${"alpha beta gamma ".repeat(1_800)}`, [{ text: "ok", usage: trimmedUsage(2_500) }]);
+		await h.prompt("tail turn", [{ text: "ok", usage: trimmedUsage(2_600) }]);
+		await h.runtime.fold.whenIdle();
+		// Wire is 2.6k (< soft 5.5k), local is ~6.5k (>= soft 5.5k, < auto 8.5k), unfolded >= 2.25k -> no auto-fold yet, but manual fold admits without --force!
+		expect(h.foldCalls).toHaveLength(0);
+		await h.command("fold");
+		expect(h.foldCalls).toHaveLength(1);
+		const foldCard = h.sentMessages.at(-1)!.content;
+		expect(foldCard).toContain("Local messages: ~");
+		expect(foldCard).toContain("(provider-anchored ~");
+	});
+
+	test("non-bridge 1-token estimator drift does NOT trigger raw-Middle auto-fold or manual soft-fold", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 10_000,
+			softThresholdRatio: 0.55,
+			autoThresholdRatio: 0.75,
+			hardThresholdRatio: 0.85,
+			targetRatio: 0.4,
+			tailTokens: 500,
+		});
+		const h = await host(ws);
+		// Build ~7.6k local tokens (>= auto 7.5k) with a realistic non-bridge provider-anchored prompt of ~7.45k (< auto 7.5k, <2% drift).
+		await h.prompt(`unfolded raw turn ${"alpha beta gamma ".repeat(1_850)}`, [{ text: "ok" }]);
+		const beforeTail = h.runtime.measure(h.ctx())!;
+		const driftPrompt = Math.min(7_450, beforeTail.localCompiledTokens - 10);
+		await h.prompt("short tail", [
+			{
+				text: "ok",
+				usage: { input: driftPrompt, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: driftPrompt + 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			},
+		]);
+		await h.runtime.fold.whenIdle();
+		const m = h.runtime.measure(h.ctx())!;
+		expect(m.tokenSource).toBe("provider-anchored");
+		expect(m.compiledTokens).toBeLessThan(m.budgets.autoThresholdTokens);
+		expect(m.localCompiledTokens).toBeGreaterThanOrEqual(m.budgets.autoThresholdTokens);
+		expect(h.foldCalls).toHaveLength(0);
+	});
+
+	test("#autoExhausted restores unfitReason after temporary dip and invalidates when middleBudgetTokens shrinks", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 4_000,
+			softThresholdRatio: 0.5,
+			autoThresholdRatio: 0.6,
+			hardThresholdRatio: 0.85,
+			targetRatio: 0.45,
+			tailTokens: 200,
+			maxInputTokensPerPass: 300,
+		});
+		const h = await host(ws);
+		const usage = (promptTokens: number) => ({
+			input: promptTokens,
+			output: 10,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: promptTokens + 10,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+		// Oversized unfolded turn (> maxInputTokensPerPass 300) settles as `unfit` and caches `#autoExhausted`.
+		await h.prompt(`huge turn ${"unfitword ".repeat(350)}`, [{ text: "ok", usage: usage(1_200) }]);
+		await h.prompt("tail", [{ text: "ok", usage: usage(2_600) }]);
+		await h.runtime.fold.whenIdle();
+		expect(h.foldCalls).toHaveLength(0);
+		const firstReason = h.runtime.unfitReason;
+		expect(firstReason).toBeDefined();
+
+		// Simulate provider occupancy temporarily dipping below autoThreshold (2,400), clearing unfitReason,
+		// then rising back over threshold on the exact same unfolded range -> unfitReason must be restored!
+		const lastAssistant = [...h.sm.data.entries.values()].findLast(e => e.type === "message" && e.message?.role === "assistant")!;
+		const highUsage = lastAssistant.message!.usage;
+		lastAssistant.message!.usage = usage(1_800);
+		await h.emit("turn_end", { turnIndex: 2, message: lastAssistant.message, toolResults: [] });
+		expect(h.runtime.unfitReason).toBeUndefined();
+		lastAssistant.message!.usage = highUsage;
+		await h.emit("turn_end", { turnIndex: 3, message: lastAssistant.message, toolResults: [] });
+		await h.runtime.fold.whenIdle();
+		expect(h.runtime.unfitReason).toBe(firstReason);
+
+		// Now test geometry-change invalidation: when unshrinkable pre-pin residue + in-budget segments settle as `noop`,
+		// growing fixed overhead shrinks `budgets.middleBudgetTokens` below `middleSegmentTokens`, which MUST invalidate
+		// `#autoExhausted` even though the unfolded residue range and `effectiveBudget` did not change!
+		const ws2 = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 8_000,
+			softThresholdRatio: 0.5,
+			autoThresholdRatio: 0.65,
+			hardThresholdRatio: 0.85,
+			targetRatio: 0.45,
+			tailTokens: 200,
+			minSummaryTokens: 120,
+		});
+		const h2 = await host(ws2);
+		// Seed 2 segments (~500 tok each = ~1,000 tok) plus a tiny unshrinkable unfolded pre-pin residue turn (~20 tok).
+		await h2.prompt("turn A " + "word ".repeat(300), [{ text: "ok A" }]);
+		await h2.prompt("turn B " + "word ".repeat(300), [{ text: "ok B" }]);
+		await h2.command("fold --force");
+		await h2.prompt("turn C " + "word ".repeat(300), [{ text: "ok C" }]);
+		await h2.command("fold --force");
+		expect(h2.segments()).toHaveLength(2);
+		// Append a tiny pre-pin residue turn + pin + tail so unfoldedMiddleTurns=[tiny] is skipped (< minSummaryTokens)
+		// while middleSegmentTokens (~500) fits in middleBudgetTokens (~2,500) -> Stage 1 skips, Stage 2 noop -> cached!
+		await h2.prompt("tiny", [{ text: "ok", usage: usage(5_500) }]);
+		h2.sm.appendCustomMessageEntry(AUTOBIO_PIN_CUSTOM_TYPE, "PIN-BOUNDARY", true, { label: "pin:test" });
+		await h2.prompt("tail after pin", [{ text: "ok", usage: usage(5_500) }]);
+		await h2.runtime.fold.whenIdle();
+		const callsBeforeGrow = h2.foldCalls.length;
+		// Grow committedSystemPrompt by ~4,000 tok so middleBudgetTokens shrinks below current segments -> cache MUST miss and halve!
+		h2.committedSystemPrompt = [...h2.committedSystemPrompt, "extra overhead ".repeat(2_200)];
+		const last2 = [...h2.sm.data.entries.values()].findLast(e => e.type === "message" && e.message?.role === "assistant")!;
+		await h2.emit("turn_end", { turnIndex: 9, message: last2.message, toolResults: [] });
+		await h2.runtime.fold.whenIdle();
+		expect(h2.foldCalls.length).toBeGreaterThan(callsBeforeGrow);
+	});
+
+	test("openLoopSurvivesPrefixChange fails closed when a wire-invisible length assistant trails an open signed tool loop", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 6_000,
+			softThresholdRatio: 0.7,
+			autoThresholdRatio: 0.85,
+			hardThresholdRatio: 0.9,
+			targetRatio: 0.4,
+			tailTokens: 200,
+		});
+		const h = await host(ws, { model: SIGNED });
+		await h.prompt(turnText(1), [{ text: "done 1" }]);
+		await h.prompt(turnText(2), [{ text: "done 2" }]);
+		await h.command("fold --force");
+		expect(h.segments()).toHaveLength(1);
+		await h.prompt(turnText(3), [{ text: "done 3" }]);
+		// Build an open signed tool loop followed by a wire-invisible truncated `length` thinking-only assistant,
+		// with total compiled tokens above hardThresholdTokens (5,400).
+		h.sm.appendMessage({ role: "user", content: `open loop start ${"padding ".repeat(4_800)}`, timestamp: Date.now() });
+		h.sm.appendMessage({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "signed", thinkingSignature: "sig-open" },
+				{ type: "toolCall", id: "tc_open", name: "bash", arguments: {} },
+			],
+			api: SIGNED.api,
+			provider: SIGNED.provider,
+			model: SIGNED.id,
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+		} as never);
+		h.sm.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc_open",
+			toolName: "bash",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: Date.now(),
+		} as never);
+		h.sm.appendMessage({
+			role: "assistant",
+			content: [{ type: "thinking", thinking: "truncated", thinkingSignature: "sig-cut" }],
+			api: SIGNED.api,
+			provider: SIGNED.provider,
+			model: SIGNED.id,
+			stopReason: "length",
+			timestamp: Date.now(),
+		} as never);
+		// Switch to unsigned PERSONA mid-loop BEFORE turn_end stages a background fold under PERSONA:
+		// at `context` above hardThresholdTokens, `openLoopSurvivesPrefixChange` MUST return false because
+		// the trailing length thinking-only assistant is wire-invisible and SIGNED's tool loop is still open!
+		h.model = PERSONA;
+		await h.emit("turn_end", {
+			turnIndex: 4,
+			message: h.sm.getBranch().at(-1)!.message,
+			toolResults: [{ role: "toolResult", toolCallId: "tc_open", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false, timestamp: Date.now() }],
+		});
+		await h.runtime.fold.whenIdle();
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		const beforeSeq = h.states().at(-1)!.nextSeq;
+		const preMeasured = h.runtime.measure(h.ctx())!;
+		expect(preMeasured.compiledTokens).toBeGreaterThanOrEqual(preMeasured.budgets.hardThresholdTokens);
+		const liveMessages = h.sm
+			.getBranch()
+			.filter(e => e.type === "message" && e.message)
+			.map(e => e.message!);
+		await h.emit("context", { messages: liveMessages });
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		expect(h.states().at(-1)!.nextSeq).toBe(beforeSeq);
+	});
+
+	test("openLoopSurvivesPrefixChange fails closed for a declared dotted tool name on a signed open loop", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 6_000,
+			softThresholdRatio: 0.7,
+			autoThresholdRatio: 0.85,
+			hardThresholdRatio: 0.9,
+			targetRatio: 0.4,
+			tailTokens: 200,
+		});
+		const h = await host(ws, { model: SIGNED });
+		h.activeTools = [...h.activeTools, "some.tool"];
+		await h.prompt(turnText(1), [{ text: "done 1" }]);
+		await h.prompt(turnText(2), [{ text: "done 2" }]);
+		await h.command("fold --force");
+		await h.prompt(turnText(3), [{ text: "done 3" }]);
+		h.sm.appendMessage({ role: "user", content: `open loop dotted ${"padding ".repeat(4_800)}`, timestamp: Date.now() });
+		h.sm.appendMessage({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "signed", thinkingSignature: "sig-dot" },
+				{ type: "toolCall", id: "tc_dot", name: "some.tool", arguments: {} },
+			],
+			api: SIGNED.api,
+			provider: SIGNED.provider,
+			model: SIGNED.id,
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+		} as never);
+		h.sm.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc_dot",
+			toolName: "some.tool",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: Date.now(),
+		} as never);
+		h.model = PERSONA;
+		await h.emit("turn_end", {
+			turnIndex: 4,
+			message: h.sm.getBranch().at(-1)!.message,
+			toolResults: [{ role: "toolResult", toolCallId: "tc_dot", toolName: "some.tool", content: [{ type: "text", text: "ok" }], isError: false, timestamp: Date.now() }],
+		});
+		await h.runtime.fold.whenIdle();
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		const beforeSeq = h.states().at(-1)!.nextSeq;
+		const preMeasured = h.runtime.measure(h.ctx())!;
+		expect(preMeasured.compiledTokens).toBeGreaterThanOrEqual(preMeasured.budgets.hardThresholdTokens);
+		const liveMessages = h.sm
+			.getBranch()
+			.filter(e => e.type === "message" && e.message)
+			.map(e => e.message!);
+		await h.emit("context", { messages: liveMessages });
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		expect(h.states().at(-1)!.nextSeq).toBe(beforeSeq);
+	});
+
+	test("openLoopSurvivesPrefixChange fails closed for an image toolResult when Completions compat.stripImageInput is true", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 6_000,
+			softThresholdRatio: 0.7,
+			autoThresholdRatio: 0.85,
+			hardThresholdRatio: 0.9,
+			targetRatio: 0.4,
+			tailTokens: 200,
+		});
+		const guardedCompletions = {
+			...PERSONA,
+			input: ["text", "image"],
+			compat: { stripImageInput: true },
+		} as unknown as Model;
+		const h = await host(ws, { model: SIGNED });
+		await h.prompt(turnText(1), [{ text: "done 1" }]);
+		await h.prompt(turnText(2), [{ text: "done 2" }]);
+		await h.command("fold --force");
+		await h.prompt(turnText(3), [{ text: "done 3" }]);
+		h.sm.appendMessage({ role: "user", content: `open loop img ${"padding ".repeat(4_800)}`, timestamp: Date.now() });
+		h.sm.appendMessage({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "signed", thinkingSignature: "sig-img" },
+				{ type: "toolCall", id: "tc_img", name: "read", arguments: {} },
+			],
+			api: SIGNED.api,
+			provider: SIGNED.provider,
+			model: SIGNED.id,
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+		} as never);
+		const imgToolResult = {
+			role: "toolResult",
+			toolCallId: "tc_img",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }, { type: "image", data: "AA==", mimeType: "image/png" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		h.sm.appendMessage(imgToolResult as never);
+		h.model = guardedCompletions;
+		await h.emit("turn_end", {
+			turnIndex: 4,
+			message: h.sm.getBranch().at(-1)!.message,
+			toolResults: [imgToolResult],
+		});
+		await h.runtime.fold.whenIdle();
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		const beforeSeq = h.states().at(-1)!.nextSeq;
+		const preMeasured = h.runtime.measure(h.ctx())!;
+		expect(preMeasured.compiledTokens).toBeGreaterThanOrEqual(preMeasured.budgets.hardThresholdTokens);
+		const liveMessages = h.sm
+			.getBranch()
+			.filter(e => e.type === "message" && e.message)
+			.map(e => e.message!);
+		await h.emit("context", { messages: liveMessages });
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		expect(h.states().at(-1)!.nextSeq).toBe(beforeSeq);
+	});
+});

@@ -65,6 +65,8 @@ export interface FoldContextDeps {
 	exhaustedSingleSegments?: Set<string>;
 	reasoning?: SimpleStreamOptions["reasoning"];
 	now?: () => number;
+	/** Provider-anchored compiled context tokens before this fold started (omitted when tokenizer-only). */
+	wireTokensBefore?: number;
 }
 
 /** Content- and identity-bound cache key for a single-segment density-floor refusal on one model. */
@@ -590,6 +592,10 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	const note = deps.note?.trim();
 	const tokensBefore = plan.totalMessageTokens;
 	const tokensAfter = tokensBefore - foldedRawTokens - baseMiddleTokens + segments.reduce((sum, segment) => sum + segmentCost(segment), 0);
+	const wireTokensBefore =
+		typeof deps.wireTokensBefore === "number" && Number.isFinite(deps.wireTokensBefore) && deps.wireTokensBefore >= 0
+			? Math.round(deps.wireTokensBefore)
+			: undefined;
 	const state: AutobioStateV1 = {
 		...liveState,
 		headEndEntryId: plan.headEndEntryId,
@@ -604,6 +610,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			lastFoldAt: createdAt,
 			lastFoldTokensBefore: tokensBefore,
 			lastFoldTokensAfter: tokensAfter,
+			...(wireTokensBefore !== undefined ? { lastFoldWireTokensBefore: wireTokensBefore } : {}),
 		},
 	};
 	if (!isValidAutobioState(state, live.entryIndexById, live.turns)) {
@@ -625,6 +632,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			halvingSteps,
 			tokensBefore,
 			tokensAfter,
+			...(wireTokensBefore !== undefined ? { wireTokensBefore } : {}),
 		},
 		baseState,
 	};
@@ -692,6 +700,7 @@ export class SingleFlightFoldController {
 			segmentIds: added.map(segment => segment.id),
 			tokensBefore: staged.result.tokensBefore,
 			tokensAfter: staged.result.tokensAfter,
+			...(staged.result.wireTokensBefore !== undefined ? { wireTokensBefore: staged.result.wireTokensBefore } : {}),
 		};
 	}
 

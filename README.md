@@ -1,6 +1,6 @@
 # `omp-autobio`
 
-Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.4.3`).
+Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.4.5`).
 
 Instead of clearing sessions or replacing history with a third-person compaction summary, `omp-autobio` keeps one continuous, lossless JSONL trajectory and compiles each model request into three regions: a slow-changing **Foundation Head**, a first-person **Autobiographical Middle** written by the active model itself, and a verbatim **Tail**.
 
@@ -36,12 +36,12 @@ Compiled request view (ephemeral, rebuilt in the `context` hook)
 - **Lossless JSONL history:** `omp-autobio` never writes a native `type: "compaction"` entry and disables host auto-compaction and destructive pruning while active. Raw turns remain intact across `/resume`, `/branch`, and `/tree`.
 - **Same-model voice:** Fold summaries are always written by the exact active session model object (`ctx.model`). If that model cannot run, the fold aborts without silently substituting another model.
 - **Zero hindsight bias:** A fold call sees only a neutral first-person framing (with an optional static persona label), optional locked Head turns, earlier segments, and the raw span or older segments being folded. It never sees the Tail, newer segments, live `context_notes`, the mutable Core Identity Profile body, or an `autobio_fold` rollover `note`.
-- **Preflighted, atomic, CAS-committed swaps:** Context measurement anchors to valid post-fold provider usage when available and falls back to the model-aware host `Tokenizer` (`countTokensExact`, falling back to `o200k` when unnamed), which also gates fold admission against `maxInputTokensPerPass` and 90% of `effectiveBudget` (`input + output reserve`). Fold cycles are atomic: any `error`, `blocked`, `aborted`, or `stale` step rolls back the entire cycle (only `unfit` preserves earlier valid passes). Finished folds activate at the next prompt boundary; mid tool loop a staged fold activates early at `hardThresholdTokens` only for unsigned `openai-completions` loops (Anthropic, Bedrock, Google, Responses, and any `prefixBinding` model always wait for the loop to close).
+- **Preflighted, atomic, CAS-committed swaps:** Context measurement anchors to valid post-fold provider usage when available and falls back to the model-aware host `Tokenizer` (`countTokensExact`, falling back to `o200k` when unnamed), which also gates fold admission against `maxInputTokensPerPass` and 90% of `effectiveBudget` (`input + output reserve`). Behind downstream bridges that materially shed older tool-result bodies (`localCompiledTokens - compiledTokens` at least `20%` of local compiled context and at least `rawMiddleAutoFoldFloor`), soft and automatic folding also trigger once local raw occupancy reaches threshold with enough unfolded Middle (`rawMiddleAutoFoldFloor`), preserving first-person narrative memory before raw tool outputs disappear from active context; hard-threshold warnings and mid-loop nudges follow the primary compiled context estimate (`compiledTokens`, provider-anchored when available else tokenizer) and never the bridge raw-Middle override. Fold cycles are atomic: any `error`, `blocked`, `aborted`, or `stale` step rolls back the entire cycle (only `unfit` preserves earlier valid passes). Finished folds activate at the next prompt boundary; mid tool loop a staged fold activates early at `hardThresholdTokens` only for unsigned `openai-completions` loops (Anthropic, Bedrock, Google, Responses, and any `prefixBinding` model always wait for the loop to close).
 - **Pinned fold barriers (`autobio-pin`), read-only inherited profiles (`profileReadOnly`), and read-only range summarization (`omp-autobio:summarize-range`):** External extensions (such as `omp-agy-swarm` for cache-preserving forks) can append a `custom_message` with `customType: "autobio-pin"` to pin an immutable marker inside the trajectory. Folding and halving treat pinned turns as hard barriers—never folding across them or swallowing them—while still folding runs before and after each pin. Setting `profileReadOnly: true` lets a fork inherit a parent's Core Identity Profile byte-for-byte without being able to mutate the parent's file on disk. Emitting `omp-autobio:summarize-range` on the session's `EventBus` (or calling `runRangeSummary`) produces a self-contained first-person summary of `[fromEntryId..toEntryId]` (default: latest `autobio-pin` to leaf) compressed to `budgetTokens` without mutating session state.
 
 ## Installation and enabling
 
-Requires [`omp` `19.4.3`](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.3) and Bun.
+Requires [`omp` `19.4.5`](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.5) and Bun.
 Run directly from a local checkout:
 
 ```bash
@@ -213,8 +213,8 @@ Example `~/.omp/agent/omp-autobio/config.json`:
 | `headConversationTokens` | `number` (≥ 0) | `0` | Optional cap on locked verbatim earliest turns; clamped to `floor(effectiveBudget * 0.25)`. |
 | `tailTokens` | `number` (≥ 0) | `70000` | Target verbatim Tail tokens; clamped to `min(tailTokens, floor(effectiveBudget * 0.45), floor(messageAllowance * 0.75))`. |
 | `budgetTokens` | `number` (≥ 1) | *(omitted)* | Explicit context budget ceiling; omitted uses the model's `contextWindow` (capped at `contextWindow` when larger). |
-| `softThresholdRatio` | `number` `(0, 1]` | `0.7` | Occupancy threshold below which `autobio_fold` / `/autobio fold` returns `noop` unless `force` or `tailTokens`/`--tail` is passed. |
-| `autoThresholdRatio` | `number` `(0, 1]` | `0.8` | Occupancy threshold that triggers automatic background folding (clamped ≥ `softThresholdTokens`). |
+| `softThresholdRatio` | `number` `(0, 1]` | `0.7` | Occupancy threshold below which `autobio_fold` / `/autobio fold` returns `noop` unless `force`, `tailTokens`/`--tail`, or material downstream shedding with sufficient unfolded raw Middle (`rawMiddleAutoFoldFloor`) applies. |
+| `autoThresholdRatio` | `number` `(0, 1]` | `0.8` | Occupancy threshold that triggers automatic background folding (clamped ≥ `softThresholdTokens`); also fires on local raw occupancy behind materially trimming bridges when unfolded Middle reaches `rawMiddleAutoFoldFloor`. |
 | `hardThresholdRatio` | `number` `(0, 1]` | `0.9` | Emergency mid-loop staged fold activation (unsigned `openai-completions` loops only) and Tail-only `unfit` warning threshold (clamped ≥ `autoThresholdTokens`). |
 | `targetRatio` | `number` `(0, 1]` | `0.55` | Target post-fold occupancy ratio (clamped ≤ `softThresholdTokens`). |
 | `maxInputTokensPerPass` | `number` (≥ 1) | `100000` | Maximum exact quoted-transcript tokens per L1 fold pass (`countTokensExact`, also bounded by the 90% full-request preflight). |
@@ -287,4 +287,4 @@ Options:
 | `--report <path>` | *(none)* | Write the JSON audit report to `<path>`. |
 | `--keep-tmp` | `false` | Keep the scratch directory after a passing run (failing runs always keep it). |
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the full internal architecture and `omp` 19.4.3 hook grounding.
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.4.5 target).

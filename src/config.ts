@@ -8,6 +8,7 @@ import type {
 	AutobioProfileConfig,
 	AutobioProfileEntry,
 	AutobioSessionConfigEntry,
+	ContextTokenSource,
 	EffectiveBudgets,
 	ResolvedAutobioConfig,
 	TransportSupport,
@@ -329,6 +330,53 @@ export function computeEffectiveBudgets(
 		hardThresholdTokens,
 		targetTokens,
 	};
+}
+
+/**
+ * Minimum fraction of `localCompiledTokens` that must be missing from the provider-anchored total
+ * (`localCompiledTokens - compiledTokens`) before the bridge raw-Middle escape hatch activates.
+ * Eliminates false triggers from normal tokenizer-vs-provider drift on non-bridge providers.
+ */
+export const RAW_SHEDDING_MIN_RATIO = 0.2;
+
+/**
+ * Minimum unfolded raw Middle tokens required before local raw occupancy alone triggers folding
+ * behind a downstream bridge that trims older tool-result bodies. Prevents per-turn thrashing when
+ * a large locked Head, Middle, or Tail pushes `localCompiledTokens` over threshold while unfolded
+ * Middle is still small.
+ */
+export function rawMiddleAutoFoldFloor(
+	budgets: EffectiveBudgets,
+	config: Pick<AutobioProfileConfig, "minSummaryTokens" | "maxInputTokensPerPass">,
+): number {
+	const halfHeadroom = Math.floor(Math.max(0, budgets.autoThresholdTokens - budgets.targetTokens) * 0.5);
+	return Math.max(config.minSummaryTokens * 2, Math.min(config.maxInputTokensPerPass, halfHeadroom));
+}
+
+/**
+ * Whether unfolded raw Middle turns have grown large enough behind a materially trimming downstream
+ * bridge to warrant folding based on local tokenizer occupancy while the provider-anchored estimate
+ * stays below `thresholdTokens`. Requires positive evidence of downstream shedding: the gap between
+ * local and provider-anchored totals must be at least `RAW_SHEDDING_MIN_RATIO` (20%) of local
+ * compiled tokens AND at least `rawMiddleAutoFoldFloor`.
+ */
+export function shouldFoldUnfoldedRaw(params: {
+	tokenSource: ContextTokenSource;
+	compiledTokens: number;
+	localCompiledTokens: number;
+	unfoldedMiddleTurnsCount: number;
+	unfoldedMiddleTokens: number;
+	budgets: EffectiveBudgets;
+	config: Pick<AutobioProfileConfig, "minSummaryTokens" | "maxInputTokensPerPass">;
+	thresholdTokens: number;
+}): boolean {
+	if (params.tokenSource !== "provider-anchored") return false;
+	if (params.unfoldedMiddleTurnsCount <= 0) return false;
+	if (params.localCompiledTokens < params.thresholdTokens) return false;
+	const floor = rawMiddleAutoFoldFloor(params.budgets, params.config);
+	if (params.unfoldedMiddleTokens < floor) return false;
+	const omittedTokens = params.localCompiledTokens - params.compiledTokens;
+	return omittedTokens >= floor && omittedTokens >= params.localCompiledTokens * RAW_SHEDDING_MIN_RATIO;
 }
 
 /**

@@ -143,6 +143,8 @@ export interface AutobioStats {
 	lastFoldAt: number;
 	lastFoldTokensBefore: number;
 	lastFoldTokensAfter: number;
+	/** Provider-anchored compiled context tokens immediately before the last fold (omitted when tokenizer-only). */
+	lastFoldWireTokensBefore?: number;
 }
 
 export interface AutobioStateV1 {
@@ -280,6 +282,7 @@ export interface FoldResult {
 	halvingSteps?: number;
 	tokensBefore?: number;
 	tokensAfter?: number;
+	wireTokensBefore?: number;
 }
 
 export type ContextTokenSource = "provider-anchored" | "tokenizer";
@@ -293,6 +296,7 @@ export interface StagedFoldSummary {
 	segmentIds: string[];
 	tokensBefore?: number;
 	tokensAfter?: number;
+	wireTokensBefore?: number;
 }
 
 export interface RuntimeStatusSnapshot {

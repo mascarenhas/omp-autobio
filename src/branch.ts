@@ -16,7 +16,7 @@ import {
 	buildSessionContext,
 	getReadableCompactionEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { AUTOBIO_NUDGE_CUSTOM_TYPE, AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "./env.ts";
+import { ARCHIVE_ANCHOR_ENTRY_TYPE, AUTOBIO_NUDGE_CUSTOM_TYPE, AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "./env.ts";
 
 type SessionEntry = Parameters<typeof buildSessionContext>[0][number];
 
@@ -29,15 +29,21 @@ export interface SnapshotBuildOptions {
 	maxFrameDataBytes?: number;
 	/** Retained user-prompt token budget (`compaction.v2RetainedMessageBudget`). */
 	retainedMessageTokenBudget?: number;
+	/** Explicit source active-region start entry ID (used when reconstructing rolled-over archives). */
+	activeStartEntryId?: string;
 }
 import type {
 	ActiveBranchSnapshot,
+	ArchiveAnchorRecord,
+	AutobioArchiveEntry,
+	AutobioArchiveSpan,
 	AutobioSessionConfigEntry,
 	AutobioStateV1,
 	BranchMessageRecord,
 	ContextTokenSource,
 	EffectiveBudgets,
 	FoldSegment,
+	InheritedCompactionSummary,
 	PartitionPlan,
 	TurnUnit,
 } from "./types.ts";
@@ -371,15 +377,117 @@ function isStringList(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(item => typeof item === "string");
 }
 
-function isWellFormedSegment(segment: unknown): segment is FoldSegment {
+function isPositiveInt(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+export function parseArchiveAnchorData(data: unknown): { skippedTurns: number; startTurn?: number; endTurn?: number } | undefined {
+	if (!isRecord(data) || data.version !== 1 || !isPositiveInt(data.skippedTurns)) return undefined;
+	if (data.startTurn !== undefined && !isPositiveInt(data.startTurn)) return undefined;
+	if (data.endTurn !== undefined && !isPositiveInt(data.endTurn)) return undefined;
+	if (data.startTurn !== undefined && data.endTurn !== undefined && data.endTurn < data.startTurn) return undefined;
+	return {
+		skippedTurns: data.skippedTurns,
+		...(data.startTurn !== undefined ? { startTurn: data.startTurn } : {}),
+		...(data.endTurn !== undefined ? { endTurn: data.endTurn } : {}),
+	};
+}
+
+export function isWellFormedArchiveSpan(span: unknown): span is AutobioArchiveSpan {
 	return (
-		isRecord(segment) &&
-		SEGMENT_STRING_FIELDS.every(field => typeof segment[field] === "string") &&
-		SEGMENT_NUMBER_FIELDS.every(field => isFiniteNumber(segment[field])) &&
-		isStringList(segment.toolsUsed) &&
-		(segment.servedModel === undefined || typeof segment.servedModel === "string") &&
-		(segment.childIds === undefined || isStringList(segment.childIds))
+		isRecord(span) &&
+		typeof span.startEntryId === "string" &&
+		span.startEntryId.length > 0 &&
+		typeof span.endEntryId === "string" &&
+		span.endEntryId.length > 0 &&
+		isPositiveInt(span.startTurn) &&
+		isPositiveInt(span.endTurn) &&
+		span.endTurn >= span.startTurn
 	);
+}
+
+export function isWellFormedArchiveEntry(entry: unknown): entry is AutobioArchiveEntry {
+	if (
+		!isRecord(entry) ||
+		typeof entry.sessionId !== "string" ||
+		entry.sessionId.length === 0 ||
+		typeof entry.sessionFile !== "string" ||
+		entry.sessionFile.length === 0 ||
+		typeof entry.leafEntryId !== "string" ||
+		entry.leafEntryId.length === 0 ||
+		(entry.activeStartEntryId !== undefined && (typeof entry.activeStartEntryId !== "string" || entry.activeStartEntryId.length === 0)) ||
+		!isFiniteNumber(entry.rolledAt) ||
+		!Array.isArray(entry.spans) ||
+		entry.spans.length === 0
+	) {
+		return false;
+	}
+	let prevEndTurn = 0;
+	for (const span of entry.spans) {
+		if (!isWellFormedArchiveSpan(span) || span.startTurn <= prevEndTurn) return false;
+		prevEndTurn = span.endTurn;
+	}
+	return true;
+}
+
+export function isWellFormedInheritedCompactionSummary(value: unknown): value is InheritedCompactionSummary {
+	return (
+		isRecord(value) &&
+		typeof value.summary === "string" &&
+		value.summary.length > 0 &&
+		isFiniteNumber(value.tokensBefore) &&
+		value.tokensBefore >= 0 &&
+		isFiniteNumber(value.timestamp) &&
+		(value.shortSummary === undefined || typeof value.shortSummary === "string") &&
+		(value.warning === undefined || typeof value.warning === "string") &&
+		(value.method === undefined || typeof value.method === "string") &&
+		(value.tokensAfter === undefined || isFiniteNumber(value.tokensAfter))
+	);
+}
+
+export function countArchivedTurns(archiveChain: readonly AutobioArchiveEntry[] | undefined): number {
+	if (!archiveChain?.length) return 0;
+	let total = 0;
+	for (const entry of archiveChain) {
+		for (const span of entry.spans) total += span.endTurn - span.startTurn + 1;
+	}
+	return total;
+}
+
+/** Live branch index where `segment` begins (`anchorEntryId` when archived, else `startEntryId`). */
+export function segmentBranchStart(segment: FoldSegment, entryIndexById: ReadonlyMap<string, number>): number {
+	const id = segment.archived ? segment.anchorEntryId : segment.startEntryId;
+	return id ? (entryIndexById.get(id) ?? -1) : -1;
+}
+
+/** Live branch index where `segment` ends (`anchorEntryId` when archived, else `endEntryId`). */
+export function segmentBranchEnd(segment: FoldSegment, entryIndexById: ReadonlyMap<string, number>): number {
+	const id = segment.archived ? segment.anchorEntryId : segment.endEntryId;
+	return id ? (entryIndexById.get(id) ?? -1) : -1;
+}
+
+function isWellFormedSegment(segment: unknown): segment is FoldSegment {
+	if (
+		!isRecord(segment) ||
+		!SEGMENT_STRING_FIELDS.every(field => typeof segment[field] === "string") ||
+		!SEGMENT_NUMBER_FIELDS.every(field => isFiniteNumber(segment[field])) ||
+		!isStringList(segment.toolsUsed) ||
+		(segment.servedModel !== undefined && typeof segment.servedModel !== "string") ||
+		(segment.childIds !== undefined && !isStringList(segment.childIds))
+	) {
+		return false;
+	}
+	if (segment.archived !== undefined && segment.archived !== true) return false;
+	if (segment.archived === true) {
+		if (typeof segment.anchorEntryId !== "string" || segment.anchorEntryId.length === 0) return false;
+		if (segment.archivedStartEntryId !== undefined) return false;
+	} else {
+		if (segment.anchorEntryId !== undefined) return false;
+		if (segment.archivedStartEntryId !== undefined && (typeof segment.archivedStartEntryId !== "string" || segment.archivedStartEntryId.length === 0)) {
+			return false;
+		}
+	}
+	return (segment.startTurn as number) <= (segment.endTurn as number);
 }
 
 /**
@@ -413,6 +521,12 @@ export function isValidAutobioState(
 	if (note !== undefined) {
 		if (!isRecord(note) || typeof note.text !== "string" || typeof note.afterEntryId !== "string") return false;
 		if (!isFiniteNumber(note.createdAt)) return false;
+	}
+	if (state.archiveChain !== undefined) {
+		if (!Array.isArray(state.archiveChain) || !state.archiveChain.every(isWellFormedArchiveEntry)) return false;
+	}
+	if (state.inheritedCompactionSummary !== undefined && !isWellFormedInheritedCompactionSummary(state.inheritedCompactionSummary)) {
+		return false;
 	}
 	if (!Array.isArray(state.segments) || !state.segments.every(isWellFormedSegment)) return false;
 
@@ -451,13 +565,29 @@ export function isValidAutobioState(
 		return false;
 	};
 
+	let prevArchivedEndTurn = 0;
+	let prevWasArchived = false;
 	for (const segment of state.segments) {
-		const start = entryIndexById.get(segment.startEntryId);
-		const end = entryIndexById.get(segment.endEntryId);
-		if (start === undefined || end === undefined || start <= previous || end < start) return false;
-		if (splitsTurn(start, true) || splitsTurn(end, false)) return false;
-		if (overlapsPinnedTurn(start, end)) return false;
-		previous = end;
+		if (segment.archived) {
+			if (segment.startTurn <= 0) return false;
+			const anchor = entryIndexById.get(segment.anchorEntryId!);
+			if (anchor === undefined) return false;
+			if (prevWasArchived ? anchor < previous : anchor <= previous) return false;
+			if (prevWasArchived && anchor === previous && segment.startTurn <= prevArchivedEndTurn) return false;
+			if (splitsTurn(anchor, true) || splitsTurn(anchor, false)) return false;
+			if (overlapsPinnedTurn(anchor, anchor)) return false;
+			previous = anchor;
+			prevWasArchived = true;
+			prevArchivedEndTurn = segment.endTurn;
+		} else {
+			const start = entryIndexById.get(segment.startEntryId);
+			const end = entryIndexById.get(segment.endEntryId);
+			if (start === undefined || end === undefined || start <= previous || end < start) return false;
+			if (splitsTurn(start, true) || splitsTurn(end, false)) return false;
+			if (overlapsPinnedTurn(start, end)) return false;
+			previous = end;
+			prevWasArchived = false;
+		}
 	}
 	return true;
 }
@@ -544,8 +674,13 @@ function findActiveStart(
  * every tool call in it has its result, so a `toolCall`/`toolResult` pair never straddles a boundary.
  * A call whose result is not on the branch at all (rewound away, aborted) holds nothing open.
  */
-function groupTurnUnits(records: readonly BranchMessageRecord[]): TurnUnit[] {
+function groupTurnUnits(
+	records: readonly BranchMessageRecord[],
+	archiveAnchors: readonly ArchiveAnchorRecord[] = [],
+): TurnUnit[] {
 	const turns: TurnUnit[] = [];
+	let nextTurnNumber = 1;
+	let anchorCursor = 0;
 	let current: BranchMessageRecord[] = [];
 	let hasReply = false;
 	const pendingToolCalls = new Set<string>();
@@ -573,7 +708,7 @@ function groupTurnUnits(records: readonly BranchMessageRecord[]): TurnUnit[] {
 			}
 		}
 		turns.push({
-			turn: turns.length + 1,
+			turn: nextTurnNumber++,
 			entryIds: current.map(record => record.entryId),
 			startEntryId: first.entryId,
 			endEntryId: last.entryId,
@@ -591,6 +726,11 @@ function groupTurnUnits(records: readonly BranchMessageRecord[]): TurnUnit[] {
 	};
 
 	for (const record of records) {
+		while (anchorCursor < archiveAnchors.length && archiveAnchors[anchorCursor]!.branchIndex < record.branchIndex) {
+			if (pendingToolCalls.size === 0) flush();
+			nextTurnNumber += archiveAnchors[anchorCursor]!.skippedTurns;
+			anchorCursor++;
+		}
 		const message = record.message as Record<string, unknown>;
 		if (isPinnedRecord(record)) {
 			// A pinned fold-barrier marker stands alone as its own 1-entry TurnUnit whenever no tool call
@@ -686,14 +826,31 @@ export function buildActiveBranchSnapshot(
 	model?: Model<Api>,
 	options?: SnapshotBuildOptions,
 ): ActiveBranchSnapshot {
-	const { activeStartIndex, boundaryReason, boundaryEntryId, compactionIndex, compactionEntry, resetIndex } =
-		findActiveStart(branch, model);
-	const compactionSummaryTokens = estimateCompactionSummaryTokens(branch, compactionEntry, model, options);
+	const detected = findActiveStart(branch, model);
+	const explicitStartIndex =
+		options?.activeStartEntryId !== undefined
+			? branch.findIndex(entry => entry.id === options.activeStartEntryId)
+			: -1;
+	const activeStartIndex = explicitStartIndex >= 0 ? explicitStartIndex : detected.activeStartIndex;
+	const { boundaryReason, boundaryEntryId, compactionIndex, compactionEntry, resetIndex } =
+		explicitStartIndex >= 0
+			? { boundaryReason: undefined, boundaryEntryId: undefined, compactionIndex: -1, compactionEntry: undefined, resetIndex: explicitStartIndex - 1 }
+			: detected;
+	let compactionSummaryTokens = estimateCompactionSummaryTokens(branch, compactionEntry, model, options);
 	const entryIndexById = new Map<string, number>();
 	const records: BranchMessageRecord[] = [];
+	const archiveAnchors: ArchiveAnchorRecord[] = [];
 	for (let i = activeStartIndex; i < branch.length; i++) {
 		const entry = branch[i]!;
 		entryIndexById.set(entry.id, i);
+		const rawEntry = entry as unknown as Record<string, unknown>;
+		if (rawEntry.type === "custom" && rawEntry.customType === ARCHIVE_ANCHOR_ENTRY_TYPE) {
+			const parsedAnchor = parseArchiveAnchorData(rawEntry.data);
+			if (parsedAnchor) {
+				archiveAnchors.push({ entryId: entry.id, branchIndex: i, ...parsedAnchor });
+			}
+			continue;
+		}
 		const replay = entryMessage(entry, branch[i + 1]);
 		if (!replay) continue;
 		const message = replay.message as Record<string, unknown>;
@@ -706,7 +863,7 @@ export function buildActiveBranchSnapshot(
 			plainText: extractPlainText(message),
 		});
 	}
-	const turns = groupTurnUnits(records);
+	const turns = groupTurnUnits(records, archiveAnchors);
 	const turnByEntryId = new Map<string, number>();
 	for (const turn of turns) {
 		for (const entryId of turn.entryIds) turnByEntryId.set(entryId, turn.turn);
@@ -724,6 +881,18 @@ export function buildActiveBranchSnapshot(
 			if (isValidSessionConfigEntry(entry.data)) sessionConfigEntry = entry.data;
 		}
 	}
+	const resolvedState = state ?? createEmptyAutobioState();
+	if (compactionSummaryTokens === 0 && compactionIndex < 0 && resolvedState.inheritedCompactionSummary) {
+		compactionSummaryTokens = estimateMessageTokens(
+			{
+				role: "compactionSummary",
+				summary: resolvedState.inheritedCompactionSummary.summary,
+				tokensBefore: resolvedState.inheritedCompactionSummary.tokensBefore,
+				timestamp: resolvedState.inheritedCompactionSummary.timestamp,
+			},
+			model,
+		);
+	}
 
 	return {
 		activeStartIndex,
@@ -736,8 +905,9 @@ export function buildActiveBranchSnapshot(
 		records,
 		turns,
 		turnByEntryId,
-		state: state ?? createEmptyAutobioState(),
+		state: resolvedState,
 		sessionConfigEntry,
+		...(archiveAnchors.length > 0 ? { archiveAnchors } : {}),
 	};
 }
 
@@ -756,7 +926,7 @@ export function partitionBranchForFold(
 	const { turns, entryIndexById } = snapshot;
 	const indexOf = (entryId: string) => entryIndexById.get(entryId) ?? -1;
 	const lastSegment = state.segments[state.segments.length - 1];
-	const foldedEndIndex = lastSegment ? indexOf(lastSegment.endEntryId) : -1;
+	const foldedEndIndex = lastSegment ? segmentBranchEnd(lastSegment, entryIndexById) : -1;
 	const lockedHeadEndIndex = state.headEndEntryId === null ? -1 : indexOf(state.headEndEntryId);
 	const coveredEndIndex = Math.max(foldedEndIndex, lockedHeadEndIndex);
 
@@ -800,11 +970,14 @@ export function partitionBranchForFold(
 	for (let i = headCount; i < turns.length && segCursor < state.segments.length; i++) {
 		const tStart = indexOf(turns[i]!.startEntryId);
 		const tEnd = indexOf(turns[i]!.endEntryId);
-		while (segCursor < state.segments.length && indexOf(state.segments[segCursor]!.endEntryId) < tStart) {
+		while (
+			segCursor < state.segments.length &&
+			(state.segments[segCursor]!.archived || segmentBranchEnd(state.segments[segCursor]!, entryIndexById) < tStart)
+		) {
 			segCursor++;
 		}
 		const seg = state.segments[segCursor];
-		if (!seg) break;
+		if (!seg || seg.archived) break;
 		const sStart = indexOf(seg.startEntryId);
 		const sEnd = indexOf(seg.endEntryId);
 		if (tStart >= sStart && tEnd <= sEnd) coveredBySegment.add(i);
@@ -824,7 +997,10 @@ export function partitionBranchForFold(
 	const tailTurns: TurnUnit[] = [];
 	const foldableStart = Math.max(firstFree, headCount);
 	for (let i = headCount; i < turns.length; i++) {
-		if (coveredBySegment.has(i)) continue;
+		if (coveredBySegment.has(i)) {
+			flushRun();
+			continue;
+		}
 		const turn = turns[i]!;
 		if (turn.pinned) {
 			flushRun();
@@ -835,8 +1011,14 @@ export function partitionBranchForFold(
 			flushRun();
 			tailTurns.push(turn);
 		} else if (i >= foldableStart) {
+			// Split Stage 1 runs across unrepresented global-turn gaps (e.g. a summaryless archive
+			// anchor left by `reset-state --drop-archived`) so one segment never spans missing turns.
+			if (activeRun.length > 0 && turn.turn !== activeRun[activeRun.length - 1]!.turn + 1) {
+				flushRun();
+			}
 			activeRun.push(turn);
 		} else {
+			flushRun();
 			retainedVerbatimTurns.push(turn);
 		}
 	}
@@ -882,7 +1064,7 @@ export function computeNonFoldableTokens(snapshot: ActiveBranchSnapshot, state: 
 	const indexOf = (entryId: string) => entryIndexById.get(entryId) ?? -1;
 	const lockedHeadEndIndex = state.headEndEntryId === null ? -1 : indexOf(state.headEndEntryId);
 	const lastSegment = state.segments[state.segments.length - 1];
-	const foldedEndIndex = lastSegment ? indexOf(lastSegment.endEntryId) : -1;
+	const foldedEndIndex = lastSegment ? segmentBranchEnd(lastSegment, entryIndexById) : -1;
 	let total = 0;
 	let segCursor = 0;
 	for (const turn of turns) {
@@ -894,11 +1076,14 @@ export function computeNonFoldableTokens(snapshot: ActiveBranchSnapshot, state: 
 			continue;
 		}
 		if (foldedEndIndex < 0 || tEnd > foldedEndIndex) continue;
-		while (segCursor < state.segments.length && indexOf(state.segments[segCursor]!.endEntryId) < tStart) {
+		while (
+			segCursor < state.segments.length &&
+			(state.segments[segCursor]!.archived || segmentBranchEnd(state.segments[segCursor]!, entryIndexById) < tStart)
+		) {
 			segCursor++;
 		}
 		const seg = state.segments[segCursor];
-		const covered = seg !== undefined && tStart >= indexOf(seg.startEntryId) && tEnd <= indexOf(seg.endEntryId);
+		const covered = seg !== undefined && !seg.archived && tStart >= indexOf(seg.startEntryId) && tEnd <= indexOf(seg.endEntryId);
 		if (!covered) total += turn.estimatedTokens;
 	}
 	return total;
@@ -1514,7 +1699,7 @@ export function measureCompiledContext(
 	const headEndIdx = indexOf(state.headEndEntryId);
 	const displayHeadEndIdx = indexOf(plan.headEndEntryId);
 	const lastSegment = state.segments[state.segments.length - 1];
-	const lastSegmentEndIdx = lastSegment ? indexOf(lastSegment.endEntryId) : -1;
+	const lastSegmentEndIdx = lastSegment ? segmentBranchEnd(lastSegment, entryIndexById) : -1;
 	const rewriteIdx = Math.max(
 		foldCommitIdx,
 		prefixCommitIdx,
@@ -1525,6 +1710,7 @@ export function measureCompiledContext(
 
 	const folded = new Set<number>();
 	for (const seg of state.segments) {
+		if (seg.archived) continue;
 		const lo = indexOf(seg.startEntryId);
 		const hi = indexOf(seg.endEntryId);
 		if (lo >= 0 && hi >= lo) for (let b = lo; b <= hi; b++) folded.add(b);
@@ -1753,12 +1939,20 @@ export function findSegmentForEntry(
 	segments: readonly FoldSegment[],
 	entryId: string,
 	entryIndexById: ReadonlyMap<string, number>,
+	turnByEntryId?: ReadonlyMap<string, number>,
 ): FoldSegment | undefined {
 	const index = entryIndexById.get(entryId);
-	if (index === undefined) return undefined;
-	return segments.find(segment => {
-		const start = entryIndexById.get(segment.startEntryId);
-		const end = entryIndexById.get(segment.endEntryId);
-		return start !== undefined && end !== undefined && start <= index && index <= end;
-	});
+	if (index !== undefined) {
+		const byIndex = segments.find(segment => {
+			const start = entryIndexById.get(segment.archivedStartEntryId ?? segment.startEntryId);
+			const end = entryIndexById.get(segment.endEntryId);
+			return start !== undefined && end !== undefined && start <= index && index <= end;
+		});
+		if (byIndex) return byIndex;
+	}
+	const turn = turnByEntryId?.get(entryId);
+	if (turn !== undefined) {
+		return segments.find(segment => segment.startTurn <= turn && turn <= segment.endTurn);
+	}
+	return undefined;
 }

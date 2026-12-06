@@ -1,11 +1,12 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const SUPPORTED_HOST: readonly string[] = ["19.4.5"];
+export const SUPPORTED_HOST: readonly string[] = ["19.4.6"];
 
 export const EXTENSION_NAME = "omp-autobio";
 export const STATE_ENTRY_TYPE = "omp-autobio:state";
 export const CONFIG_ENTRY_TYPE = "omp-autobio:config";
+export const ARCHIVE_ANCHOR_ENTRY_TYPE = "omp-autobio:archive-anchor";
 export const AUTOBIO_RESUME_CUSTOM_TYPE = "autobio-resume";
 export const AUTOBIO_NUDGE_CUSTOM_TYPE = "autobio-nudge";
 export const AUTOBIO_PIN_CUSTOM_TYPE = "autobio-pin";

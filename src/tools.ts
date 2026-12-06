@@ -2,6 +2,7 @@
 // admits them only while autobiographical context is active in the session.
 
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import { formatMissingArchivesWarning } from "./archive.ts";
 import { countTokensExact } from "./branch.ts";
 import { checkTransportSupport } from "./config.ts";
 import type { AutobioRuntime } from "./index.ts";
@@ -236,25 +237,53 @@ async function searchOp(
 	p: SearchParams,
 	signal: AbortSignal | undefined,
 ): Promise<ToolResult> {
-	const snapshot = runtime.snapshot(ctx);
+	const { snapshot, missingArchives } = await runtime.retrievalSnapshot(ctx, {
+		fromTurn: p.fromTurn,
+		toTurn: p.toTurn,
+	});
 	const { query, ...options } = p;
+	const warnPrefix = missingArchives.length > 0 ? `${formatMissingArchivesWarning(missingArchives)}\n\n` : "";
 	// Regular expressions run off the main thread with a hard deadline: a bad pattern cannot freeze the session.
 	const found = await searchBranchRecordsAsync(snapshot, snapshot.state, query, { ...options, signal });
-	if (found.error) return fail(found.error);
-	if (found.hits.length === 0) return ok(`No matches in ${snapshot.records.length} raw entries.`, { totalMatches: 0 }, true);
+	if (found.error) return fail(`${warnPrefix}${found.error}`);
+	if (found.hits.length === 0) {
+		return ok(
+			`${warnPrefix}No matches in ${snapshot.records.length} raw entries.`,
+			{ totalMatches: 0, ...(missingArchives.length > 0 ? { missingArchives } : {}) },
+			missingArchives.length === 0,
+		);
+	}
 	const lines = found.hits.map(
 		hit =>
 			`${hit.entryId} · turn ${hit.turn} · ${new Date(hit.timestamp).toISOString()} · ${hit.role}${hit.segmentId ? ` · ${hit.segmentId}` : " · verbatim"}${hit.matchCount > 1 ? ` · ${hit.matchCount} matches` : ""}\n  ${hit.snippet}`,
 	);
 	const more = found.truncated ? `\n(${found.totalMatches} matches in total; narrow the query or raise limit.)` : "";
-	return ok(`${lines.join("\n")}${more}`, { totalMatches: found.totalMatches, truncated: found.truncated, hits: found.hits });
+	return ok(`${warnPrefix}${lines.join("\n")}${more}`, {
+		totalMatches: found.totalMatches,
+		truncated: found.truncated,
+		hits: found.hits,
+		...(missingArchives.length > 0 ? { missingArchives } : {}),
+	});
 }
 
-function readOp(runtime: AutobioRuntime, ctx: ExtensionContext, p: ReadParams): ToolResult {
-	const page = readBranchPage(runtime.snapshot(ctx), p);
-	if (page.error) return fail(page.error);
+async function readOp(runtime: AutobioRuntime, ctx: ExtensionContext, p: ReadParams): Promise<ToolResult> {
+	const { snapshot, missingArchives } = await runtime.retrievalSnapshot(ctx, {
+		segmentId: p.segmentId,
+		fromTurn: p.fromTurn,
+		toTurn: p.toTurn,
+		fromEntryId: p.fromEntryId,
+		toEntryId: p.toEntryId,
+	});
+	const warnPrefix = missingArchives.length > 0 ? `${formatMissingArchivesWarning(missingArchives)}\n\n` : "";
+	const page = readBranchPage(snapshot, p);
+	if (page.error) return fail(`${warnPrefix}${page.error}`);
 	const footer = page.done ? "(end of selection)" : `(more: pass cursor "${page.nextCursor}" with the same selection)`;
-	return ok(`${page.text}\n\n${footer}`, { entries: page.entries, nextCursor: page.nextCursor, done: page.done });
+	return ok(`${warnPrefix}${page.text}\n\n${footer}`, {
+		entries: page.entries,
+		nextCursor: page.nextCursor,
+		done: page.done,
+		...(missingArchives.length > 0 ? { missingArchives } : {}),
+	});
 }
 
 async function scoutOp(
@@ -272,7 +301,13 @@ async function scoutOp(
 	);
 	if (!model) return fail("No usable scout model: neither scoutModel, @smol, nor the active model is available on a supported transport.");
 	const sessionId = ctx.sessionManager.getSessionId();
-	const report = await runParallelMemoryScouts(runtime.snapshot(ctx), {
+	const { snapshot, missingArchives } = await runtime.retrievalSnapshot(ctx, {
+		segmentId: p.segmentId,
+		fromTurn: p.fromTurn,
+		toTurn: p.toTurn,
+	});
+	const warnPrefix = missingArchives.length > 0 ? `${formatMissingArchivesWarning(missingArchives)}\n\n` : "";
+	const report = await runParallelMemoryScouts(snapshot, {
 		query: p.query,
 		model,
 		apiKey: ctx.modelRegistry.resolver(model, sessionId),
@@ -286,7 +321,10 @@ async function scoutOp(
 		completeFn: runtime.deps.complete,
 	});
 	if (report.status === "blocked" || report.status === "error") {
-		return fail(`Scouts ${report.status}: ${report.reason ?? "no reason given"}`, { report });
+		return fail(`${warnPrefix}Scouts ${report.status}: ${report.reason ?? "no reason given"}`, {
+			report,
+			...(missingArchives.length > 0 ? { missingArchives } : {}),
+		});
 	}
 	const findings = report.findings.map(
 		f =>
@@ -294,7 +332,11 @@ async function scoutOp(
 	);
 	const coverage = `${report.scoutsRun - report.scoutsFailed}/${report.scoutsRun} scouts succeeded on ${report.modelKey}; scanned ${report.coverage.recordsScanned}/${report.coverage.recordsTotal} entries${report.coverage.truncatedEntries ? ` (${report.coverage.truncatedEntries} truncated)` : ""}; ${report.droppedUnverified} unverifiable finding(s) dropped.`;
 	const partial = report.status === "partial" ? `\nPARTIAL COVERAGE: ${report.reason ?? "some slices failed"}. Rerun on the missing turns or use autobio_search.` : "";
-	return ok(`${findings.length ? findings.join("\n") : "No findings."}\n\n${coverage}${partial}`, { report }, findings.length === 0 && !partial);
+	return ok(
+		`${warnPrefix}${findings.length ? findings.join("\n") : "No findings."}\n\n${coverage}${partial}`,
+		{ report, ...(missingArchives.length > 0 ? { missingArchives } : {}) },
+		findings.length === 0 && !partial && missingArchives.length === 0,
+	);
 }
 
 async function foldOp(

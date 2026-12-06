@@ -1,6 +1,6 @@
 # `omp-autobio`
 
-Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.4.5`).
+Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.4.6`).
 
 Instead of clearing sessions or replacing history with a third-person compaction summary, `omp-autobio` keeps one continuous, lossless JSONL trajectory and compiles each model request into three regions: a slow-changing **Foundation Head**, a first-person **Autobiographical Middle** written by the active model itself, and a verbatim **Tail**.
 
@@ -41,7 +41,7 @@ Compiled request view (ephemeral, rebuilt in the `context` hook)
 
 ## Installation and enabling
 
-Requires [`omp` `19.4.5`](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.5) and Bun.
+Requires [`omp` `19.4.6`](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.6) and Bun.
 Run directly from a local checkout:
 
 ```bash
@@ -147,7 +147,7 @@ All 6 tools register with `loadMode: "essential"` and `defaultInactive: true`. T
 
 ### Operator commands (`/autobio`)
 
-In TUI and Tern modes, multi-line reports (`/autobio status`, `/autobio profile`, `/autobio inspect`, `/autobio config`, `/autobio fold`, and `/autobio start` listing profiles) render as persistent conversation cards (`excludeFromContext: true`, never sent to the model and never starting a turn), while short status confirmations and errors use notifications. In print mode info writes to `stdout` and warnings/errors to `stderr` (JSON/RPC modes write to `stderr`).
+In TUI and Tern modes, multi-line reports (`/autobio status`, `/autobio profile`, `/autobio inspect`, `/autobio config`, `/autobio fold`, `/autobio roll`, and `/autobio start` listing profiles) render as persistent conversation cards (`excludeFromContext: true`, never sent to the model and never starting a turn), while short status confirmations and errors use notifications. In print mode info writes to `stdout` and warnings/errors to `stderr` (JSON/RPC modes write to `stderr`).
 
 | Command | Effect |
 |---|---|
@@ -158,10 +158,11 @@ In TUI and Tern modes, multi-line reports (`/autobio status`, `/autobio profile`
 | `/autobio detach` | Unbind the current profile (dropped from the Foundation Head on the next prompt). |
 | `/autobio profile` | Display the bound profile's metadata, `contentHash`, token estimate, and body. |
 | `/autobio fold [--force] [--tail <tokens>]` | Trigger a fold immediately (`--force` bypasses `softThresholdTokens`; `--tail <tokens>` sets a one-shot Tail target in `[0, tailTargetTokens]`, keeps ≥ 1 turn unit, and also bypasses `softThresholdTokens`). |
+| `/autobio roll [--fold] [--force] [--tail <tokens>]` | Archive folded history into the existing immutable `.jsonl` file and switch to a lean successor session (`parentSession` linked) carrying the bound config, compiled memory segments, `archiveChain`, and verbatim Tail (plus any locked Head turns and pinned fold barriers) so resume and view switching stay fast while `autobio_search`, `autobio_read`, `autobio_scout`, and `autobio_timeline` continue spanning the full archive chain. `--fold` (or `--tail <tokens>`) runs a fold first; `--force` rolls even without new live segments. |
 | `/autobio enable` / `/autobio disable` | Enable or disable autobiographical context for this session (`disable` restores suppressed host settings and leaves segments on the branch; prompts sent while inactive clear `lastSystemPromptDigest` so re-enabling fences those replies behind a prefix change). |
 | `/autobio inspect [id]` | List all active memory segments, or render one segment in full with provenance. |
 | `/autobio config` | Print the resolved effective configuration JSON, layer sources, matched profile, and any config warnings. |
-| `/autobio reset-state` | Drop all memory segments from the active view (`segments: []`, bumping `prefixGeneration`); raw history and profile binding are untouched. |
+| `/autobio reset-state [--drop-archived]` | Drop live memory segments from the active view (bumping `prefixGeneration`); archived segments from prior rolled-over sessions are kept unless `--drop-archived` is passed, and raw history / `archiveChain` / profile binding are untouched. |
 
 ### Configuration
 
@@ -288,4 +289,4 @@ Options:
 | `--report <path>` | *(none)* | Write the JSON audit report to `<path>`. |
 | `--keep-tmp` | `false` | Keep the scratch directory after a passing run (failing runs always keep it). |
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.4.5 target).
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.4.6 target).

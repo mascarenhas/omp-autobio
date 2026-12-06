@@ -74,7 +74,7 @@ never merges across a pin. `autobio_timeline` lists any active pinned markers
 separately from folded segments and the Tail.
 
 ## Tools
-Search, read, timeline, scout, and fold act on this session's history only.
+Search, read, timeline, scout, and fold act on this session's history (including any prior rolled-over session files in `archiveChain` created by `/autobio roll`).
 The profile is a file: a write changes it for every session bound to it, from
 each session's next prompt. Search, read, timeline, and profile cost nothing;
 scout and fold call a model.
@@ -187,10 +187,11 @@ be acted on.
 | `/autobio attach <name\|path>` / `/autobio detach` | Bind an existing profile to this session (and turn autobiographical context on), or unbind it |
 | `/autobio profile` | Show the bound profile |
 | `/autobio fold [--force] [--tail <tokens>]` | Fold now; `--tail` sets the verbatim Tail size for this fold only |
+| `/autobio roll [--fold] [--force] [--tail <tokens>]` | Archive folded history into the existing session file and switch to a lean new session while keeping memories, verbatim Tail, and searchable archive chain |
 | `/autobio enable` / `/autobio disable` | Turn autobiographical context on or off for this session |
 | `/autobio inspect [id]` | List memory segments, or show one in full |
 | `/autobio config` | Effective configuration and where each value came from |
-| `/autobio reset-state` | Drop all memory segments from the active view; raw history is untouched |
+| `/autobio reset-state [--drop-archived]` | Drop live memory segments from the active view; archived segments stay unless `--drop-archived` is passed, and raw history is untouched |
 
 ### When you receive a migration prompt
 

@@ -8,7 +8,7 @@ import {
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { estimateMemorySegmentTokens } from "./align.ts";
-import { countTokensExact, isValidAutobioState, partitionBranchForFold } from "./branch.ts";
+import { countTokensExact, isValidAutobioState, partitionBranchForFold, segmentBranchEnd, segmentBranchStart } from "./branch.ts";
 import { checkTransportSupport, formatModelKey, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
 import {
 	buildHalvingFoldRequest,
@@ -122,7 +122,13 @@ function sameFoldRevision(a: AutobioStateV1, b: AutobioStateV1): boolean {
 	for (let i = 0; i < a.segments.length; i++) {
 		const left = a.segments[i]!;
 		const right = b.segments[i]!;
-		if (left.id !== right.id || left.startEntryId !== right.startEntryId || left.endEntryId !== right.endEntryId) {
+		if (
+			left.id !== right.id ||
+			left.startEntryId !== right.startEntryId ||
+			left.endEntryId !== right.endEntryId ||
+			left.archived !== right.archived ||
+			left.anchorEntryId !== right.anchorEntryId
+		) {
 			return false;
 		}
 	}
@@ -399,10 +405,13 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		const runs: Array<{ offset: number; segs: FoldSegment[] }> = [];
 		let start = 0;
 		for (let i = 1; i < segs.length; i++) {
-			const prevEnd = indexOfEntry(segs[i - 1]!.endEntryId);
-			const currStart = indexOfEntry(segs[i]!.startEntryId);
+			const prev = segs[i - 1]!;
+			const curr = segs[i]!;
+			const prevEnd = segmentBranchEnd(prev, base.entryIndexById);
+			const currStart = segmentBranchStart(curr, base.entryIndexById);
 			const crossesTurn = turnIndices.some(t => t > prevEnd && t < currStart);
-			if (crossesTurn) {
+			const crossesTurnGap = curr.startTurn !== prev.endTurn + 1;
+			if (crossesTurn || crossesTurnGap) {
 				runs.push({ offset: start, segs: segs.slice(start, i) });
 				start = i;
 			}
@@ -420,8 +429,10 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	let halvingSteps = 0;
 	let halvingAttempts = 0;
 	const exhaustedRunStarts = new Set<string>();
+	const runIdentityKey = (seg: FoldSegment): string =>
+		`${seg.archived ? seg.anchorEntryId : seg.startEntryId}:${seg.startTurn}`;
 	const runIsExhausted = (segs: readonly FoldSegment[]): boolean =>
-		exhaustedRunStarts.has(segs[0]!.startEntryId) ||
+		exhaustedRunStarts.has(runIdentityKey(segs[0]!)) ||
 		(segs.length === 1 && denseSingleSegments?.has(denseSingleSegmentKey(segs[0]!, modelKey)) === true);
 	const runCanAttemptHalving = (segs: readonly FoldSegment[]): boolean => {
 		if (segs.length === 0 || runIsExhausted(segs)) return false;
@@ -442,7 +453,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		const chosen = runs.find(run => !runIsExhausted(run.segs));
 		if (!chosen) break;
 		const runSegs = chosen.segs;
-		const runKey = runSegs[0]!.startEntryId;
+		const runKey = runIdentityKey(runSegs[0]!);
 		const runTokens = runSegs.reduce((sum, segment) => sum + segmentCost(segment), 0);
 		const minCount = Math.min(2, runSegs.length);
 		let count = 0;
@@ -451,7 +462,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			selectedTokens += segmentCost(runSegs[count]!);
 			count++;
 		}
-		const priorPinnedTurns = pinnedBeforeIndex(indexOfEntry(runSegs[0]!.startEntryId));
+		const priorPinnedTurns = pinnedBeforeIndex(segmentBranchStart(runSegs[0]!, base.entryIndexById));
 		let fit: { request: FoldRequest; maxTokens: number; nextLevel: number } | undefined;
 		let atFloor = false;
 		for (;;) {
@@ -508,11 +519,20 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		const last = merging.at(-1)!;
 		let rawTokens = 0;
 		for (const segment of merging) rawTokens += segment.rawTokens;
+		const allArchived = merging.every(segment => segment.archived === true);
+		const firstLive = allArchived ? undefined : merging.find(segment => !segment.archived);
+		const lastLive = allArchived ? undefined : merging.findLast(segment => !segment.archived);
+		const earliestRawStartId = first.archivedStartEntryId ?? first.startEntryId;
 		const merged: FoldSegment = {
 			id: `L${fit.nextLevel}-${String(nextSeq).padStart(3, "0")}`,
 			level: fit.nextLevel,
-			startEntryId: first.startEntryId,
-			endEntryId: last.endEntryId,
+			startEntryId: allArchived ? earliestRawStartId : firstLive!.startEntryId,
+			endEntryId: allArchived ? last.endEntryId : lastLive!.endEntryId,
+			...(allArchived
+				? { archived: true as const, anchorEntryId: first.anchorEntryId! }
+				: earliestRawStartId !== firstLive!.startEntryId
+					? { archivedStartEntryId: earliestRawStartId }
+					: {}),
 			startTurn: first.startTurn,
 			endTurn: last.endTurn,
 			startTimestamp: first.startTimestamp,
@@ -582,11 +602,19 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	if (!sameFoldRevision(liveState, baseState)) return stale("autobio state changed while folding");
 	const leafEntryId = live.leafEntryId;
 	if (leafEntryId === null) return stale("live branch is empty");
-	const lastCoveredEntryId = segments.at(-1)!.endEntryId;
-	for (let i = 0; i < base.records.length; i++) {
-		const entryId = base.records[i]!.entryId;
-		if (live.records[i]?.entryId !== entryId) return stale("covered history changed while folding");
-		if (entryId === lastCoveredEntryId) break;
+	for (const segment of segments) {
+		if (segment.archived && live.entryIndexById.get(segment.anchorEntryId!) !== base.entryIndexById.get(segment.anchorEntryId!)) {
+			return stale("archive anchor moved while folding");
+		}
+	}
+	const lastLiveSegment = segments.findLast(segment => !segment.archived);
+	if (lastLiveSegment) {
+		const lastCoveredEntryId = lastLiveSegment.endEntryId;
+		for (let i = 0; i < base.records.length; i++) {
+			const entryId = base.records[i]!.entryId;
+			if (live.records[i]?.entryId !== entryId) return stale("covered history changed while folding");
+			if (entryId === lastCoveredEntryId) break;
+		}
 	}
 	const createdAt = now();
 	const note = deps.note?.trim();

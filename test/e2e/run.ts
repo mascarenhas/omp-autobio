@@ -658,7 +658,89 @@ const pinsReadOnlyMerge: Scenario = {
 	},
 };
 
-const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge];
+const rollover: Scenario = {
+	id: "rollover",
+	title: "/autobio roll trims folded history into a lean parentSession-linked successor while keeping memories & archive retrieval intact",
+	async run(c, k) {
+		const profilePath = join(c.agent, "agents", "vega.md");
+		writeProfile(profilePath, "vega", "I am Vega. PROFILE-ROLL-HEAD.");
+		writeWorkspaceConfig(c, {
+			enabled: true,
+			agentProfile: "vega",
+			budgetTokens: 9_600,
+			tailTokens: 900,
+			softThresholdRatio: 0.56,
+			autoThresholdRatio: 0.9,
+			targetRatio: 0.46,
+			minSummaryTokens: 100,
+			maxSummaryTokens: 400,
+		});
+		c.mock.setScript({
+			rules: [
+				{ when: isFold, reply: foldReply },
+				{
+					when: r => r.last.includes("check rolled-over history") && r.last.startsWith("user:"),
+					times: 1,
+					reply: {
+						tools: [
+							tool("autobio_timeline", {}),
+							tool("autobio_search", { query: "NEEDLE-T1" }),
+							tool("autobio_read", { segmentId: "L1-001" }),
+						],
+					},
+				},
+			],
+			default: { text: "Acknowledged." },
+		});
+
+		for (let t = 1; t <= 4; t++) {
+			const r = await runOmp(c, turnPrompt(t), { args: MINIMAL_ARGS });
+			k.eq(r.code, 0, `turn ${t} exit code`);
+		}
+		const rFold = await runOmp(c, "/autobio fold --force", { args: MINIMAL_ARGS });
+		k.eq(rFold.code, 0, "fold exit code");
+		const beforeFiles = sessionFiles(c);
+		k.eq(beforeFiles.length, 1, "one session file before /autobio roll");
+		const s1File = beforeFiles[0]!;
+		const s1BeforeRaw = readFileSync(s1File, "utf8");
+		const s1EntryCount = readSession(s1File).entries.length;
+
+		const rRoll = await runOmp(c, "/autobio roll", { args: MINIMAL_ARGS });
+		k.eq(rRoll.code, 0, `/autobio roll exit code (stderr: ${rRoll.stderr.slice(0, 200)})`);
+		k.ok(rRoll.stdout.includes("Rolled over to lean session"), `/autobio roll stdout: ${rRoll.stdout.slice(0, 240)}`);
+
+		const afterFiles = sessionFiles(c);
+		k.eq(afterFiles.length, 2, "two session files after /autobio roll");
+		const s2File = afterFiles.find(f => f !== s1File)!;
+		k.ok(readFileSync(s1File, "utf8").startsWith(s1BeforeRaw), "archived S1 file preserves all prior bytes intact");
+
+		const s2 = readSession(s2File);
+		const s2Header = s2.entries.find(e => e.type === "session") as Record<string, unknown> | undefined;
+		k.eq(s2Header?.parentSession, s1File, "S2 header.parentSession links directly to archived S1 file");
+		k.ok(s2.entries.length < s1EntryCount, `S2 has fewer entries (${s2.entries.length}) than S1 (${s1EntryCount})`);
+		const s2State = states(s2.entries).at(-1);
+		k.ok(s2State?.segments.length && s2State.segments.every(s => s.archived === true), "S2 segments marked archived");
+		k.eq(s2State?.archiveChain?.length, 1, "S2 archiveChain has 1 archived file");
+		k.eq(s2State?.archiveChain?.[0]?.sessionFile, s1File, "S2 archiveChain points to S1");
+
+		// Resume the new rolled-over session (`--continue` picks newest S2), check compiled view + archive retrieval tools!
+		const rLookup = await runOmp(c, "check rolled-over history", { args: MINIMAL_ARGS });
+		k.eq(rLookup.code, 0, "post-rollover lookup exit code");
+		k.ok(rLookup.main[0]?.system.includes("PROFILE-ROLL-HEAD"), "S2 keeps bound profile in Foundation Head");
+		k.ok(rLookup.main[0]?.transcript.includes(`${MEMORY_MARKER}L1-001`), "S2 emits archived L1-001 memory block on wire");
+		k.ok(rLookup.main[0]?.transcript.includes("NEEDLE-T4"), "S2 preserves verbatim Tail turn 4 on wire");
+		const toolResultsText = rLookup.main[1]?.transcript ?? "";
+		k.ok(toolResultsText.includes("Archive chain:"), "autobio_timeline reports archive chain on compiled omp");
+		k.ok(toolResultsText.includes("turn 1") && toolResultsText.includes("NEEDLE-T1"), "autobio_search recovers Turn 1 needle from archived S1");
+		k.ok(toolResultsText.includes("Turn 1."), "autobio_read reads archived L1-001 verbatim from S1");
+
+		const rStatus = await runOmp(c, "/autobio status", { args: MINIMAL_ARGS });
+		k.eq(rStatus.code, 0, "post-rollover /autobio status exit code");
+		k.ok(rStatus.stdout.includes("archives: 1 rolled-over session(s)"), `/autobio status archives line: ${rStatus.stdout.slice(0, 400)}`);
+	},
+};
+
+const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge, rollover];
 async function runScenario(scenario: Scenario, keep: boolean): Promise<{ ok: boolean; ms: number; failures: string[] }> {
 	const T = mkdtempSync(join(tmpdir(), `omp-autobio-e2e-${scenario.id}-`));
 	const c: Ctx = {

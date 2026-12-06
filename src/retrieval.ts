@@ -1,5 +1,5 @@
 import { type ApiKey, type AssistantMessage, completeSimple, type Model } from "@oh-my-pi/pi-ai";
-import { estimateMemorySegmentTokens, findSegmentForEntry, partitionBranchForFold } from "./branch.ts";
+import { countArchivedTurns, estimateMemorySegmentTokens, findSegmentForEntry, partitionBranchForFold } from "./branch.ts";
 import { checkTransportSupport, formatModelKey, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
 import type { CompleteFn } from "./fold.ts";
 import {
@@ -71,8 +71,21 @@ function resolveRecordRange(
 	if (range.segmentId !== undefined) {
 		const segment = snapshot.state.segments.find(candidate => candidate.id === range.segmentId);
 		if (!segment) return { error: `unknown segment "${range.segmentId}"` };
-		const error = narrow(`segment ${segment.id}`, segment.startEntryId, segment.endEntryId);
-		if (error) return { error };
+		const rawStartId = segment.archivedStartEntryId ?? segment.startEntryId;
+		const rawEndId = segment.endEntryId;
+		if (entryIndexById.has(rawStartId) && entryIndexById.has(rawEndId)) {
+			const error = narrow(`segment ${segment.id}`, rawStartId, rawEndId);
+			if (error) return { error };
+		} else {
+			// Partial archive fallback: narrow by global turn span if one endpoint sits in an unavailable archive.
+			const segFromTurn = snapshot.turns.find(turn => turn.turn >= segment.startTurn && turn.turn <= segment.endTurn);
+			const segToTurn = snapshot.turns.findLast(turn => turn.turn >= segment.startTurn && turn.turn <= segment.endTurn);
+			if (!segFromTurn || !segToTurn) {
+				return { error: `segment ${segment.id} (turns ${segment.startTurn}–${segment.endTurn}): archived raw entries are unavailable` };
+			}
+			const error = narrow(`segment ${segment.id}`, segFromTurn.startEntryId, segToTurn.endEntryId);
+			if (error) return { error };
+		}
 	}
 	const entryError = narrow("range", range.fromEntryId, range.toEntryId);
 	if (entryError) return { error: entryError };
@@ -144,7 +157,7 @@ function describeSegment(segment: FoldSegment, model?: Model): string {
 		`turns ${segment.startTurn}–${segment.endTurn}`,
 		`${isoSeconds(segment.startTimestamp).slice(0, 10)}..${isoSeconds(segment.endTimestamp).slice(0, 10)}`,
 		`${tok} tok (raw ~${segment.rawTokens})`,
-		`entries ${segment.startEntryId}..${segment.endEntryId}`,
+		`entries ${segment.archivedStartEntryId ?? segment.startEntryId}..${segment.endEntryId}${segment.archived ? " (archived)" : ""}`,
 	];
 	if (segment.toolsUsed.length > 0) parts.push(`tools: ${segment.toolsUsed.join(", ")}`);
 	if (segment.childIds?.length) parts.push(`merged from ${segment.childIds.join(", ")}`);
@@ -156,11 +169,25 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 	const { budgets, status, model } = options;
 	const { state, turns, records } = snapshot;
 	const lines: string[] = ["# Autobio timeline"];
-	let region = `Active region: ${records.length} entries in ${turns.length} turns`;
+	const archivedTurns = countArchivedTurns(state.archiveChain);
+	const archivedNote =
+		archivedTurns > 0 && state.archiveChain
+			? ` (+ ${archivedTurns} archived turns across ${state.archiveChain.length} rolled-over session(s))`
+			: "";
+	let region = `Active region: ${records.length} live entries in ${turns.length} live turns${archivedNote}`;
 	if (snapshot.boundaryReason) {
 		region += ` (starts after ${snapshot.boundaryReason}${snapshot.boundaryEntryId ? ` ${snapshot.boundaryEntryId}` : ""})`;
 	}
 	lines.push(region);
+	if (state.archiveChain && state.archiveChain.length > 0) {
+		const chainItems = state.archiveChain.map(a => {
+			const first = a.spans[0]!.startTurn;
+			const last = a.spans[a.spans.length - 1]!.endTurn;
+			const spanLabel = first === last ? `turn ${first}` : `turns ${first}–${last}`;
+			return `${a.sessionId} (${spanLabel})`;
+		});
+		lines.push(`Archive chain: ${chainItems.join(" → ")}`);
+	}
 	if (budgets) {
 		lines.push(
 			`Budget: window ${budgets.windowTokens} · effective ${budgets.effectiveBudget} · fixed overhead ${budgets.fixedOverheadTokens} · ` +
@@ -565,7 +592,7 @@ function buildSearchResult(
 		const context = Math.floor(Math.max(0, snippetChars - matchLength) / 2);
 		const start = Math.max(0, matchOffset - context);
 		const end = Math.min(text.length, matchOffset + Math.min(matchLength, snippetChars) + context);
-		const segment = findSegmentForEntry(segments, record.entryId, snapshot.entryIndexById);
+		const segment = findSegmentForEntry(segments, record.entryId, snapshot.entryIndexById, snapshot.turnByEntryId);
 		hits.push({
 			entryId: record.entryId,
 			turn: snapshot.turnByEntryId.get(record.entryId) ?? 0,

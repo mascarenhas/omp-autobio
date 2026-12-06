@@ -5,13 +5,14 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { formatWidgetLine } from "../../src/commands.ts";
 import { AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, EXTENSION_NAME, STATE_ENTRY_TYPE, SUMMARIZE_RANGE_EVENT } from "../../src/env.ts";
@@ -79,6 +80,8 @@ function createStore(): SessionStore {
 class FakeSessionManager {
 	readonly store: SessionStore;
 	sessionId = "";
+	filePathOverride: string | undefined;
+	headerOverride: Record<string, unknown> | undefined;
 
 	constructor(store: SessionStore, sessionId?: string) {
 		this.store = store;
@@ -94,6 +97,8 @@ class FakeSessionManager {
 	startNew(): void {
 		this.sessionId = `session-${++this.store.nextSession}`;
 		this.store.sessions.set(this.sessionId, { entries: new Map(), leafId: null, name: undefined, onDisk: false });
+		this.filePathOverride = undefined;
+		this.headerOverride = undefined;
 	}
 
 	tick(): number {
@@ -143,7 +148,60 @@ class FakeSessionManager {
 	}
 
 	getSessionFile(): string {
-		return `/sessions/${this.sessionId}.jsonl`;
+		return this.filePathOverride ?? `/sessions/${this.sessionId}.jsonl`;
+	}
+
+	getHeader(): Record<string, unknown> | undefined {
+		return this.headerOverride;
+	}
+
+	getSessionName(): string | undefined {
+		return this.data.name;
+	}
+
+	/** Loads a real serialized session JSONL file into this FakeSessionManager (mirroring `ctx.switchSession`). */
+	async loadFromFile(filePath: string): Promise<void> {
+		const loaded = await loadSessionFile(filePath, undefined, { throwIfMissing: true });
+		const header = loaded.entries.find(e => e.type === "session") as Record<string, unknown> | undefined;
+		const id = typeof header?.id === "string" ? header.id : `session-${++this.store.nextSession}`;
+		const entries = new Map<string, Entry>();
+		let leafId: string | null = null;
+		for (const raw of loaded.entries) {
+			if ((raw.type as string) === "session" || (raw.type as string) === "title") continue;
+			const entry = raw as unknown as Entry;
+			entries.set(entry.id, entry);
+			leafId = entry.id;
+		}
+		this.sessionId = id;
+		this.filePathOverride = filePath;
+		this.headerOverride = header;
+		this.store.sessions.set(id, {
+			entries,
+			leafId,
+			name: typeof header?.title === "string" ? header.title : undefined,
+			onDisk: true,
+		});
+	}
+
+	/** Persists the current in-memory branch to a real `.jsonl` file on disk so `/autobio roll` can archive it. */
+	persistToDisk(filePath: string, cwd: string): void {
+		const header = {
+			type: "session",
+			version: 3,
+			id: this.sessionId,
+			timestamp: new Date(this.store.clock).toISOString(),
+			cwd,
+			...(this.data.name ? { title: this.data.name } : {}),
+		};
+		const lines = [JSON.stringify(header), ...this.getBranch().map(e => JSON.stringify(e))];
+		writeFileSync(filePath, `${lines.join("\n")}\n`, "utf8");
+		this.filePathOverride = filePath;
+		this.headerOverride = header;
+		this.data.onDisk = true;
+	}
+	flushHook: (() => void) | undefined;
+	async flush(): Promise<void> {
+		this.flushHook?.();
 	}
 
 	getLeafId(): string | null {
@@ -266,6 +324,7 @@ class FakeHost {
 	pendingMessages = false;
 	idle = true;
 	newSessionMode: "ok" | "cancel" | "skip-setup" = "ok";
+	switchSessionMode: "ok" | "cancel" | "noop" | "throw-before-commit" | "throw-after-commit" = "ok";
 	newSessionCalls = 0;
 	/** While set, fold completions wait on it (a slow provider). */
 	foldGate: Promise<void> | undefined;
@@ -432,6 +491,18 @@ class FakeHost {
 				await host.emit("session_switch", { reason: "new", previousSessionFile });
 				if (host.newSessionMode === "ok") await options?.setup?.(host.sm);
 				host.widgets.clear();
+				return { cancelled: false };
+			},
+			switchSession: async (targetPath: string) => {
+				if (host.switchSessionMode === "cancel") return { cancelled: true };
+				if (host.switchSessionMode === "throw-before-commit") throw new Error("disk error before switch");
+				const previousSessionFile = host.sm.getSessionFile();
+				if (host.switchSessionMode === "ok" || host.switchSessionMode === "throw-after-commit") {
+					await host.sm.loadFromFile(targetPath);
+					await host.emit("session_switch", { reason: "resume", previousSessionFile });
+					host.widgets.clear();
+					if (host.switchSessionMode === "throw-after-commit") throw new Error("UI transcript reload boom");
+				}
 				return { cancelled: false };
 			},
 		} as unknown as ExtensionCommandContext;
@@ -3960,5 +4031,138 @@ describe("v0.2.3: pauseNudgeMode for orchestrated subagents and TUI control", ()
 		expect(h.sentMessages.filter(m => m.customType === "autobio-nudge")).toHaveLength(0);
 		expect(h.sentMessages.filter(m => m.customType === "autobio-resume")).toHaveLength(0);
 		expect(h.segments().map(s => s.id)).toEqual(["L1-001"]);
+	});
+});
+
+describe("v0.3.0: /autobio roll and archiveChain lifecycle", () => {
+	test("/autobio roll guards non-main, disabled, busy, empty-without-force, and cleans up on cancelled switchSession", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 6_000, tailTokens: 400 });
+		const sub = await host(ws, { model: PERSONA, kind: "sub", hasUI: true });
+		await sub.command("roll");
+		expect(sub.notices.at(-1)?.message).toContain("only run in the main session");
+
+		const disabledWs = workspace({ enabled: false });
+		const disabled = await host(disabledWs, { model: PERSONA, kind: "main", hasUI: true });
+		await disabled.command("roll");
+		expect(disabled.notices.at(-1)?.message).toContain("disabled in this session");
+
+		const h = await host(ws, { model: PERSONA, kind: "main", hasUI: true });
+		const s1File = join(ws.cwd, "s1.jsonl");
+		h.sm.persistToDisk(s1File, ws.cwd);
+		h.idle = false;
+		await h.command("roll");
+		expect(h.notices.at(-1)?.message).toContain("Wait for the current turn");
+		h.idle = true;
+
+		// No folded live segments yet -> refuses without --fold or --force.
+		await h.prompt("hello before fold", [{ text: "hi" }]);
+		h.sm.persistToDisk(s1File, ws.cwd);
+		await h.command("roll");
+		expect(h.notices.at(-1)?.message).toContain("Nothing to trim yet");
+
+		// Fold turns, then cancel switchSession -> must remove temp rolled-over file and leave session untouched.
+		for (let t = 2; t <= 6; t++) await h.prompt(turnText(t), [{ text: `reply ${t}` }]);
+		await h.command("fold --force");
+		expect(h.segments().length).toBeGreaterThanOrEqual(1);
+		h.sm.persistToDisk(s1File, ws.cwd);
+		h.switchSessionMode = "cancel";
+		await h.command("roll");
+		expect(h.notices.at(-1)?.message).toContain("cancelled");
+		expect(h.sm.getSessionFile()).toBe(s1File);
+	});
+
+	test("/autobio roll --fold rolls over to a lean session, preserves archive retrieval, and reset-state keeps archived segments by default", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 6_000,
+			softThresholdRatio: 0.9,
+			autoThresholdRatio: 0.95,
+			tailTokens: 400,
+		});
+		const h = await host(ws, { model: PERSONA, kind: "main", hasUI: true });
+		const s1File = join(ws.cwd, "2026-12-06T00-00-00-000Z_roll-s1.jsonl");
+		await h.prompt("Turn 1 secret: ROLL-INTEGRATION-NEEDLE-1. " + turnText(1), [{ text: "reply 1" }]);
+		for (let t = 2; t <= 6; t++) await h.prompt(turnText(t), [{ text: `reply ${t}` }]);
+		// Persist S1 right before roll (and ensure S1 on disk has all turns before `--fold` runs? No: `--fold` writes to S1 first;
+		// in FakeHost, persist right after fold or roll after manual fold so S1 on disk has the exact leaf!).
+		await h.command("fold --force");
+		expect(h.segments().length).toBeGreaterThanOrEqual(1);
+		h.sm.persistToDisk(s1File, ws.cwd);
+
+		await h.command("roll");
+		const s2File = h.sm.getSessionFile();
+		expect(s2File).not.toBe(s1File);
+		expect(existsSync(s2File)).toBe(true);
+		expect(h.sentMessages.at(-1)?.customType).toBe("autobio-roll");
+		expect(h.segments().every(s => s.archived === true)).toBe(true);
+
+		// Search & read tools span the archived S1 file seamlessly!
+		const searchRes = await h.callTool("autobio_search", { query: "ROLL-INTEGRATION-NEEDLE-1" });
+		expect(searchRes.isError).toBeUndefined();
+		expect(searchRes.text).toContain("ROLL-INTEGRATION-NEEDLE-1");
+		expect(searchRes.text).toContain("turn 1");
+
+		const timelineRes = await h.callTool("autobio_timeline", {});
+		expect(timelineRes.text).toContain("Archive chain:");
+		expect(timelineRes.text).toContain("(archived)");
+
+		// Next live prompt sends archived memory block + Tail cleanly.
+		const wireBefore = h.wire.length;
+		await h.prompt("Post-rollover prompt", [{ text: "Post-rollover reply" }]);
+		expect(h.wire[wireBefore]!.text).toContain(MEMORY_MARKER);
+
+		// Default reset-state keeps archived segments; --drop-archived drops them while keeping archiveChain searchable.
+		const archivedCount = h.segments().length;
+		await h.command("reset-state");
+		expect(h.segments()).toHaveLength(archivedCount);
+		expect(h.notices.at(-1)?.message).toContain(`Kept ${archivedCount} archived segment(s)`);
+
+		await h.command("reset-state --drop-archived");
+		expect(h.segments()).toHaveLength(0);
+		const searchAfterDrop = await h.callTool("autobio_search", { query: "ROLL-INTEGRATION-NEEDLE-1" });
+		expect(searchAfterDrop.text).toContain("ROLL-INTEGRATION-NEEDLE-1");
+
+		// Missing archive warns explicitly rather than failing silently.
+		unlinkSync(s1File);
+		await h.emit("session_shutdown");
+		await h.start();
+		const missingRes = await h.callTool("autobio_search", { query: "ROLL-INTEGRATION-NEEDLE-1" });
+		expect(missingRes.text).toContain("WARNING: Some archived history could not be loaded");
+	});
+
+	test("/autobio roll refuses inactive runtime, preserves active journal if switchSession throws after commit, and aborts if branch moves during flush", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 6_000, tailTokens: 400 });
+
+		const inactiveHost = await host(ws, { model: CURSOR, kind: "main", hasUI: true });
+		inactiveHost.sm.persistToDisk(join(ws.cwd, "cursor.jsonl"), ws.cwd);
+		await inactiveHost.command("roll --force");
+		expect(inactiveHost.notices.at(-1)?.message).toContain("inactive");
+
+		const h = await host(ws, { model: PERSONA, kind: "main", hasUI: true });
+		const s1File = join(ws.cwd, "2026-12-06T00-00-00-000Z_fence.jsonl");
+		for (let t = 1; t <= 6; t++) await h.prompt(turnText(t), [{ text: `reply ${t}` }]);
+		await h.command("fold --force");
+		h.sm.persistToDisk(s1File, ws.cwd);
+		h.sm.flushHook = () => {
+			h.sm.appendMessage({ role: "user", content: "concurrent entry", timestamp: h.sm.tick() });
+		};
+		await h.command("roll");
+		expect(h.notices.at(-1)?.message).toContain("branch moved while flushing");
+		expect(h.sm.getSessionFile()).toBe(s1File);
+		h.sm.flushHook = undefined;
+
+		h.sm.persistToDisk(s1File, ws.cwd);
+		h.switchSessionMode = "throw-after-commit";
+		await h.command("roll");
+		const adoptedFile = h.sm.getSessionFile();
+		expect(adoptedFile).not.toBe(s1File);
+		expect(existsSync(adoptedFile)).toBe(true);
+		expect(h.notices.at(-1)?.message).toContain("host transcript reload failed");
+		expect(h.notices.at(-1)?.message).toContain("active and intact");
+
+		h.switchSessionMode = "throw-before-commit";
+		await h.command("roll --force");
+		expect(h.sm.getSessionFile()).toBe(adoptedFile);
+		expect(h.notices.at(-1)?.message).toContain("disk error before switch");
 	});
 });

@@ -973,6 +973,34 @@ export class AutobioRuntime {
 		return true;
 	}
 
+	#pauseNudgePolicy(ctx: ExtensionContext): { nudge: boolean; wake: boolean } {
+		switch (this.config.pauseNudgeMode) {
+			case "off":
+				return { nudge: false, wake: false };
+			case "nudge-only":
+				return { nudge: true, wake: false };
+			case "nudge-and-wake":
+				return { nudge: true, wake: true };
+			case "auto": {
+				const interactiveMain = ctx.mode === "tui" && ctx.agent.kind === "main";
+				return { nudge: interactiveMain, wake: interactiveMain };
+			}
+		}
+	}
+
+	#canAutoWakeAfterPublish(ctx: ExtensionContext): boolean {
+		if (ctx.hasPendingMessages()) return false;
+		const cleanStop = this.#lastTurnEnd?.runId === this.#runId && this.#lastTurnEnd.stopReason === "stop";
+		if (!cleanStop) return false;
+		const lastTurn = this.snapshot(ctx).turns.at(-1);
+		const firstCustom = lastTurn?.entries[0]?.customType;
+		const idleResumeTurn =
+			lastTurn !== undefined &&
+			(firstCustom === AUTOBIO_RESUME_CUSTOM_TYPE || firstCustom === "session-stop-continuation") &&
+			lastTurn.toolsUsed.length === 0;
+		return !idleResumeTurn;
+	}
+
 	#foldDeps(ctx: ExtensionContext, measured: Measurement, options: FoldRequestOptions): FoldContextDeps {
 		return {
 			sessionId: ctx.sessionManager.getSessionId(),
@@ -1481,30 +1509,39 @@ export class AutobioRuntime {
 				return;
 			}
 			this.#maybeAutoFold(ctx);
-			// On signed/prefix-bound models in interactive TUI, if a staged fold cannot publish mid tool loop
-			// and occupancy reached the hard threshold, queue ONE stable persisted aside at this step boundary
-			// (never an ephemeral `context` injection, so subsequent signed replies keep their exact prefix).
+			// On signed/prefix-bound models, if pause nudges are enabled, a staged fold cannot publish mid
+			// tool loop, and occupancy reached the hard threshold, queue ONE stable persisted aside at this
+			// step boundary (never an ephemeral `context` injection, so signed replies keep an exact prefix).
+			const pausePolicy = this.#pauseNudgePolicy(ctx);
 			if (
 				this.#loopOpen &&
 				!ctx.isIdle() &&
 				this.fold.hasStaged &&
 				this.#hardNudgeRunId !== this.#runId &&
-				ctx.mode === "tui" &&
-				ctx.agent.kind === "main"
+				pausePolicy.nudge
 			) {
 				const measured = this.measure(ctx);
+				const activeTools = this.pi.getActiveTools();
+				const declaredToolNames = activeTools.length > 0 ? new Set(activeTools) : undefined;
 				if (
 					measured &&
 					measured.compiledTokens >= measured.budgets.hardThresholdTokens &&
-					!openLoopSurvivesPrefixChange(measured.snapshot.records.map(r => r.message as AgentMessage), ctx.model)
+					!openLoopSurvivesPrefixChange(
+						measured.snapshot.records.map(r => r.message as AgentMessage),
+						ctx.model,
+						declaredToolNames,
+					)
 				) {
 					this.#hardNudgeRunId = this.#runId;
 					const staged = this.fold.stagedSummary;
 					const ids = staged?.segmentIds.length ? ` (${staged.segmentIds.join(", ")})` : "";
+					const resumeGuidance = pausePolicy.wake
+						? "End your turn now with a brief status line and no tool calls — the staged fold will publish immediately and you will be automatically woken on the folded context to continue."
+						: "End your turn now with a brief status line and no tool calls so the staged fold can publish before work resumes on the folded context.";
 					this.pi.sendMessage(
 						{
 							customType: AUTOBIO_NUDGE_CUSTOM_TYPE,
-							content: `[autobio] Context reached ${measured.compiledTokens} of ${measured.budgets.effectiveBudget} tokens (hard threshold ${measured.budgets.hardThresholdTokens}) with a staged fold ready${ids}, which cannot publish mid tool loop on this model. End your turn now with a brief status line and no tool calls — the staged fold will publish immediately and you will be automatically woken on the folded context to continue.`,
+							content: `[autobio] Context reached ${measured.compiledTokens} of ${measured.budgets.effectiveBudget} tokens (hard threshold ${measured.budgets.hardThresholdTokens}) with a staged fold ready${ids}, which cannot publish mid tool loop on this model. ${resumeGuidance}`,
 							display: false,
 							attribution: "agent",
 						},
@@ -1519,10 +1556,26 @@ export class AutobioRuntime {
 		// not wait for it). A print or JSON run exits once it settles: unless it waits here, every
 		// process abandons the fold it just started and a `-p` session never gets one.
 		pi.on("session_stop", async (event, ctx) => {
-			if ((ctx.mode !== "print" && ctx.mode !== "json") || this.enter(ctx)) return;
+			if (ctx.agent.kind !== "main" || (ctx.mode !== "print" && ctx.mode !== "json") || this.enter(ctx)) return;
 			this.#maybeAutoFold(ctx);
 			await this.#awaitFold(HEADLESS_FOLD_WAIT_MS, event.signal);
-			if (!this.#loopOpen) this.publishStaged(ctx);
+			if (!this.#loopOpen) {
+				const stagedBefore = this.fold.stagedSummary;
+				const published = this.publishStaged(ctx);
+				if (
+					published &&
+					!event.signal.aborted &&
+					this.#pauseNudgePolicy(ctx).wake &&
+					this.#hardNudgeRunId === this.#runId &&
+					this.#canAutoWakeAfterPublish(ctx)
+				) {
+					const ids = stagedBefore?.segmentIds.length ? ` (${stagedBefore.segmentIds.join(", ")})` : "";
+					return {
+						continue: true,
+						additionalContext: `[autobio] Published staged memory${ids}. If you ended your turn to let the fold take effect, continue your task now; if no work remains, reply briefly or stop.`,
+					};
+				}
+			}
 		});
 
 		pi.on("agent_end", async (event, ctx) => {
@@ -1548,27 +1601,20 @@ export class AutobioRuntime {
 				const published = this.publishStaged(ctx);
 				this.#maybeAutoFold(ctx);
 				this.refreshWidget(ctx);
-				// In interactive TUI/Tern sessions, wake the main agent automatically right after a staged fold
-				// publishes on a clean stop so it can pause mid-task to apply staged folds without background jobs.
-				if (published && ctx.mode === "tui" && ctx.agent.kind === "main" && !ctx.hasPendingMessages()) {
-					const cleanStop = this.#lastTurnEnd?.runId === this.#runId && this.#lastTurnEnd.stopReason === "stop";
-					const lastTurn = cleanStop ? this.snapshot(ctx).turns.at(-1) : undefined;
-					const idleResumeTurn =
-						lastTurn !== undefined &&
-						lastTurn.entries[0]?.customType === AUTOBIO_RESUME_CUSTOM_TYPE &&
-						lastTurn.toolsUsed.length === 0;
-					if (cleanStop && !idleResumeTurn) {
-						const ids = stagedBefore?.segmentIds.length ? ` (${stagedBefore.segmentIds.join(", ")})` : "";
-						this.pi.sendMessage(
-							{
-								customType: AUTOBIO_RESUME_CUSTOM_TYPE,
-								content: `[autobio] Published staged memory${ids}. If you ended your turn to let the fold take effect, continue your task now; if no work remains, reply briefly or stop.`,
-								display: true,
-								attribution: "user",
-							},
-							{ triggerTurn: true },
-						);
-					}
+				// When post-fold auto-wake is enabled (`auto` in interactive TUI main, or `nudge-and-wake`),
+				// wake the agent automatically after a staged fold publishes on a clean stop.
+				const pausePolicy = this.#pauseNudgePolicy(ctx);
+				if (published && pausePolicy.wake && this.#canAutoWakeAfterPublish(ctx)) {
+					const ids = stagedBefore?.segmentIds.length ? ` (${stagedBefore.segmentIds.join(", ")})` : "";
+					this.pi.sendMessage(
+						{
+							customType: AUTOBIO_RESUME_CUSTOM_TYPE,
+							content: `[autobio] Published staged memory${ids}. If you ended your turn to let the fold take effect, continue your task now; if no work remains, reply briefly or stop.`,
+							display: true,
+							attribution: "user",
+						},
+						{ triggerTurn: true },
+					);
 				}
 			}
 			await this.syncTools();

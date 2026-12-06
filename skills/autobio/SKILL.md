@@ -154,11 +154,12 @@ the current turn ends. End your turn when waiting on background jobs or
 subagents instead of blocking in `wait`, or when a fold is staged mid-task
 even without background work: in interactive sessions, publishing a staged
 fold at turn end automatically wakes you on the folded context to continue
-(or stop cleanly if no work remains). On prefix-bound models in interactive
-sessions, if context reaches the hard threshold while a fold is staged mid tool
-loop, autobio delivers a one-line aside reminding you to close the turn.
-Folding also happens automatically in the background near the threshold, so you
-never have to fold to stay safe. The result reports `folded`, `noop` (nothing to fold, or
+(or stop cleanly if no work remains). On prefix-bound models, when pause nudges
+are active (interactive main sessions by default, or orchestrated workers with
+`pauseNudgeMode: "nudge-only"`), if context reaches the hard threshold while a
+fold is staged mid tool loop, autobio delivers a one-line aside reminding you to
+close the turn. Folding also happens automatically in the background near the
+threshold, so you never have to fold to stay safe. The result reports `folded`, `noop` (nothing to fold, or
 below the soft threshold), `unfit` (one turn is too large to fold: tell the
 operator), `blocked` (secret obfuscation, an unsupported transport, or a
 fold already running), `stale` (the session moved underneath the fold;

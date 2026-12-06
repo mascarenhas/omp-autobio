@@ -357,3 +357,26 @@ describe("rawMiddleAutoFoldFloor & shouldFoldUnfoldedRaw", () => {
 		expect(rawMiddleAutoFoldFloor(tinyBudgets, tinyCfg)).toBe(800);
 	});
 });
+
+describe("pauseNudgeMode validation and layering", () => {
+	test("defaults to auto, accepts valid enum modes via config and session override, and warns on invalid values", () => {
+		expect(DEFAULT_PROFILE_CONFIG.pauseNudgeMode).toBe("auto");
+		const validModes = ["auto", "nudge-only", "nudge-and-wake", "off"] as const;
+		for (const mode of validModes) {
+			const res = resolveAutobioConfig({
+				cwd,
+				configPath,
+				sessionEntry: { version: 1, enabled: true, overrides: { pauseNudgeMode: mode } },
+			});
+			expect(res.config.pauseNudgeMode).toBe(mode);
+			expect(res.warnings).toEqual([]);
+		}
+		writeFileSync(
+			configPath,
+			JSON.stringify({ version: 1, default: { enabled: true, pauseNudgeMode: "bogus" } }),
+		);
+		const bad = resolveAutobioConfig({ cwd, configPath });
+		expect(bad.config.pauseNudgeMode).toBe("auto");
+		expect(bad.warnings.some(w => w.includes('invalid value for "pauseNudgeMode"'))).toBe(true);
+	});
+});

@@ -122,6 +122,7 @@ class FakeSessionManager {
 		display: boolean,
 		details?: unknown,
 		excludeFromContext?: boolean,
+		attribution?: "user" | "agent",
 	): string {
 		return this.#append({
 			type: "custom_message",
@@ -130,6 +131,7 @@ class FakeSessionManager {
 			display,
 			details,
 			...(excludeFromContext ? { excludeFromContext: true } : {}),
+			...(attribution ? { attribution } : {}),
 		} as unknown as Pick<Entry, "type"> & Partial<Entry>);
 	}
 	appendBoundary(type: "reset_boundary"): string {
@@ -273,6 +275,8 @@ class FakeHost {
 	foldResponder: ((call: FoldCall) => string) | undefined;
 	onSettle: ((host: FakeHost) => void) | undefined;
 	/** Extra provider payload fields, as a provider adapter would add them. */
+	/** Result returned by the last `session_stop` hook (main sessions only, mirroring agent-session.ts). */
+	lastSessionStopResult: unknown = undefined;
 	payloadExtras: Record<string, unknown> = {};
 	#command: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
 	#callSeq = 0;
@@ -532,8 +536,12 @@ class FakeHost {
 		};
 	}
 
-	/** One user prompt through the agent loop: one provider request per scripted reply. */
-	async prompt(text: string, replies: ReplySpec[] = [{ text: "ok" }]): Promise<WireRequest[]> {
+	/** One user prompt (or hook continuation) through the agent loop: one provider request per scripted reply. */
+	async prompt(
+		text: string,
+		replies: ReplySpec[] = [{ text: "ok" }],
+		options?: { stopHookActive?: boolean; continuation?: boolean },
+	): Promise<WireRequest[]> {
 		const sent: WireRequest[] = [];
 		const prepared = (await this.emit("before_agent_start", { reason: "prompt", prompt: text, systemPrompt: BASE_SYSTEM })) as
 			| { systemPrompt?: string[] }
@@ -542,14 +550,23 @@ class FakeHost {
 		this.committedSystemPrompt = system;
 		this.idle = false;
 		await this.emit("agent_start");
-		let pendingUser: Record<string, unknown> | undefined = {
-			role: "user",
-			content: [{ type: "text", text }],
-			attribution: "user",
-			timestamp: this.sm.tick(),
-		};
+		let pendingInput: Record<string, unknown> | undefined = options?.continuation
+			? {
+					role: "custom",
+					customType: "session-stop-continuation",
+					content: text,
+					display: false,
+					attribution: "agent",
+					timestamp: this.sm.tick(),
+				}
+			: {
+					role: "user",
+					content: [{ type: "text", text }],
+					attribution: "user",
+					timestamp: this.sm.tick(),
+				};
 		for (const [turnIndex, reply] of replies.entries()) {
-			const rawInput = structuredClone([...this.#history(), ...(pendingUser ? [pendingUser] : [])]);
+			const rawInput = structuredClone([...this.#history(), ...(pendingInput ? [pendingInput] : [])]);
 			const input = this.preContextMutator ? this.preContextMutator(rawInput) : rawInput;
 			const contextResult = (await this.emit("context", { messages: input })) as { messages?: Record<string, unknown>[] } | undefined;
 			const messages = contextResult?.messages ?? input;
@@ -557,8 +574,14 @@ class FakeHost {
 			const payload = ((await this.emit("before_provider_request", { payload: rawPayload })) ?? rawPayload) as Record<string, unknown>;
 			sent.push({ system, messages, payload, text: JSON.stringify(messages) });
 			// The prompt reaches the session log only once its first request is on its way.
-			if (pendingUser) this.sm.appendMessage(pendingUser);
-			pendingUser = undefined;
+			if (pendingInput) {
+				if (options?.continuation) {
+					this.sm.appendCustomMessageEntry("session-stop-continuation", text, false, undefined, false, "agent");
+				} else {
+					this.sm.appendMessage(pendingInput);
+				}
+			}
+			pendingInput = undefined;
 			await reply.beforeFinish?.(this);
 			const assistant = this.#assistant(reply, this.model!, reply.stopReason ?? (reply.tools?.length ? "toolUse" : "stop"));
 			this.sm.appendMessage(assistant);
@@ -572,9 +595,18 @@ class FakeHost {
 			await this.emit("turn_end", { turnIndex, message: assistant, toolResults });
 			await reply.afterTurn?.(this);
 		}
-		// The host awaits `session_stop` before the run settles; `agent_end` is only a notification
-		// afterwards, which a headless process does not outlive.
-		await this.emit("session_stop", { messages: [], turn_id: replies.length - 1, session_id: this.sm.sessionId, stop_hook_active: false, signal: new AbortController().signal });
+		// The host awaits `session_stop` before a main run settles (subagents skip `session_stop`,
+		// mirroring `agent-session.ts:6832`); `agent_end` is only a notification afterwards.
+		this.lastSessionStopResult =
+			this.kind === "main"
+				? await this.emit("session_stop", {
+						messages: [],
+						turn_id: replies.length - 1,
+						session_id: this.sm.sessionId,
+						stop_hook_active: options?.stopHookActive ?? false,
+						signal: new AbortController().signal,
+					})
+				: undefined;
 		this.onSettle?.(this);
 		// The run is closed (the host is idle again) by the time its end is announced.
 		this.idle = true;
@@ -3790,5 +3822,143 @@ describe("v0.2.2: widget refresh, raw/wire fold stats, swarm-wake scrubbing, and
 		await h.emit("context", { messages: liveMessages });
 		expect(h.runtime.fold.hasStaged).toBe(true);
 		expect(h.states().at(-1)!.nextSeq).toBe(beforeSeq);
+	});
+});
+
+describe("v0.2.3: pauseNudgeMode for orchestrated subagents and TUI control", () => {
+	async function runSubagentSignedLoop(
+		pauseNudgeMode: "auto" | "nudge-only" | "nudge-and-wake" | "off",
+		hostOpts: { kind: "main" | "sub"; hasUI: boolean } = { kind: "sub", hasUI: false },
+	): Promise<{ h: FakeHost; loop: WireRequest[] }> {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			enableInSubagents: true,
+			pauseNudgeMode,
+			budgetTokens: 6_000,
+			autoThresholdRatio: 0.55,
+			hardThresholdRatio: 0.72,
+			targetRatio: 0.4,
+			tailTokens: 400,
+		});
+		const h = await host(ws, { model: SIGNED, kind: hostOpts.kind, hasUI: hostOpts.hasUI });
+		for (let t = 1; t <= 3; t++) await h.prompt(turnText(t), [{ text: `reply ${t}` }]);
+		const steps: ReplySpec[] = Array.from({ length: 8 }, (_, step) => ({
+			thinking: `SUB-REASONING-${step}`,
+			signature: `sig-sub-${step}`,
+			text: turnText(100 + step),
+			tools: [{ name: "bash", args: { command: `step ${step}` } }],
+			afterTurn: async running => {
+				await running.runtime.fold.whenIdle();
+			},
+		}));
+		const loop = await h.prompt("long worker turn", [...steps, { text: "paused cleanly" }]);
+		return { h, loop };
+	}
+
+	test("auto mode leaves print/subagent loops untouched (no nudge, no auto-wake) while publishing at turn end", async () => {
+		const { h } = await runSubagentSignedLoop("auto", { kind: "sub", hasUI: false });
+		expect(h.sentMessages.filter(m => m.customType === "autobio-nudge")).toHaveLength(0);
+		expect(h.sentMessages.filter(m => m.customType === "autobio-resume")).toHaveLength(0);
+		expect(h.segments().map(s => s.id)).toEqual(["L1-001"]);
+	});
+
+	test("nudge-only in print/subagent delivers ONE prefix-stable pause aside without emitting autobio-resume", async () => {
+		const { h, loop } = await runSubagentSignedLoop("nudge-only", { kind: "sub", hasUI: false });
+		const nudges = h.sentMessages.filter(m => m.customType === "autobio-nudge");
+		expect(nudges).toHaveLength(1);
+		expect(nudges[0]).toMatchObject({ customType: "autobio-nudge", display: false, options: { deliverAs: "aside" } });
+		expect(nudges[0]!.content).toContain("End your turn now");
+		expect(nudges[0]!.content).toContain("L1-001");
+		expect(nudges[0]!.content).not.toContain("automatically woken");
+		// Prefix stayed monotonic across the open signed loop.
+		for (let i = 1; i < loop.length; i++) {
+			const prev = loop[i - 1]!.messages;
+			expect(loop[i]!.messages.slice(0, prev.length)).toEqual(prev);
+		}
+		// Staged fold published at agent_end, and autobio did NOT emit a competing autobio-resume.
+		expect(h.segments().map(s => s.id)).toEqual(["L1-001"]);
+		expect(h.sentMessages.filter(m => m.customType === "autobio-resume")).toHaveLength(0);
+	});
+
+	test("nudge-and-wake in print/subagent delivers both autobio-nudge and autobio-resume on clean stop", async () => {
+		const { h } = await runSubagentSignedLoop("nudge-and-wake", { kind: "sub", hasUI: false });
+		const nudges = h.sentMessages.filter(m => m.customType === "autobio-nudge");
+		expect(nudges).toHaveLength(1);
+		expect(nudges[0]!.content).toContain("automatically woken");
+		const resumes = h.sentMessages.filter(m => m.customType === "autobio-resume");
+		expect(resumes).toHaveLength(1);
+		expect(resumes[0]).toMatchObject({ customType: "autobio-resume", display: true, options: { triggerTurn: true } });
+	});
+
+	test("nudge-and-wake in headless print main continues only nudged runs (including a second pause under stop_hook_active) and preserves ordinary final answers", async () => {
+		const { h: wakeHost } = await runSubagentSignedLoop("nudge-and-wake", { kind: "main", hasUI: false });
+		expect(wakeHost.sentMessages.filter(m => m.customType === "autobio-nudge")).toHaveLength(1);
+		expect(wakeHost.segments().map(s => s.id)).toEqual(["L1-001"]);
+		expect(wakeHost.lastSessionStopResult).toMatchObject({ continue: true });
+		const firstCont = (wakeHost.lastSessionStopResult as { additionalContext?: string }).additionalContext ?? "";
+		expect(firstCont).toContain("Published staged memory (L1-001)");
+		expect(wakeHost.sentMessages.filter(m => m.customType === "autobio-resume")).toHaveLength(0);
+
+		// Second pause inside the stop-hook-continued run (`stop_hook_active: true`): new tool work stages a
+		// fresh fold + fresh same-run pause nudge, so `session_stop` MUST continue again.
+		const moreSteps: ReplySpec[] = Array.from({ length: 8 }, (_, step) => ({
+			thinking: `SUB2-REASONING-${step}`,
+			signature: `sig-sub2-${step}`,
+			text: turnText(200 + step),
+			tools: [{ name: "bash", args: { command: `phase2 step ${step}` } }],
+			afterTurn: async running => {
+				await running.runtime.fold.whenIdle();
+			},
+		}));
+		await wakeHost.prompt(firstCont, [...moreSteps, { text: "paused cleanly a second time" }], {
+			stopHookActive: true,
+			continuation: true,
+		});
+		expect(wakeHost.sentMessages.filter(m => m.customType === "autobio-nudge")).toHaveLength(2);
+		expect(wakeHost.segments().length).toBeGreaterThanOrEqual(2);
+		expect(wakeHost.lastSessionStopResult).toMatchObject({ continue: true });
+		const secondCont = (wakeHost.lastSessionStopResult as { additionalContext?: string }).additionalContext ?? "";
+		expect(secondCont).toContain("Published staged memory");
+		expect(wakeHost.sentMessages.filter(m => m.customType === "autobio-resume")).toHaveLength(0);
+
+		// Final answer after the second continuation (no new pause nudge) ends cleanly without continuing.
+		await wakeHost.prompt(secondCont, [{ text: '{"status":"ok","report":"final-stdout-answer"}' }], {
+			stopHookActive: true,
+			continuation: true,
+		});
+		expect(wakeHost.lastSessionStopResult).toBeUndefined();
+		expect(wakeHost.sentMessages.filter(m => m.customType === "autobio-resume")).toHaveLength(0);
+
+		// Ordinary no-nudge final answer that crosses autoThreshold and publishes a fold during `session_stop`
+		// MUST NOT trigger a continuation turn (which would overwrite stdout in `-p` mode).
+		const noNudgeWs = workspace({
+			...FOLDING_CONFIG,
+			pauseNudgeMode: "nudge-and-wake",
+			budgetTokens: 6_000,
+			autoThresholdRatio: 0.55,
+			hardThresholdRatio: 0.9,
+			targetRatio: 0.4,
+			tailTokens: 400,
+		});
+		const noNudgeHost = await host(noNudgeWs, { model: SIGNED, kind: "main", hasUI: false });
+		for (let t = 1; t <= 6; t++) await noNudgeHost.prompt(turnText(t), [{ text: `reply ${t}` }]);
+		expect(noNudgeHost.segments()).toHaveLength(0);
+		await noNudgeHost.prompt(turnText(7), [{ text: '{"result":"nontrivial-final-json","items":[1,2,3]}' }]);
+		expect(noNudgeHost.sentMessages.filter(m => m.customType === "autobio-nudge")).toHaveLength(0);
+		expect(noNudgeHost.segments().map(s => s.id)).toEqual(["L1-001"]);
+		expect(noNudgeHost.lastSessionStopResult).toBeUndefined();
+
+		const { h: nudgeOnlyHost } = await runSubagentSignedLoop("nudge-only", { kind: "main", hasUI: false });
+		expect(nudgeOnlyHost.sentMessages.filter(m => m.customType === "autobio-nudge")).toHaveLength(1);
+		expect(nudgeOnlyHost.segments().map(s => s.id)).toEqual(["L1-001"]);
+		expect(nudgeOnlyHost.lastSessionStopResult).toBeUndefined();
+		expect(nudgeOnlyHost.sentMessages.filter(m => m.customType === "autobio-resume")).toHaveLength(0);
+	});
+
+	test("off disables both autobio-nudge and autobio-resume even in interactive TUI main", async () => {
+		const { h } = await runSubagentSignedLoop("off", { kind: "main", hasUI: true });
+		expect(h.sentMessages.filter(m => m.customType === "autobio-nudge")).toHaveLength(0);
+		expect(h.sentMessages.filter(m => m.customType === "autobio-resume")).toHaveLength(0);
+		expect(h.segments().map(s => s.id)).toEqual(["L1-001"]);
 	});
 });

@@ -10,6 +10,7 @@ import type {
 	AutobioSessionConfigEntry,
 	ContextTokenSource,
 	EffectiveBudgets,
+	PauseNudgeMode,
 	ResolvedAutobioConfig,
 	TransportSupport,
 } from "./types.ts";
@@ -31,8 +32,15 @@ export const DEFAULT_PROFILE_CONFIG: Readonly<AutobioProfileConfig> = Object.fre
 	maxScouts: 4,
 	enableInSubagents: false,
 	profileReadOnly: false,
+	pauseNudgeMode: "auto",
 });
 
+const PAUSE_NUDGE_MODES: Readonly<Record<PauseNudgeMode, true>> = Object.freeze({
+	auto: true,
+	"nudge-only": true,
+	"nudge-and-wake": true,
+	off: true,
+});
 /** Share of the effective budget the locked Head conversation may take. */
 const HEAD_CONVERSATION_MAX_SHARE = 0.25;
 /** Share of the effective budget the verbatim Tail may take. */
@@ -44,7 +52,7 @@ const TAIL_MAX_SHARE = 0.45;
  */
 const TAIL_MAX_SHARE_OF_MESSAGE_ALLOWANCE = 0.75;
 
-type FieldKind = "boolean" | "tokens" | "positive" | "ratio" | "count" | "string" | "prompts";
+type FieldKind = "boolean" | "tokens" | "positive" | "ratio" | "count" | "string" | "prompts" | "pauseNudgeMode";
 
 const CONFIG_FIELDS: Record<keyof AutobioProfileConfig, FieldKind> = {
 	enabled: "boolean",
@@ -68,6 +76,7 @@ const CONFIG_FIELDS: Record<keyof AutobioProfileConfig, FieldKind> = {
 	prompts: "prompts",
 	enableInSubagents: "boolean",
 	profileReadOnly: "boolean",
+	pauseNudgeMode: "pauseNudgeMode",
 };
 
 function fitsKind(kind: FieldKind, value: unknown): boolean {
@@ -90,6 +99,8 @@ function fitsKind(kind: FieldKind, value: unknown): boolean {
 				(value.l1 === undefined || typeof value.l1 === "string") &&
 				(value.halve === undefined || typeof value.halve === "string")
 			);
+		case "pauseNudgeMode":
+			return typeof value === "string" && Object.hasOwn(PAUSE_NUDGE_MODES, value);
 	}
 }
 

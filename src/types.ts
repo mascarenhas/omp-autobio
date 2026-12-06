@@ -5,6 +5,8 @@ export interface AutobioPromptsConfig {
 	halve?: string;
 }
 
+export type PauseNudgeMode = "auto" | "nudge-only" | "nudge-and-wake" | "off";
+
 export interface AutobioProfileConfig {
 	enabled: boolean;
 	/** Total head budget allowance in tokens (system prompt + tools + bound agent profile + optional head turns). */
@@ -45,6 +47,14 @@ export interface AutobioProfileConfig {
 	enableInSubagents: boolean;
 	/** Prevent `autobio_profile` writes in this session (e.g. forked sessions inheriting a parent's profile). Default: false. */
 	profileReadOnly: boolean;
+	/**
+	 * Hard-threshold mid-tool-loop pause nudge and post-fold auto-wake policy on prefix-bound models:
+	 * - `"auto"` (default): nudge + auto-wake only in interactive TUI/Tern main sessions (`ctx.mode === "tui" && ctx.agent.kind === "main"`).
+	 * - `"nudge-only"`: deliver the persisted `autobio-nudge` aside regardless of mode/agent kind without emitting `autobio-resume` (for orchestrators like `omp-agy-swarm`).
+	 * - `"nudge-and-wake"`: deliver `autobio-nudge` and emit `autobio-resume` after clean-stop fold publication regardless of mode/agent kind.
+	 * - `"off"`: disable both `autobio-nudge` and `autobio-resume`.
+	 */
+	pauseNudgeMode: PauseNudgeMode;
 }
 
 export interface AutobioProfileMatch {

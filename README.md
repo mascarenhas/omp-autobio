@@ -229,6 +229,7 @@ Example `~/.omp/agent/omp-autobio/config.json`:
 | `prompts` | `{ l1?: string; halve?: string }` | *(omitted)* | Custom fold instruction templates (`{{targetTokens}}`, `{{targetWords}}`, `{{personaName}}`, `{{startTurn}}`, `{{endTurn}}`; `halve` adds `{{nextLevel}}`, `{{segmentIds}}`, `{{count}}`). |
 | `enableInSubagents` | `boolean` | `false` | Allow activation in subagent sessions (`ctx.agent.kind !== "main"`). |
 | `profileReadOnly` | `boolean` | `false` | Allow `autobio_profile` reads while refusing `autobio_profile` writes (used by forked sessions inheriting a parent's Core Identity Profile; cleared by `/autobio attach`, `/autobio migrate`, or `/autobio detach`). |
+| `pauseNudgeMode` | `"auto" \| "nudge-only" \| "nudge-and-wake" \| "off"` | `"auto"` | Hard-threshold mid-tool-loop pause aside (`autobio-nudge`) and post-fold auto-wake (`autobio-resume` / headless `session_stop` continuation) policy on prefix-bound models. `"auto"` enables both only in interactive TUI/Tern main sessions; `"nudge-only"` sends the pause aside regardless of mode/agent kind while leaving wake scheduling to a host orchestrator (e.g. `omp-agy-swarm`); `"nudge-and-wake"` enables both in any session (in headless `print`/`json` main runs, `session_stop` continues only runs that actually received a pause nudge so ordinary final answers reach stdout intact); `"off"` disables both. |
 
 ### Suppressed host settings
 

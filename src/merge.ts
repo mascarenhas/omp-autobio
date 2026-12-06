@@ -9,7 +9,7 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { countTokensExact, estimateMemorySegmentTokens, isPinnedRecord } from "./branch.ts";
+import { countTokensExact, estimateMemorySegmentTokens, isPinnedRecord, segmentBranchEnd, segmentBranchStart } from "./branch.ts";
 import { checkTransportSupport, formatModelKey, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
 import { FOLD_REASONING_HEADROOM_TOKENS, PREFLIGHT_RATIO, SECRETS_BLOCKED_REASON, type CompleteFn } from "./fold.ts";
 import {
@@ -150,19 +150,33 @@ function resolveRangeItems(
 		if (tStart > toIdx) break;
 		selectedTurns.push(turn);
 	}
-	if (selectedTurns.length === 0) {
-		return { ok: false, status: "empty", reason: "no conversation turns in the requested range" };
-	}
-
 	// Whole segments completely contained within [fromIdx .. toIdx] stand in for their raw turns;
 	// partial segments (if caller picked an interior entryId) fall back to clipped raw records cleanly.
+	const anchors = snapshot.archiveAnchors ?? [];
 	const wholeSegments: Array<{ segment: FoldSegment; startIdx: number; endIdx: number }> = [];
 	for (const segment of state.segments) {
-		const sStart = indexOf(segment.startEntryId);
-		const sEnd = indexOf(segment.endEntryId);
-		if (sStart >= fromIdx && sEnd <= toIdx && sStart >= 0 && sEnd >= sStart) {
-			wholeSegments.push({ segment, startIdx: sStart, endIdx: sEnd });
+		const sStart = segmentBranchStart(segment, entryIndexById);
+		const sEnd = segmentBranchEnd(segment, entryIndexById);
+		if (sStart < 0 || sEnd < sStart || sEnd > toIdx) continue;
+		if (segment.archivedStartEntryId !== undefined) {
+			// Hybrid archived+live segment: include only when its archived prefix anchor is ALSO
+			// inside [fromIdx .. sStart]; otherwise fall back to clipped live records so turns
+			// before `fromEntryId` are never disclosed via the combined summary.
+			const prefixAnchor = anchors.find(
+				anchor =>
+					anchor.branchIndex <= sStart &&
+					(anchor.startTurn === undefined || anchor.endTurn === undefined
+						? true
+						: anchor.startTurn <= segment.startTurn && segment.startTurn <= anchor.endTurn),
+			);
+			if (!prefixAnchor || prefixAnchor.branchIndex < fromIdx) continue;
+		} else if (sStart < fromIdx) {
+			continue;
 		}
+		wholeSegments.push({ segment, startIdx: sStart, endIdx: sEnd });
+	}
+	if (selectedTurns.length === 0 && wholeSegments.length === 0) {
+		return { ok: false, status: "empty", reason: "no conversation turns in the requested range" };
 	}
 
 	const items: RangeSummaryItem[] = [];
@@ -174,8 +188,15 @@ function resolveRangeItems(
 	while (turnCursor < selectedTurns.length) {
 		const turn = selectedTurns[turnCursor]!;
 		const tStart = indexOf(turn.startEntryId);
+		while (segCursor < wholeSegments.length && wholeSegments[segCursor]!.segment.archived && wholeSegments[segCursor]!.startIdx < tStart) {
+			const archivedSeg = wholeSegments[segCursor]!.segment;
+			items.push({ kind: "segment", segment: archivedSeg });
+			segmentIdsIncluded.push(archivedSeg.id);
+			lastIncludedEntryId = archivedSeg.anchorEntryId ?? archivedSeg.endEntryId;
+			segCursor++;
+		}
 		const segEntry = wholeSegments[segCursor];
-		if (segEntry && tStart >= segEntry.startIdx && tStart <= segEntry.endIdx) {
+		if (segEntry && !segEntry.segment.archived && tStart >= segEntry.startIdx && tStart <= segEntry.endIdx) {
 			items.push({ kind: "segment", segment: segEntry.segment });
 			segmentIdsIncluded.push(segEntry.segment.id);
 			lastIncludedEntryId = segEntry.segment.endEntryId;
@@ -214,6 +235,15 @@ function resolveRangeItems(
 		}
 		flushBuf();
 		turnCursor++;
+	}
+	while (segCursor < wholeSegments.length) {
+		const trailingSeg = wholeSegments[segCursor]!.segment;
+		if (trailingSeg.archived) {
+			items.push({ kind: "segment", segment: trailingSeg });
+			segmentIdsIncluded.push(trailingSeg.id);
+			lastIncludedEntryId = trailingSeg.anchorEntryId ?? trailingSeg.endEntryId;
+		}
+		segCursor++;
 	}
 
 	// If the range begins on a pinned marker (e.g. a fork identity marker), promote ONLY that pin record

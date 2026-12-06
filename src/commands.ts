@@ -1,13 +1,16 @@
 // `/autobio` operator command and the one-line status widget.
 
+import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { renderMemorySegmentText } from "./align.ts";
+import { type BranchEntryLike, countArchivedTurns } from "./branch.ts";
 import { checkTransportSupport } from "./config.ts";
 import { CONFIG_ENTRY_TYPE, EXTENSION_NAME } from "./env.ts";
 import type { AutobioRuntime } from "./index.ts";
+import { buildRolledOverSession, cleanupUnadoptedRollover, writeRolledOverSessionFile } from "./rollover.ts";
 import {
 	buildMigrationPrompt,
 	defaultProfilePath,
@@ -29,11 +32,12 @@ const SUBCOMMANDS: Record<string, string> = {
 	detach: "Unbind the profile from this session",
 	profile: "Show the bound core identity profile",
 	fold: "Fold now: fold [--force] [--tail <tokens>]",
+	roll: "Archive folded history into a lean new session while keeping memories & search: roll [--fold] [--force] [--tail <tokens>]",
 	enable: "Turn autobiographical context on for this session",
 	disable: "Turn it off for this session",
 	inspect: "List memory segments, or show one: inspect [id]",
 	config: "Effective configuration and its sources",
-	"reset-state": "Drop all memory segments from the active view (raw history is untouched)",
+	"reset-state": "Drop live memory segments from the active view (pass --drop-archived to also drop rolled-over segments)",
 };
 
 const THINKING_LEVELS: Record<string, true> = {
@@ -272,6 +276,13 @@ function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: 
 		const foldLine = `${foldPhase}; ${stats.foldCount} fold(s), ${stats.halvingCount} condensation(s)${stats.lastFoldAt ? `, last ${new Date(stats.lastFoldAt).toISOString()} (local msg ~${stats.lastFoldTokensBefore} → ~${stats.lastFoldTokensAfter} tokens${lastFoldWire})` : ""}`;
 		plain.push(`fold: ${foldLine}`);
 		md.push(`- **Fold:** ${foldLine}`);
+		const chain = measured.snapshot.state.archiveChain;
+		if (chain && chain.length > 0) {
+			const archivedTurns = countArchivedTurns(chain);
+			const archiveLine = `${chain.length} rolled-over session(s), ${archivedTurns} archived turn(s) searchable via autobio_search/read/scout`;
+			plain.push(`archives: ${archiveLine}`);
+			md.push(`- **Archives:** ${archiveLine}`);
+		}
 	}
 
 	const suppressionLine = `${status.suppression.settingsOverridden.length} host setting(s) overridden, ${status.suppression.suppressedCompactions} native compaction(s) vetoed, ${status.suppression.scrubbedProviderPayloads} provider payload(s) scrubbed`;
@@ -322,7 +333,7 @@ function inspectReport(
 		if (segments.length === 0) return { plain: "No memory segments yet.", markdown: "No memory segments yet.", level: "info", persistent: true };
 		const rows = segments.map(
 			s =>
-				`${s.id} · L${s.level} · turns ${s.startTurn}–${s.endTurn} · ~${s.rawTokens} → ~${s.summaryTokens} tokens · ${s.authoredByModel}${s.toolsUsed.length ? ` · tools: ${s.toolsUsed.join(", ")}` : ""}`,
+				`${s.id} · L${s.level} · turns ${s.startTurn}–${s.endTurn}${s.archived ? " · archived" : ""} · ~${s.rawTokens} → ~${s.summaryTokens} tokens · ${s.authoredByModel}${s.toolsUsed.length ? ` · tools: ${s.toolsUsed.join(", ")}` : ""}`,
 		);
 		return { plain: rows.join("\n"), markdown: rows.map(row => `- ${row}`).join("\n"), level: "info", persistent: true };
 	}
@@ -332,7 +343,7 @@ function inspectReport(
 		return { plain: msg, markdown: msg, level: "warning", persistent: false };
 	}
 	const provenance = [
-		`entries ${segment.startEntryId}..${segment.endEntryId}`,
+		`entries ${segment.archivedStartEntryId ?? segment.startEntryId}..${segment.endEntryId}${segment.archived ? " (archived)" : ""}`,
 		`authored by ${segment.authoredByModel}${segment.servedModel ? ` (served by ${segment.servedModel})` : ""}`,
 		`created ${new Date(segment.createdAt).toISOString()}`,
 		segment.childIds?.length ? `condensed from ${segment.childIds.join(", ")}` : "",
@@ -420,6 +431,234 @@ async function start(pi: ExtensionAPI, runtime: AutobioRuntime, ctx: ExtensionCo
 		`Started persistent session "${ref.name}" (~${profile.estimatedTokens}-token core identity profile).${inactive}${notes.length ? ` Note: ${notes.join("; ")}.` : ""}`,
 		inactive || notes.length ? "warning" : "info",
 	);
+}
+
+function formatBytes(bytes: number): string {
+	if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+	if (bytes >= 1_000) return `${Math.round(bytes / 1_000)} KB`;
+	return `${bytes} B`;
+}
+
+function sameSessionPath(a: string | undefined, b: string | undefined): boolean {
+	if (!a || !b) return false;
+	if (a === b) return true;
+	try {
+		return realpathSync(a) === realpathSync(b);
+	} catch {
+		return resolve(a) === resolve(b);
+	}
+}
+
+async function roll(pi: ExtensionAPI, runtime: AutobioRuntime, ctx: ExtensionCommandContext, args: ParsedArgs): Promise<void> {
+	if (ctx.agent.kind !== "main") {
+		report(ctx, "/autobio roll can only run in the main session.", "warning");
+		return;
+	}
+	if (!runtime.config.enabled) {
+		report(ctx, "Autobiographical context is disabled in this session; enable it before rolling over.", "warning");
+		return;
+	}
+	if (!runtime.active) {
+		report(
+			ctx,
+			`Cannot roll over while autobiographical context is inactive${runtime.inactiveReason ? `: ${runtime.inactiveReason}` : ""}.`,
+			"warning",
+		);
+		return;
+	}
+	if (!ctx.isIdle()) {
+		report(ctx, "Wait for the current turn to finish before running /autobio roll.", "warning");
+		return;
+	}
+	const sourceSessionId = ctx.sessionManager.getSessionId();
+	const rawSessionFile = ctx.sessionManager.getSessionFile();
+	if (!rawSessionFile) {
+		report(ctx, "Cannot roll over an in-memory session (no persisted session file).", "error");
+		return;
+	}
+	let oldSessionFile = rawSessionFile;
+	try {
+		const st = lstatSync(rawSessionFile);
+		if (st.isSymbolicLink() || !st.isFile()) {
+			report(ctx, "Cannot roll over: current session path must be a regular file (not a symlink).", "error");
+			return;
+		}
+		oldSessionFile = realpathSync(rawSessionFile);
+	} catch {
+		// Session may not be flushed to disk yet; re-validated immediately after ensureOnDisk/flush below.
+	}
+	const tail = args.values.get("tail");
+	if (tail !== undefined && !/^\d+$/.test(tail)) {
+		report(ctx, "usage: /autobio roll [--fold] [--force] [--tail <tokens>] (tokens: a non-negative integer)", "warning");
+		return;
+	}
+
+	const checkStillSameSource = (expectedLeafId?: string | null): string | undefined => {
+		if (ctx.sessionManager.getSessionId() !== sourceSessionId || !sameSessionPath(ctx.sessionManager.getSessionFile(), oldSessionFile)) {
+			return "the active session changed while preparing rollover";
+		}
+		if (!runtime.active) {
+			return `autobiographical context became inactive${runtime.inactiveReason ? ` (${runtime.inactiveReason})` : ""}`;
+		}
+		if (!ctx.isIdle()) {
+			return "a new turn started while preparing rollover";
+		}
+		if (expectedLeafId !== undefined && ctx.sessionManager.getLeafId() !== expectedLeafId) {
+			return "the session branch moved while flushing to disk";
+		}
+		return undefined;
+	};
+
+	// Settle any in-flight fold and publish any staged fold first so zero completed fold work is lost.
+	const settled = await runtime.awaitInFlightFold();
+	if (!settled) {
+		report(ctx, "Rollover aborted: an in-flight fold did not finish in time; try again once folding completes.", "warning");
+		return;
+	}
+	const driftAfterAwait = checkStillSameSource();
+	if (driftAfterAwait) {
+		report(ctx, `Rollover aborted because ${driftAfterAwait}.`, "warning");
+		return;
+	}
+	runtime.publishStaged(ctx);
+
+	if (args.flags.has("fold") || tail !== undefined) {
+		const outcome = await runtime.requestFold(ctx, {
+			force: true,
+			tailTokens: tail === undefined ? undefined : Number(tail),
+		});
+		if (outcome.result.status !== "folded" && outcome.result.status !== "noop") {
+			report(ctx, `Rollover aborted because the pre-rollover fold did not complete: ${describeFoldResult(outcome.result, outcome.deferred)}`, "warning");
+			return;
+		}
+		const driftAfterFold = checkStillSameSource();
+		if (driftAfterFold) {
+			report(ctx, `Rollover aborted because ${driftAfterFold}.`, "warning");
+			return;
+		}
+		runtime.publishStaged(ctx);
+	}
+
+	// Flush pending source-session writes to disk BEFORE capturing the final snapshot and linking
+	// `oldSessionFile` into `archiveChain`, fencing the leaf ID across the async flush.
+	const leafBeforeFlush = ctx.sessionManager.getLeafId();
+	const sm = ctx.sessionManager as unknown as {
+		ensureOnDisk?: () => Promise<void>;
+		flush?: () => Promise<void>;
+		getSamplingOverrides?: () => unknown;
+	};
+	try {
+		await sm.ensureOnDisk?.();
+		await sm.flush?.();
+	} catch (error) {
+		report(ctx, `Rollover aborted because the current session could not be flushed to disk: ${error instanceof Error ? error.message : String(error)}`, "error");
+		return;
+	}
+	const driftAfterFlush = checkStillSameSource(leafBeforeFlush);
+	if (driftAfterFlush) {
+		report(ctx, `Rollover aborted because ${driftAfterFlush}.`, "warning");
+		return;
+	}
+	try {
+		const st = lstatSync(oldSessionFile);
+		if (st.isSymbolicLink() || !st.isFile()) {
+			report(ctx, "Cannot roll over: current session path must be a regular file (not a symlink).", "error");
+			return;
+		}
+		oldSessionFile = realpathSync(oldSessionFile);
+	} catch (error) {
+		report(ctx, `Cannot roll over: source session file is unavailable (${error instanceof Error ? error.message : String(error)}).`, "error");
+		return;
+	}
+
+	const branch = ctx.sessionManager.getBranch() as unknown as BranchEntryLike[];
+	const snapshot = runtime.snapshot(ctx);
+	const liveSegments = snapshot.state.segments.filter(segment => !segment.archived);
+	const hasNonActiveTrim = snapshot.activeStartIndex > 0;
+	if (liveSegments.length === 0 && !hasNonActiveTrim && !args.flags.has("force")) {
+		report(
+			ctx,
+			"Nothing to trim yet: no folded live segments on this branch. Run /autobio fold first, or pass /autobio roll --fold (or --force).",
+			"warning",
+		);
+		return;
+	}
+
+	const header = ctx.sessionManager.getHeader();
+	let built: ReturnType<typeof buildRolledOverSession>;
+	let sizes: { oldBytes: number; newBytes: number; copiedArtifactsDir?: string };
+	try {
+		built = buildRolledOverSession({
+			sessionId: sourceSessionId,
+			sessionFile: oldSessionFile,
+			cwd: header?.cwd ?? ctx.cwd,
+			title: header?.title ?? ctx.sessionManager.getSessionName(),
+			titleSource: header?.titleSource,
+			additionalDirectories: header?.additionalDirectories,
+			branch,
+			snapshot,
+			samplingOverrides: sm.getSamplingOverrides?.(),
+			now: runtime.deps.now,
+		});
+		sizes = writeRolledOverSessionFile(built);
+	} catch (error) {
+		report(ctx, `Rollover failed while preparing the new session: ${error instanceof Error ? error.message : String(error)}`, "error");
+		return;
+	}
+
+	// `ctx.switchSession` in omp 19.4.6 commits the session switch BEFORE awaiting transcript UI reload
+	// (`extension-ui-controller.ts:477-486`). Always check whether the host adopted `built.newSessionFile`
+	// on BOTH normal return and thrown error — NEVER unlink an already-adopted active journal!
+	let switchResult: { cancelled: boolean } | undefined;
+	let switchError: unknown;
+	try {
+		switchResult = await ctx.switchSession(built.newSessionFile);
+	} catch (error) {
+		switchError = error;
+	}
+	const adopted =
+		ctx.sessionManager.getSessionId() === built.newSessionId ||
+		sameSessionPath(ctx.sessionManager.getSessionFile(), built.newSessionFile);
+	if (!adopted) {
+		cleanupUnadoptedRollover(built.newSessionFile, sizes.copiedArtifactsDir);
+		if (switchError !== undefined) {
+			report(ctx, `Rollover failed while switching sessions: ${switchError instanceof Error ? switchError.message : String(switchError)}`, "error");
+		} else {
+			report(
+				ctx,
+				switchResult?.cancelled
+					? "Session rollover was cancelled; nothing changed."
+					: "Host did not switch to the rolled-over session; nothing changed.",
+				"warning",
+			);
+		}
+		return;
+	}
+
+	await runtime.rehydrate(ctx);
+	if (switchError !== undefined) {
+		report(
+			ctx,
+			`Switched to rolled-over session ${built.newSessionId}, but host transcript reload failed: ${switchError instanceof Error ? switchError.message : String(switchError)}. The new session is active and intact.`,
+			"warning",
+		);
+		return;
+	}
+
+	const s = built.stats;
+	const sizeSummary = sizes.oldBytes > 0 ? `${formatBytes(sizes.oldBytes)} → ${formatBytes(sizes.newBytes)}` : formatBytes(sizes.newBytes);
+	const plain = [
+		`Rolled over to lean session ${built.newSessionId} (${s.oldEntryCount} → ${s.newEntryCount} entries, ${sizeSummary}).`,
+		`Kept ${s.keptTurnCount} verbatim turn(s) and ${s.segmentCount} memory segment(s); archive chain now spans ${s.totalArchivedTurns} turn(s) across ${s.archiveCount} file(s).`,
+		`Previous session preserved untouched at ${oldSessionFile}.`,
+	].join("\n");
+	const markdown = [
+		`- **Rolled over:** \`${built.newSessionId}\` (${s.oldEntryCount} → ${s.newEntryCount} entries, ${sizeSummary})`,
+		`- **Preserved:** ${s.keptTurnCount} verbatim turn(s), ${s.segmentCount} memory segment(s)`,
+		`- **Archive chain:** ${s.totalArchivedTurns} archived turn(s) across ${s.archiveCount} file(s) (searchable via \`autobio_search\` / \`autobio_read\` / \`autobio_scout\`)`,
+		`- **Previous session:** \`${oldSessionFile}\` (untouched; linked via \`parentSession\`)`,
+	].join("\n");
+	reportBlock(pi, ctx, "autobio-roll", plain, markdown);
 }
 
 async function migrate(pi: ExtensionAPI, runtime: AutobioRuntime, ctx: ExtensionCommandContext, args: ParsedArgs): Promise<void> {
@@ -539,6 +778,9 @@ async function run(pi: ExtensionAPI, runtime: AutobioRuntime, raw: string, ctx: 
 			reportBlock(pi, ctx, "autobio-fold", text, text, failed ? "warning" : "info");
 			break;
 		}
+		case "roll":
+			await roll(pi, runtime, ctx, args);
+			break;
 		case "enable":
 			await runtime.updateSessionConfig(ctx, { enabled: true });
 			report(
@@ -575,10 +817,14 @@ async function run(pi: ExtensionAPI, runtime: AutobioRuntime, raw: string, ctx: 
 			break;
 		}
 		case "reset-state": {
-			const count = runtime.snapshot(ctx).state.segments.length;
-			runtime.resetState(ctx);
+			const dropArchived = args.flags.has("drop-archived");
+			const { dropped, keptArchived } = runtime.resetState(ctx, { dropArchived });
 			runtime.refreshWidget(ctx);
-			report(ctx, `Dropped ${count} memory segment(s) from the active view. Raw history is untouched and will be sent verbatim until the next fold.`, "warning");
+			const archiveNote =
+				keptArchived > 0
+					? ` Kept ${keptArchived} archived segment(s) from prior rolled-over session(s) (pass --drop-archived to drop them too); archive chain remains searchable.`
+					: "";
+			report(ctx, `Dropped ${dropped} memory segment(s) from the active view. Raw history is untouched.${archiveNote}`, "warning");
 			break;
 		}
 		default:

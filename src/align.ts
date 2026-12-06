@@ -186,7 +186,7 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 	const prefixCommitIndex = indexOf(state.prefixCommitLeafEntryId);
 	const foldCommitIndex = segments.length > 0 ? indexOf(state.commitLeafEntryId) : -1;
 	const unchanged: CompileContextResult = { changed: false, replacedSegmentIds: [], scrubbedAssistants: 0 };
-	if (segments.length === 0 && prefixCommitIndex < 0) return unchanged;
+	if (segments.length === 0 && prefixCommitIndex < 0 && !state.inheritedCompactionSummary) return unchanged;
 	if (!isValidAutobioState(state, entryIndexById, snapshot.turns)) {
 		return failOpen("fold state does not match the active branch");
 	}
@@ -225,12 +225,48 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 		}
 	}
 
-	// Per message: the segment whose block is emitted there, and whether the message itself is dropped.
-	const blockAt = new Map<number, FoldSegment>();
+	// Per message: the ordered memory blocks emitted right before it (archived or replacing a live span),
+	// plus any trailing archived blocks when no matched request message follows their anchor.
+	const blocksBefore = new Map<number, FoldSegment[]>();
+	const trailingBlocks: FoldSegment[] = [];
+	const queueBlock = (idx: number, segment: FoldSegment): void => {
+		if (idx >= messages.length) {
+			trailingBlocks.push(segment);
+			return;
+		}
+		const list = blocksBefore.get(idx);
+		if (list) list.push(segment);
+		else blocksBefore.set(idx, [segment]);
+	};
 	const dropped = new Uint8Array(messages.length);
 	const folded = new Uint8Array(records.length);
 	let r = 0;
 	for (const segment of segments) {
+		if (segment.archived) {
+			const anchorIndex = indexOf(segment.anchorEntryId);
+			if (anchorIndex < 0) {
+				return failOpen(`segment ${segment.id}: archive anchor ${segment.anchorEntryId ?? "(missing)"} is not on the active branch`);
+			}
+			let insertAt = -1;
+			for (let k = 0; k < records.length; k++) {
+				if (records[k]!.branchIndex > anchorIndex && messageOfRecord[k]! >= 0) {
+					insertAt = messageOfRecord[k]!;
+					break;
+				}
+			}
+			if (insertAt < 0) {
+				let lastPreMsg = -1;
+				for (let k = records.length - 1; k >= 0; k--) {
+					if (records[k]!.branchIndex < anchorIndex && messageOfRecord[k]! >= 0) {
+						lastPreMsg = messageOfRecord[k]!;
+						break;
+					}
+				}
+				insertAt = lastPreMsg + 1;
+			}
+			queueBlock(insertAt, segment);
+			continue;
+		}
 		const startIndex = indexOf(segment.startEntryId);
 		const endIndex = indexOf(segment.endEntryId);
 		while (r < records.length && records[r]!.branchIndex < startIndex) r++;
@@ -261,7 +297,7 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 				return failOpen(`segment ${segment.id}: unrecognized ${stranger.role} message inside its span`);
 			}
 		}
-		blockAt.set(lo, segment);
+		queueBlock(lo, segment);
 	}
 
 	const headEndIndex = indexOf(state.headEndEntryId);
@@ -310,22 +346,43 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 
 	const compiled: AgentMessage[] = [];
 	const replacedSegmentIds: string[] = [];
+	let prependedCompaction = false;
+	if (state.inheritedCompactionSummary && !messages.some(m => isRecord(m) && m.role === "compactionSummary")) {
+		const c = state.inheritedCompactionSummary;
+		const summaryMsg = {
+			role: "compactionSummary" as const,
+			summary: c.summary,
+			tokensBefore: c.tokensBefore,
+			timestamp: c.timestamp,
+			...(c.shortSummary !== undefined ? { shortSummary: c.shortSummary } : {}),
+			...(c.warning !== undefined ? { warning: c.warning } : {}),
+			...(c.method !== undefined ? { method: c.method } : {}),
+			...(c.tokensAfter !== undefined ? { tokensAfter: c.tokensAfter } : {}),
+		};
+		markPerCallContextMessage(summaryMsg);
+		compiled.push(summaryMsg);
+		prependedCompaction = true;
+	}
+	const emitSegment = (segment: FoldSegment): void => {
+		const block: UserMessage = {
+			role: "user",
+			content: renderMemorySegmentText(segment),
+			timestamp: segment.endTimestamp,
+		};
+		markPerCallContextMessage(block);
+		compiled.push(block);
+		replacedSegmentIds.push(segment.id);
+	};
 	for (let j = 0; j < messages.length; j++) {
-		const segment = blockAt.get(j);
-		if (segment) {
-			const block: UserMessage = {
-				role: "user",
-				content: renderMemorySegmentText(segment),
-				timestamp: segment.endTimestamp,
-			};
-			markPerCallContextMessage(block);
-			compiled.push(block);
-			replacedSegmentIds.push(segment.id);
+		const pending = blocksBefore.get(j);
+		if (pending) {
+			for (const segment of pending) emitSegment(segment);
 		}
 		const message = kept[j];
 		if (message) compiled.push(message);
 	}
+	for (const segment of trailingBlocks) emitSegment(segment);
 
-	if (replacedSegmentIds.length === 0 && scrubbedAssistants === 0) return unchanged;
+	if (replacedSegmentIds.length === 0 && scrubbedAssistants === 0 && !prependedCompaction) return unchanged;
 	return { messages: compiled, changed: true, replacedSegmentIds, scrubbedAssistants };
 }

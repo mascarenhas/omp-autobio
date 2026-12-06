@@ -16,10 +16,12 @@ import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { toolSchemaFragments } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { compileContextView } from "./align.ts";
+import { ArchiveCache, buildRetrievalSnapshot, type RetrievalRangeHint, type RetrievalSnapshotResult } from "./archive.ts";
 import {
 	buildActiveBranchSnapshot,
 	type CompiledContextMeasurement,
 	computeNonFoldableTokens,
+	countArchivedTurns,
 	countTokensExact,
 	type FixedOverheadBreakdown,
 	findOpenLoopAssistantIndices,
@@ -39,6 +41,7 @@ import {
 	shouldFoldUnfoldedRaw,
 } from "./config.ts";
 import {
+	ARCHIVE_ANCHOR_ENTRY_TYPE,
 	AUTOBIO_NUDGE_CUSTOM_TYPE,
 	AUTOBIO_PIN_CUSTOM_TYPE,
 	AUTOBIO_RESUME_CUSTOM_TYPE,
@@ -77,7 +80,7 @@ import type {
 	TransportSupport,
 } from "./types.ts";
 
-export { AUTOBIO_PIN_CUSTOM_TYPE, SUMMARIZE_RANGE_EVENT, runRangeSummary };
+export { ARCHIVE_ANCHOR_ENTRY_TYPE, AUTOBIO_PIN_CUSTOM_TYPE, SUMMARIZE_RANGE_EVENT, runRangeSummary };
 export type { SummarizeRangeEventPayload, SummarizeRangeOptions, SummarizeRangeResult };
 /** Seams for tests; production uses the host's scoped settings, `process.env` and pi-ai. */
 export interface AutobioDeps {
@@ -317,6 +320,7 @@ export class AutobioRuntime {
 	#snapshotCache:
 		| { sessionId: string; leafId: string | null; model: Model | undefined; pruneMark: number; retainedBudget: number | undefined; snapshot: ActiveBranchSnapshot }
 		| undefined;
+	readonly #archiveCache = new ArchiveCache();
 	#unsubscribeEvents: (() => void) | undefined;
 	readonly #activeRangeSummaries = new Set<AbortController>();
 	readonly #denseSingleSegments = new Set<string>();
@@ -594,6 +598,18 @@ export class AutobioRuntime {
 		const snapshot = buildActiveBranchSnapshot(branch, model, snapshotOptions);
 		this.#snapshotCache = { sessionId, leafId, model, pruneMark, retainedBudget, snapshot };
 		return snapshot;
+	}
+	/** Unified retrieval view spanning only the lineage-authorized `archiveChain` files overlapping `hint` plus the live branch. */
+	async retrievalSnapshot(ctx: ExtensionContext, hint: RetrievalRangeHint = {}): Promise<RetrievalSnapshotResult> {
+		return buildRetrievalSnapshot(this.snapshot(ctx), this.#archiveCache, hint, {
+			liveSessionFile: ctx.sessionManager.getSessionFile(),
+		});
+	}
+
+	/** Waits up to `ms` for any currently running fold to finish; returns true if idle, false if still in flight. */
+	async awaitInFlightFold(ms = 60_000): Promise<boolean> {
+		await this.#awaitFold(ms);
+		return !this.fold.inFlight;
 	}
 	/** The bound profile as it is on disk now; undefined when unbound, not yet written, or unparseable. */
 	loadProfile(ctx: ExtensionContext): LoadedAgentProfile | undefined {
@@ -884,6 +900,12 @@ export class AutobioRuntime {
 			localCompiledTokens: measured?.localCompiledTokens ?? 0,
 			tokenSource: measured?.tokenSource ?? "tokenizer",
 			segmentCount: measured?.snapshot.state.segments.length ?? 0,
+			...(measured?.snapshot.state.archiveChain?.length
+				? {
+						archiveCount: measured.snapshot.state.archiveChain.length,
+						archivedTurnCount: countArchivedTurns(measured.snapshot.state.archiveChain),
+					}
+				: {}),
 			suppression: { ...this.telemetry, settingsOverridden: [...this.telemetry.settingsOverridden] },
 		};
 	}
@@ -932,9 +954,17 @@ export class AutobioRuntime {
 		this.#snapshotCache = undefined;
 	}
 
-	/** Drops every memory segment from the active view; raw history and the profile digest are untouched. */
-	resetState(ctx: ExtensionContext): void {
+	/**
+	 * Drops live memory segments from the active view; raw history and the profile digest are untouched.
+	 * Archived segments from prior rolled-over sessions are kept by default (their raw entries live in
+	 * `archiveChain`, not the live transcript) unless `options.dropArchived` is explicitly set.
+	 */
+	resetState(ctx: ExtensionContext, options: { dropArchived?: boolean } = {}): { dropped: number; keptArchived: number } {
 		const live = this.snapshot(ctx).state;
+		const keptSegments = options.dropArchived
+			? []
+			: live.segments.filter(segment => segment.archived === true || segment.archivedStartEntryId !== undefined);
+		const dropped = live.segments.length - keptSegments.length;
 		this.#generation++;
 		this.fold.invalidate();
 		this.#abortRangeSummaries();
@@ -944,8 +974,8 @@ export class AutobioRuntime {
 		this.lastError = undefined;
 		this.appendState({
 			version: 1,
-			headEndEntryId: null,
-			segments: [],
+			headEndEntryId: keptSegments.length > 0 ? live.headEndEntryId : null,
+			segments: keptSegments,
 			// Segment ids stay unique across a reset, and every earlier reply predates the new prefix.
 			nextSeq: live.nextSeq,
 			commitLeafEntryId: null,
@@ -953,9 +983,12 @@ export class AutobioRuntime {
 			lastSystemPromptDigest: live.lastSystemPromptDigest ?? null,
 			lastHeadTokens: live.lastHeadTokens ?? null,
 			lastHeadModelKey: live.lastHeadModelKey ?? null,
+			...(live.archiveChain?.length ? { archiveChain: live.archiveChain } : {}),
+			...(live.inheritedCompactionSummary ? { inheritedCompactionSummary: live.inheritedCompactionSummary } : {}),
 			prefixGeneration: live.prefixGeneration + 1,
 			stats: { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
 		});
+		return { dropped, keptArchived: keptSegments.length };
 	}
 
 	/** Activates a staged fold if its CAS invariants still hold. Call only between prompts. */
@@ -1271,6 +1304,7 @@ export class AutobioRuntime {
 			if (this.active) this.publishStaged(ctx);
 			this.#generation++;
 			this.fold.invalidate();
+			this.#archiveCache.clear();
 			this.#suppression?.restore();
 			this.#suppression = undefined;
 			this.#unregisterRuntime();

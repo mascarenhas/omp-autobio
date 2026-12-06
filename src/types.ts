@@ -122,11 +122,67 @@ export interface EffectiveBudgets {
 	targetTokens: number;
 }
 
+export interface AutobioArchiveSpan {
+	/** Inclusive first persisted entry ID archived from this session. */
+	startEntryId: string;
+	/** Inclusive last persisted entry ID archived from this session. */
+	endEntryId: string;
+	/** 1-based global turn number of `startEntryId`. */
+	startTurn: number;
+	/** 1-based global turn number of `endEntryId`. */
+	endTurn: number;
+}
+
+export interface AutobioArchiveEntry {
+	/** Session header ID of the archived immutable session file. */
+	sessionId: string;
+	/** Absolute path to the archived `.jsonl` session file. */
+	sessionFile: string;
+	/** Leaf entry ID of the archived session at the moment of rollover (fences later forks/edits). */
+	leafEntryId: string;
+	/** First entry ID of the archived session's active visibility region at rollover time. */
+	activeStartEntryId?: string;
+	/** Disjoint chronological spans whose verbatim turns live exclusively in this archive file. */
+	spans: AutobioArchiveSpan[];
+	/** Epoch ms when the rollover archived this session. */
+	rolledAt: number;
+}
+
+export interface ArchiveAnchorRecord {
+	entryId: string;
+	branchIndex: number;
+	skippedTurns: number;
+	startTurn?: number;
+	endTurn?: number;
+}
+
+export interface InheritedCompactionSummary {
+	summary: string;
+	tokensBefore: number;
+	timestamp: number;
+	shortSummary?: string;
+	warning?: string;
+	method?: string;
+	tokensAfter?: number;
+}
+
 export interface FoldSegment {
 	id: string;
 	level: number;
+	/** Earliest raw entry ID on the live branch (or in the archive chain when `archived: true`). */
 	startEntryId: string;
+	/** Latest raw entry ID on the live branch (or in the archive chain when `archived: true`). */
 	endEntryId: string;
+	/**
+	 * When a Stage 2 halving merge combines an archived segment with a live segment, `startEntryId..endEntryId`
+	 * holds the live span to drop on the current branch while `archivedStartEntryId` preserves the true earliest
+	 * entry ID in `archiveChain` for verbatim retrieval.
+	 */
+	archivedStartEntryId?: string;
+	/** True when this segment's raw entries live in `archiveChain` rather than the current session file. */
+	archived?: true;
+	/** Entry ID of the `omp-autobio:archive-anchor` custom entry positioning this archived segment in the live branch. */
+	anchorEntryId?: string;
 	startTurn: number;
 	endTurn: number;
 	startTimestamp: number;
@@ -140,7 +196,6 @@ export interface FoldSegment {
 	childIds?: string[];
 	createdAt: number;
 }
-
 export interface RolloverNote {
 	text: string;
 	createdAt: number;
@@ -181,6 +236,10 @@ export interface AutobioStateV1 {
 	lastHeadTokens?: number | null;
 	/** Model key (`provider/id`) whose tokenizer produced `lastHeadTokens`. */
 	lastHeadModelKey?: string | null;
+	/** Ordered oldest-to-newest immutable prior sessions archived by `/autobio roll`. */
+	archiveChain?: AutobioArchiveEntry[];
+	/** Pre-Autobio native compaction summary carried across `/autobio roll`. */
+	inheritedCompactionSummary?: InheritedCompactionSummary;
 	prefixGeneration: number;
 	lastRolloverNote?: RolloverNote;
 	stats: AutobioStats;
@@ -255,6 +314,8 @@ export interface ActiveBranchSnapshot {
 	state: AutobioStateV1;
 	/** Newest session-local config patch entry after reset_boundary, if any. */
 	sessionConfigEntry?: AutobioSessionConfigEntry;
+	/** Archive-anchor markers on the active branch (advance global turn numbering across rolled-over spans). */
+	archiveAnchors?: ArchiveAnchorRecord[];
 }
 
 export interface PartitionPlan {
@@ -356,6 +417,10 @@ export interface RuntimeStatusSnapshot {
 	/** How `compiledTokens` was determined. */
 	tokenSource: ContextTokenSource;
 	segmentCount: number;
+	/** Number of rolled-over archive files in `state.archiveChain`. */
+	archiveCount?: number;
+	/** Total archived turns stored in `state.archiveChain`. */
+	archivedTurnCount?: number;
 	suppression: SuppressionTelemetry;
 }
 

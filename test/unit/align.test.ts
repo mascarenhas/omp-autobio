@@ -1389,4 +1389,135 @@ describe("compileContextView: generation-boundary scrubbing", () => {
 		const result = compileContextView({ messages: requestFor(branch), snapshot: buildActiveBranchSnapshot(branch), state });
 		expect(result).toEqual({ changed: false, replacedSegmentIds: [], scrubbedAssistants: 0 });
 	});
+
+	test("projects inherited compaction summaries and stored segments for Claude readers while leaving persisted state untouched", () => {
+		const claudeModel = {
+			id: "claude-haiku-5-5",
+			provider: "anthropic-api",
+			api: "anthropic-messages",
+			reasoning: true,
+		} as unknown as Model;
+		const nonClaudeModel = {
+			id: "deepseek-v4.1-flash",
+			provider: "opencode-go",
+			api: "openai-completions",
+			reasoning: true,
+		} as unknown as Model;
+		const branch: Entry[] = [user("u1", 10, "hi"), assistant("a1", 11, [text("done")]), user("u2", 20, "next")];
+		const rawSummary =
+			"Legend: `¶user:`, `¶think:`, `¶ai:`, and `¶call:` open user, assistant reasoning, assistant, and tool.\n¶user:earlier\u2588¶think:INHERITED-PRIVATE-COT\u2588¶ai:kept";
+		const state = stateWith({
+			segments: [
+				{
+					id: "L1-001",
+					level: 1,
+					startEntryId: "u1",
+					endEntryId: "a1",
+					startTurn: 1,
+					endTurn: 1,
+					startTimestamp: at(10),
+					endTimestamp: at(11),
+					rawTokens: 20,
+					summaryTokens: 10,
+					toolsUsed: [],
+					authoredByModel: "opencode-go/deepseek-v4.1-flash",
+					summary: "<think>STORED-SEG-COT</think>\nVisible segment memory.",
+					createdAt: at(12),
+				},
+			],
+			commitLeafEntryId: "a1",
+			inheritedCompactionSummary: {
+				summary: rawSummary,
+				shortSummary: "¶user:short\u2588¶think:SHORT-PRIVATE-COT\u2588¶ai:kept-short",
+				tokensBefore: 10_000,
+				timestamp: at(5),
+			},
+		});
+		const snapshot = buildActiveBranchSnapshot(branch, claudeModel);
+		const messages = requestFor(branch);
+
+		const forClaude = compileContextView({ messages, snapshot, state, model: claudeModel });
+		expect(forClaude.changed).toBe(true);
+		const comp = forClaude.messages![0] as unknown as { role: string; summary: string; shortSummary?: string };
+		expect(comp.role).toBe("compactionSummary");
+		expect(comp.summary).not.toContain("INHERITED-PRIVATE-COT");
+		expect(comp.summary).not.toContain("assistant reasoning, ");
+		expect(comp.summary).toContain("¶ai:kept");
+		expect(comp.shortSummary).not.toContain("SHORT-PRIVATE-COT");
+		expect(comp.shortSummary).toContain("¶ai:kept-short");
+		const segMsg = forClaude.messages![1] as unknown as { role: string; content: string };
+		expect(segMsg.content).toContain("Visible segment memory.");
+		expect(segMsg.content).not.toContain("STORED-SEG-COT");
+		// Persisted state on disk stays intact for non-Claude readers.
+		expect(state.inheritedCompactionSummary!.summary).toBe(rawSummary);
+		const forOther = compileContextView({ messages, snapshot, state, model: nonClaudeModel });
+		const otherComp = forOther.messages![0];
+		const otherSeg = forOther.messages![1];
+		expect(otherComp?.role === "compactionSummary" ? otherComp.summary : "").toBe(rawSummary);
+		expect(otherSeg?.role === "user" ? otherSeg.content : "").toContain("STORED-SEG-COT");
+	});
+
+	test("fail-open alignment still withholds unfiltered autobio_read tool results for Claude readers", () => {
+		const claudeModel = {
+			id: "claude-haiku-5-5",
+			provider: "anthropic-api",
+			api: "anthropic-messages",
+			reasoning: true,
+		} as unknown as Model;
+		const branch: Entry[] = [
+			user("u1", 10, "turn 1"),
+			assistant("a1", 11, [text("reply 1")]),
+			user("u2", 20, "read"),
+			assistant("a2", 21, [{ type: "toolCall", id: "tc1", name: "autobio_read", arguments: { fromTurn: 1, toTurn: 1 } }]),
+			{
+				type: "message",
+				id: "tr1",
+				timestamp: iso(22),
+				message: {
+					role: "toolResult",
+					toolCallId: "tc1",
+					toolName: "autobio_read",
+					content: [{ type: "text", text: "UNFILTERED-TAIL-COPY-SECRET" }],
+					isError: false,
+					timestamp: at(22),
+				},
+			},
+			assistant("a3", 23, [text("done")]),
+		];
+		const state = stateWith({
+			segments: [
+				{
+					id: "L1-001",
+					level: 1,
+					startEntryId: "u1",
+					endEntryId: "a1",
+					startTurn: 1,
+					endTurn: 1,
+					startTimestamp: at(10),
+					endTimestamp: at(11),
+					rawTokens: 20,
+					summaryTokens: 10,
+					toolsUsed: [],
+					authoredByModel: "opencode-go/deepseek-v4.1-flash",
+					summary: "Folded turn 1.",
+					createdAt: at(12),
+				},
+			],
+			commitLeafEntryId: "a1",
+		});
+		const snapshot = buildActiveBranchSnapshot(branch, claudeModel);
+		// Simulate an upstream extension rewriting a folded entry (`u1`) so compileContextView fails open.
+		const messages = requestFor(branch);
+		messages[0] = { ...messages[0]!, content: "rewritten-by-upstream-extension" } as AgentMessage;
+
+		const res = compileContextView({ messages, snapshot, state, model: claudeModel });
+		expect(res.failOpenReason).toContain("entry u1 (user)");
+		expect(res.changed).toBe(true);
+		expect(res.replacedSegmentIds).toEqual([]);
+		expect(res.messages).toBeDefined();
+		const serialized = JSON.stringify(res.messages);
+		expect(serialized).toContain("rewritten-by-upstream-extension");
+		expect(serialized).not.toContain("UNFILTERED-TAIL-COPY-SECRET");
+		expect(serialized).toContain("earlier unfiltered history retrieval omitted");
+	});
 });

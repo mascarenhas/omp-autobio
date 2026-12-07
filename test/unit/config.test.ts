@@ -7,6 +7,7 @@ import {
 	computeEffectiveBudgets,
 	DEFAULT_PROFILE_CONFIG,
 	formatModelKey,
+	omitsQuotedThinking,
 	rawMiddleAutoFoldFloor,
 	resolveAutobioConfig,
 	shouldFoldUnfoldedRaw,
@@ -378,5 +379,38 @@ describe("pauseNudgeMode validation and layering", () => {
 		const bad = resolveAutobioConfig({ cwd, configPath });
 		expect(bad.config.pauseNudgeMode).toBe("auto");
 		expect(bad.warnings.some(w => w.includes('invalid value for "pauseNudgeMode"'))).toBe(true);
+	});
+});
+
+describe("omitsQuotedThinking", () => {
+	test("enables CoT omission for Anthropic models (catalog and custom IDs) and cross-provider Claude, and keeps it off for others", () => {
+		expect(omitsQuotedThinking(undefined)).toBe(false);
+		expect(
+			omitsQuotedThinking({ provider: "anthropic", api: "anthropic-messages", id: "claude-opus-5-5", reasoning: true }),
+		).toBe(true);
+		expect(
+			omitsQuotedThinking({ provider: "anthropic", api: "anthropic-messages", id: "claude-fable-5-2", reasoning: true }),
+		).toBe(true);
+		expect(
+			omitsQuotedThinking({ provider: "anthropic", api: "anthropic-messages", id: "claude-haiku-5-5", reasoning: true }),
+		).toBe(true);
+		expect(
+			omitsQuotedThinking({ provider: "anthropic-api", api: "anthropic-messages", id: "claude-haiku-5-5", reasoning: true }),
+		).toBe(true);
+		expect(
+			omitsQuotedThinking({ provider: "anthropic-api", api: "anthropic-messages", id: "custom-future-model", reasoning: true }),
+		).toBe(true);
+		expect(
+			omitsQuotedThinking({ provider: "anthropic", api: "anthropic-messages", id: "custom-future-model", reasoning: true }),
+		).toBe(true);
+		expect(
+			omitsQuotedThinking({ provider: "aimlapi", api: "openai-completions", id: "claude-sonnet-4-20250514", reasoning: true }),
+		).toBe(true);
+		expect(
+			omitsQuotedThinking({ provider: "opencode-go", api: "openai-completions", id: "deepseek-v4.1-flash", reasoning: true }),
+		).toBe(false);
+		expect(
+			omitsQuotedThinking({ provider: "openai-codex", api: "openai-codex-responses", id: "gpt-6.2-astra", reasoning: true }),
+		).toBe(false);
 	});
 });

@@ -429,3 +429,47 @@ describe("runRangeSummary", () => {
 		expect(calls).toHaveLength(0);
 	});
 });
+
+describe("runRangeSummary Anthropic classifier-cot-extraction", () => {
+	test("omits thinking blocks and [my reasoning] legend for Anthropic models", async () => {
+		const claudeModel = {
+			id: "claude-fable-5-2",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			reasoning: true,
+			maxTokens: 128_000,
+			contextWindow: 1_000_000,
+		} as unknown as Model;
+		const iso = new Date(T0).toISOString();
+		const branch = [
+			pinEntry("pin1", 0, "FORK-ANCHOR", "fork:claude"),
+			{
+				type: "message",
+				id: "u1",
+				timestamp: iso,
+				message: { role: "user", content: "Investigate bug", timestamp: T0 + 60_000 },
+			},
+			{
+				type: "message",
+				id: "a1",
+				timestamp: iso,
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "PRIVATE-MERGE-COT-SECRET", thinkingSignature: "sig" },
+						{ type: "text", text: "VISIBLE-MERGE-FINDING" },
+					],
+					stopReason: "stop",
+					timestamp: T0 + 61_000,
+				},
+			},
+		] as BranchEntryLike[];
+		const { deps, calls } = makeDeps(branch, { budgetTokens: 350 }, { model: claudeModel });
+		const res = await runRangeSummary(deps);
+		expect(res.status).toBe("ok");
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.text).toContain("VISIBLE-MERGE-FINDING");
+		expect(calls[0]!.text).not.toContain("PRIVATE-MERGE-COT-SECRET");
+		expect(calls[0]!.text).not.toContain("[my reasoning]");
+	});
+});

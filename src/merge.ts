@@ -9,8 +9,8 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { countTokensExact, estimateMemorySegmentTokens, isPinnedRecord, segmentBranchEnd, segmentBranchStart } from "./branch.ts";
-import { checkTransportSupport, formatModelKey, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
+import { countTokensExact, estimateMemorySegmentTokens, isPinnedRecord, isProviderRefusalErrorText, segmentBranchEnd, segmentBranchStart } from "./branch.ts";
+import { checkTransportSupport, formatModelKey, omitsQuotedThinking, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
 import { FOLD_REASONING_HEADROOM_TOKENS, PREFLIGHT_RATIO, SECRETS_BLOCKED_REASON, type CompleteFn } from "./fold.ts";
 import {
 	buildRangeSummaryRequest,
@@ -20,7 +20,7 @@ import {
 	type FoldRequest,
 	type RangeSummaryItem,
 	renderTurnAsQuotedTranscript,
-	TURN_RENDER_LADDER,
+	turnRenderLadder,
 	validateSummaryResponse,
 } from "./prompts.ts";
 import type {
@@ -391,7 +391,18 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 				},
 			);
 		} catch (error) {
-			return { ok: false, failure: interruption() ?? { status: "error", reason: `range summary failed: ${errorMessage(error)}` } };
+			const interrupted = interruption();
+			if (interrupted) return { ok: false, failure: interrupted };
+			const msg = errorMessage(error);
+			const reason = `range summary failed: ${msg}`;
+			return {
+				ok: false,
+				failure: {
+					status: "error",
+					reason,
+					...(isProviderRefusalErrorText(msg) ? { modelReason: "range summary request was refused by the provider" } : {}),
+				},
+			};
 		}
 		if (response.usage) {
 			totalUsage.input += response.usage.input ?? 0;
@@ -406,11 +417,19 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 		if (interrupted) return { ok: false, failure: interrupted };
 		if (response.stopReason === "aborted") return { ok: false, failure: { status: "aborted", reason: "range summary aborted" } };
 		const validated = validateSummaryResponse(response, capturedModel.id);
-		if (!validated.ok) return { ok: false, failure: { status: "error", reason: validated.reason } };
+		if (!validated.ok) {
+			return {
+				ok: false,
+				failure: { status: "error", reason: validated.reason, ...(validated.modelReason ? { modelReason: validated.modelReason } : {}) },
+			};
+		}
 		if (validated.servedModel) lastServedModel = validated.servedModel;
 		return { ok: true, summary: validated.summary };
 	};
 
+	const omitThinking = omitsQuotedThinking(capturedModel);
+	const defaultThinkingChars = omitThinking ? 0 : DEFAULT_MAX_THINKING_CHARS;
+	const renderLadder = turnRenderLadder(omitThinking);
 	const itemTokens = (item: RangeSummaryItem, maxToolResultChars: number, maxThinkingChars: number): number => {
 		switch (item.kind) {
 			case "pin":
@@ -435,7 +454,7 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 	): { request: FoldRequest; maxTokens: number } | undefined => {
 		const visibleMax = outputReserve(goalTokens);
 		// Walk the render ladder only when all items can fit in one pass (default rung first; tighter rungs rescue lone huge turns).
-		const rungs = items.length === 1 && items[0]!.kind === "turn" ? TURN_RENDER_LADDER : TURN_RENDER_LADDER.slice(0, 1);
+		const rungs = items.length === 1 && items[0]!.kind === "turn" ? renderLadder : renderLadder.slice(0, 1);
 		for (const { maxToolResultChars, maxThinkingChars } of rungs) {
 			let bodyTokens = 0;
 			for (const item of items) bodyTokens += itemTokens(item, maxToolResultChars, maxThinkingChars);
@@ -449,6 +468,7 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 				isIntermediate: !isFinalPass,
 				maxToolResultChars,
 				maxThinkingChars,
+				omitThinking,
 			});
 			const inputTokens = countRequestTokensExact(request, capturedModel);
 			if (inputTokens + visibleMax <= requestLimit) {
@@ -458,6 +478,7 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 					inputTokens,
 					wireLimit,
 					FOLD_REASONING_HEADROOM_TOKENS,
+					deps.reasoning,
 				);
 				return { request, maxTokens };
 			}
@@ -469,9 +490,9 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 		items: readonly RangeSummaryItem[],
 		offset: number,
 	): { request: FoldRequest; count: number; maxTokens: number } | undefined => {
-		for (const { maxToolResultChars, maxThinkingChars } of TURN_RENDER_LADDER) {
+		for (const { maxToolResultChars, maxThinkingChars } of renderLadder) {
 			const isDefault =
-				maxToolResultChars === DEFAULT_MAX_TOOL_RESULT_CHARS && maxThinkingChars === DEFAULT_MAX_THINKING_CHARS;
+				maxToolResultChars === DEFAULT_MAX_TOOL_RESULT_CHARS && maxThinkingChars === defaultThinkingChars;
 			const maxCount = isDefault ? items.length - offset : 1;
 			let count = 0;
 			let passTokens = 0;
@@ -504,6 +525,7 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 					isIntermediate: true,
 					maxToolResultChars,
 					maxThinkingChars,
+					omitThinking,
 				});
 				const inputTokens = countRequestTokensExact(request, capturedModel);
 				let excess = inputTokens + visibleMax - requestLimit;
@@ -514,6 +536,7 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 						inputTokens,
 						wireLimit,
 						FOLD_REASONING_HEADROOM_TOKENS,
+						deps.reasoning,
 					);
 					return { request, count, maxTokens };
 				}
@@ -566,7 +589,7 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 		}
 		// Hierarchical map-reduce pass: condense contiguous chunks, then retry direct synthesis.
 		const prevTokens = currentItems.reduce(
-			(sum, item) => sum + itemTokens(item, DEFAULT_MAX_TOOL_RESULT_CHARS, DEFAULT_MAX_THINKING_CHARS),
+			(sum, item) => sum + itemTokens(item, DEFAULT_MAX_TOOL_RESULT_CHARS, defaultThinkingChars),
 			0,
 		);
 		const nextItems: RangeSummaryItem[] = [];
@@ -597,7 +620,7 @@ export async function runRangeSummary(deps: RangeSummaryDeps): Promise<Summarize
 			offset += chunk.count;
 		}
 		const nextTokens = nextItems.reduce(
-			(sum, item) => sum + itemTokens(item, DEFAULT_MAX_TOOL_RESULT_CHARS, DEFAULT_MAX_THINKING_CHARS),
+			(sum, item) => sum + itemTokens(item, DEFAULT_MAX_TOOL_RESULT_CHARS, defaultThinkingChars),
 			0,
 		);
 		if (nextItems.length >= currentItems.length && nextTokens >= prevTokens) {

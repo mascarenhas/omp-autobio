@@ -279,6 +279,7 @@ export class AutobioRuntime {
 	inactiveReason: string | undefined = "session not started";
 	unfitReason: string | undefined;
 	lastError: string | undefined;
+	lastErrorForModel: string | undefined;
 	#ctx: ExtensionContext | undefined;
 	/** The session's settings as last seen inside a handler scope; detached fold work reads it later. */
 	#settings: Settings | undefined;
@@ -494,6 +495,7 @@ export class AutobioRuntime {
 		this.#denseSingleSegments.clear();
 		this.unfitReason = undefined;
 		this.lastError = undefined;
+		this.lastErrorForModel = undefined;
 		this.#configured = true;
 		this.#model = ctx.model;
 
@@ -883,6 +885,7 @@ export class AutobioRuntime {
 			stagedFold: this.fold.stagedSummary,
 			unfitReason: this.unfitReason,
 			lastError: this.lastError,
+			...(this.lastErrorForModel !== undefined ? { lastErrorForModel: this.lastErrorForModel } : {}),
 			budgets: measured?.budgets,
 			headTokens: fixed + Math.max(0, (measured?.plan.headTokens ?? 0) - (measured?.contextMeasurement.scrubbedHeadTokens ?? 0)),
 			compactionSummaryTokens: measured?.snapshot.compactionSummaryTokens ?? 0,
@@ -972,6 +975,7 @@ export class AutobioRuntime {
 		this.#autoExhausted = undefined;
 		this.unfitReason = undefined;
 		this.lastError = undefined;
+		this.lastErrorForModel = undefined;
 		this.appendState({
 			version: 1,
 			headEndEntryId: keptSegments.length > 0 ? live.headEndEntryId : null,
@@ -1059,6 +1063,7 @@ export class AutobioRuntime {
 	#recordFoldOutcome(result: FoldResult): void {
 		this.unfitReason = result.status === "unfit" ? result.reason : undefined;
 		this.lastError = result.status === "error" ? result.reason : undefined;
+		this.lastErrorForModel = result.status === "error" ? (result.modelReason ?? result.reason) : undefined;
 	}
 
 	/** Agent- or operator-initiated fold. Runs to completion; the result activates between prompts. */

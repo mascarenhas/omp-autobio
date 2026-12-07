@@ -3,8 +3,8 @@
 
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { formatMissingArchivesWarning } from "./archive.ts";
-import { countTokensExact } from "./branch.ts";
-import { checkTransportSupport } from "./config.ts";
+import { countTokensExact, isProviderRefusalErrorText } from "./branch.ts";
+import { checkTransportSupport, omitsQuotedThinking } from "./config.ts";
 import type { AutobioRuntime } from "./index.ts";
 import { AgentProfileError, loadAgentProfile, readRawProfileHash, writeAgentProfile } from "./profile.ts";
 import { formatTimelineReport, readBranchPage, runParallelMemoryScouts, searchBranchRecordsAsync } from "./retrieval.ts";
@@ -115,8 +115,16 @@ export async function syncOwnedTools(pi: ExtensionAPI, enable: boolean): Promise
 }
 
 /** One-paragraph outcome of a fold for the tool result and the `/autobio fold` report. */
-export function describeFoldResult(result: FoldResult, deferred: boolean): string {
-	if (result.status !== "folded") return `Fold ${result.status}: ${result.reason}`;
+export function describeFoldResult(result: FoldResult, deferred: boolean, options?: { forModel?: boolean }): string {
+	if (result.status !== "folded") {
+		const reason = options?.forModel
+			? (result.modelReason ??
+				(isProviderRefusalErrorText(result.reason)
+					? "fold request was refused by the provider (see /autobio status for operator diagnostics)"
+					: result.reason))
+			: result.reason;
+		return `Fold ${result.status}: ${reason}`;
+	}
 	const added = (result.addedSegments ?? []).map(s => `${s.id} (turns ${s.startTurn}–${s.endTurn})`).join(", ");
 	const wire = result.wireTokensBefore !== undefined ? ` (provider-anchored ~${result.wireTokensBefore})` : "";
 	const size =
@@ -244,12 +252,13 @@ async function searchOp(
 	const { query, ...options } = p;
 	const warnPrefix = missingArchives.length > 0 ? `${formatMissingArchivesWarning(missingArchives)}\n\n` : "";
 	// Regular expressions run off the main thread with a hard deadline: a bad pattern cannot freeze the session.
-	const found = await searchBranchRecordsAsync(snapshot, snapshot.state, query, { ...options, signal });
+	const omitThinking = omitsQuotedThinking(ctx.model);
+	const found = await searchBranchRecordsAsync(snapshot, snapshot.state, query, { ...options, omitThinking, signal });
 	if (found.error) return fail(`${warnPrefix}${found.error}`);
 	if (found.hits.length === 0) {
 		return ok(
 			`${warnPrefix}No matches in ${snapshot.records.length} raw entries.`,
-			{ totalMatches: 0, ...(missingArchives.length > 0 ? { missingArchives } : {}) },
+			{ totalMatches: 0, ...(omitThinking ? { cotFiltered: true } : {}), ...(missingArchives.length > 0 ? { missingArchives } : {}) },
 			missingArchives.length === 0,
 		);
 	}
@@ -262,6 +271,7 @@ async function searchOp(
 		totalMatches: found.totalMatches,
 		truncated: found.truncated,
 		hits: found.hits,
+		...(omitThinking ? { cotFiltered: true } : {}),
 		...(missingArchives.length > 0 ? { missingArchives } : {}),
 	});
 }
@@ -275,13 +285,15 @@ async function readOp(runtime: AutobioRuntime, ctx: ExtensionContext, p: ReadPar
 		toEntryId: p.toEntryId,
 	});
 	const warnPrefix = missingArchives.length > 0 ? `${formatMissingArchivesWarning(missingArchives)}\n\n` : "";
-	const page = readBranchPage(snapshot, p);
+	const omitThinking = omitsQuotedThinking(ctx.model);
+	const page = readBranchPage(snapshot, { ...p, omitThinking });
 	if (page.error) return fail(`${warnPrefix}${page.error}`);
 	const footer = page.done ? "(end of selection)" : `(more: pass cursor "${page.nextCursor}" with the same selection)`;
 	return ok(`${warnPrefix}${page.text}\n\n${footer}`, {
 		entries: page.entries,
 		nextCursor: page.nextCursor,
 		done: page.done,
+		...(omitThinking ? { cotFiltered: true } : {}),
 		...(missingArchives.length > 0 ? { missingArchives } : {}),
 	});
 }
@@ -307,9 +319,11 @@ async function scoutOp(
 		toTurn: p.toTurn,
 	});
 	const warnPrefix = missingArchives.length > 0 ? `${formatMissingArchivesWarning(missingArchives)}\n\n` : "";
+	const scoutCotFiltered = omitsQuotedThinking(model) || omitsQuotedThinking(ctx.model);
 	const report = await runParallelMemoryScouts(snapshot, {
 		query: p.query,
 		model,
+		readerModel: ctx.model,
 		apiKey: ctx.modelRegistry.resolver(model, sessionId),
 		sessionId,
 		isSecretsEnabled: () => runtime.secretsEnabled(),
@@ -321,7 +335,11 @@ async function scoutOp(
 		completeFn: runtime.deps.complete,
 	});
 	if (report.status === "blocked" || report.status === "error") {
-		return fail(`${warnPrefix}Scouts ${report.status}: ${report.reason ?? "no reason given"}`, {
+		const safeReason =
+			report.reason && isProviderRefusalErrorText(report.reason)
+				? "scout request was refused by the provider"
+				: (report.reason ?? "no reason given");
+		return fail(`${warnPrefix}Scouts ${report.status}: ${safeReason}`, {
 			report,
 			...(missingArchives.length > 0 ? { missingArchives } : {}),
 		});
@@ -334,7 +352,7 @@ async function scoutOp(
 	const partial = report.status === "partial" ? `\nPARTIAL COVERAGE: ${report.reason ?? "some slices failed"}. Rerun on the missing turns or use autobio_search.` : "";
 	return ok(
 		`${warnPrefix}${findings.length ? findings.join("\n") : "No findings."}\n\n${coverage}${partial}`,
-		{ report, ...(missingArchives.length > 0 ? { missingArchives } : {}) },
+		{ report, ...(scoutCotFiltered ? { cotFiltered: true } : {}), ...(missingArchives.length > 0 ? { missingArchives } : {}) },
 		findings.length === 0 && !partial && missingArchives.length === 0,
 	);
 }
@@ -347,7 +365,7 @@ async function foldOp(
 ): Promise<ToolResult> {
 	const outcome = await runtime.requestFold(ctx, { force: p.force, note: p.note, tailTokens: p.tailTokens, signal });
 	const { result } = outcome;
-	const text = describeFoldResult(result, outcome.deferred);
+	const text = describeFoldResult(result, outcome.deferred, { forModel: true });
 	const details = {
 		status: result.status,
 		reason: result.reason,

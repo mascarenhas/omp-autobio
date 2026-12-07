@@ -344,6 +344,8 @@ export type FoldOutcomeStatus = "folded" | "noop" | "unfit" | "blocked" | "abort
 export interface FoldResult {
 	status: FoldOutcomeStatus;
 	reason: string;
+	/** Safe model-facing summary when `reason` carries a raw provider refusal diagnostic for operators. */
+	modelReason?: string;
 	/** True when Stage 2 stopped at `maxHalvingSteps` while another segment run remains reducible on a subsequent cycle. */
 	deferred?: boolean;
 	/** Provisional dense-singleton cache keys discovered on newly created segments; promote only when `state` is published. */
@@ -389,6 +391,8 @@ export interface RuntimeStatusSnapshot {
 	stagedFold?: StagedFoldSummary;
 	unfitReason?: string;
 	lastError?: string;
+	/** Safe model-facing summary of `lastError` when the underlying error was a provider refusal. */
+	lastErrorForModel?: string;
 	budgets?: EffectiveBudgets;
 	headTokens: number;
 	/** Estimated token cost of an active pre-Autobio native compaction summary, or 0. */
@@ -458,6 +462,8 @@ export interface SummarizeRangeOptions {
 export interface SummarizeRangeResult {
 	status: "ok" | "empty" | "blocked" | "aborted" | "unfit" | "error";
 	reason?: string;
+	/** Safe model-facing summary when `reason` carries a raw provider refusal diagnostic for operators. */
+	modelReason?: string;
 	summary?: string;
 	summaryTokens?: number;
 	/** Resolved inclusive start entry ID of the requested range. */

@@ -2,7 +2,8 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { isRecord } from "./branch.ts";
+import { defaultSupportedEffort, withoutUnverifiedThinking } from "@oh-my-pi/pi-catalog/model-thinking";
+import { isRecord, omitsQuotedThinking } from "./branch.ts";
 import { CONFIG_PATH_ENV, DEFAULT_CONFIG_PATH, WORKSPACE_CONFIG_REL } from "./env.ts";
 import type {
 	AutobioProfileConfig,
@@ -423,6 +424,8 @@ export function formatModelKey(model: Pick<Model, "provider" | "id">): string {
 	return `${model.provider}/${model.id}`;
 }
 
+export { omitsQuotedThinking };
+
 /**
  * Reasoning options for tool-less side calls (folds and scouts).
  * Caller-pinned effort wins; otherwise reasoning-capable models get `disableReasoning: true` so
@@ -451,13 +454,35 @@ export function sideCallReasoningOptions(
 }
 
 /**
+ * Effective reasoning effort `pi-ai`'s `streamSimple` will dispatch for a side call after applying
+ * `withoutUnverifiedThinking` and `normalizeMandatoryReasoningOptions` (`thinking.requiresEffort`
+ * without `suppressWhenOff` clamps `disableReasoning: true` to `defaultSupportedEffort(model)`).
+ */
+export function effectiveSideCallReasoning(
+	model: Model,
+	explicitReasoning?: SimpleStreamOptions["reasoning"],
+): SimpleStreamOptions["reasoning"] | undefined {
+	const opts = sideCallReasoningOptions(model, explicitReasoning);
+	const effortRequested = opts.reasoning !== undefined && !opts.disableReasoning;
+	const effectiveModel = effortRequested ? model : withoutUnverifiedThinking(model);
+	if (!effectiveModel.reasoning) return undefined;
+	if (effortRequested) return opts.reasoning;
+	if (!effectiveModel.thinking?.requiresEffort || effectiveModel.thinking.suppressWhenOff) return undefined;
+	return defaultSupportedEffort(effectiveModel);
+}
+
+/**
  * Output `maxTokens` passed to `completeSimple` for a side call whose visible reply needs
- * `visibleReserve` tokens. Adapters that bill thinking and visible text against the same wire cap
- * (including mandatory-thinking or `lowest-effort` routes that still emit a thinking preamble when
- * `disableReasoning` is set) receive `reasoningHeadroom`, bounded by `model.maxTokens` and the
- * remaining wire window. Adapters where `pi-ai` already inflates `maxTokens` with a thinking budget
- * (`anthropic-messages`, `google-generative-ai`, `google-vertex`, and `bedrock-converse-stream` in
- * `anthropic-adaptive` mode) receive the uninflated `visibleReserve` so headroom is not double-added.
+ * `visibleReserve` tokens. Reasoning models receive `reasoningHeadroom`, bounded by `model.maxTokens`
+ * and the remaining wire window, unless `pi-ai` will already inflate `maxTokens` with a thinking budget.
+ *
+ * In `pi-ai`'s `streamSimple`, `anthropic-messages`, `google-generative-ai`, `google-vertex`, and
+ * `bedrock-converse-stream` (`anthropic-adaptive`) inflate `maxTokens` when an effective reasoning
+ * effort survives normalization — either because the caller pinned `explicitReasoning` or because a
+ * mandatory-effort model (`thinking.requiresEffort` with `!thinking.suppressWhenOff`, e.g. Gemini 3+)
+ * clamps `disableReasoning: true` to its lowest supported effort. When reasoning stays off on the wire
+ * (including Claude adaptive-only `between_tools` / `effort: "low"` and `suppressWhenOff` models),
+ * `pi-ai` forwards `maxTokens` uninflated, so `sideCallWireMaxTokens` grants `reasoningHeadroom`.
  */
 export function sideCallWireMaxTokens(
 	model: Model,
@@ -465,15 +490,18 @@ export function sideCallWireMaxTokens(
 	inputTokens: number,
 	wireLimit: number,
 	reasoningHeadroom: number,
+	explicitReasoning?: SimpleStreamOptions["reasoning"],
 ): number {
 	const modelCap = model.maxTokens && model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY;
 	const base = Math.min(visibleReserve, modelCap);
 	if (!model.reasoning) return base;
+	const effectiveReasoning = effectiveSideCallReasoning(model, explicitReasoning);
 	const piAiInflatesThinkingBudget =
-		model.api === "anthropic-messages" ||
-		model.api === "google-generative-ai" ||
-		model.api === "google-vertex" ||
-		(model.api === "bedrock-converse-stream" && model.thinking?.mode === "anthropic-adaptive");
+		effectiveReasoning !== undefined &&
+		(model.api === "anthropic-messages" ||
+			model.api === "google-generative-ai" ||
+			model.api === "google-vertex" ||
+			(model.api === "bedrock-converse-stream" && model.thinking?.mode === "anthropic-adaptive"));
 	if (piAiInflatesThinkingBudget) return base;
 	const remainingWindow = Math.max(base, wireLimit - inputTokens);
 	return Math.min(base + reasoningHeadroom, modelCap, remainingWindow);

@@ -1,6 +1,13 @@
 import { type ApiKey, type AssistantMessage, completeSimple, type Model } from "@oh-my-pi/pi-ai";
-import { countArchivedTurns, estimateMemorySegmentTokens, findSegmentForEntry, partitionBranchForFold } from "./branch.ts";
-import { checkTransportSupport, formatModelKey, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
+import {
+	countArchivedTurns,
+	estimateMemorySegmentTokens,
+	findSegmentForEntry,
+	isProviderRefusalErrorText,
+	partitionBranchForFold,
+	projectRecordText,
+} from "./branch.ts";
+import { checkTransportSupport, formatModelKey, omitsQuotedThinking, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
 import type { CompleteFn } from "./fold.ts";
 import {
 	assistantText,
@@ -324,7 +331,13 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 		if (status.foldingInFlight) flags.push("folding in flight");
 		else if (status.stagedFold) flags.push("staged fold ready (publishes at turn end)");
 		if (status.unfitReason) flags.push(`unfit: ${status.unfitReason}`);
-		if (status.lastError) flags.push(`last error: ${status.lastError}`);
+		if (status.lastError) {
+			const candidate = status.lastErrorForModel ?? status.lastError;
+			const shownError = isProviderRefusalErrorText(candidate)
+				? "fold request was refused by the provider (see /autobio status for details)"
+				: candidate;
+			flags.push(`last error: ${shownError}`);
+		}
 		lines.push(`Runtime: ${flags.join(" · ")}`);
 		const suppression = status.suppression;
 		lines.push(
@@ -348,6 +361,8 @@ export interface SearchOptions {
 	limit?: number;
 	/** Approximate snippet size around the first match (default 240, cap 1_000). */
 	snippetChars?: number;
+	/** Apply reader CoT-extraction projection (omit interrupted-thinking, inline `<think>`, snapcompact `¶think:`, refusals). */
+	omitThinking?: boolean;
 }
 
 export interface AsyncSearchOptions extends Omit<SearchOptions, "query"> {
@@ -556,14 +571,17 @@ function prepareSearch(snapshot: ActiveBranchSnapshot, options: SearchOptions): 
 	const roles = options.role === undefined ? undefined : new Set([options.role].flat());
 	const fromTurn = options.fromTurn ?? 1;
 	const toTurn = options.toTurn ?? Number.MAX_SAFE_INTEGER;
+	const omitThinking = options.omitThinking === true;
 	const candidates: BranchMessageRecord[] = [];
 	const texts: string[] = [];
 	for (const record of snapshot.records) {
 		if (roles && !roles.has(record.role)) continue;
 		const turn = snapshot.turnByEntryId.get(record.entryId) ?? 0;
 		if (turn < fromTurn || turn > toTurn) continue;
+		const visible = projectRecordText(record, omitThinking);
+		if (!visible) continue;
 		candidates.push(record);
-		texts.push(record.plainText);
+		texts.push(visible);
 	}
 	return {
 		source,
@@ -581,14 +599,15 @@ function buildSearchResult(
 	prepared: PreparedSearch,
 	found: number[],
 ): SearchResult {
-	const { candidates, limit, snippetChars } = prepared;
+	const { candidates, texts, limit, snippetChars } = prepared;
 	const totalMatches = found.length / 4;
 	const hits: SearchHit[] = [];
 	for (let i = 0; i < found.length && hits.length < limit; i += 4) {
-		const record = candidates[found[i]!]!;
+		const candidateIdx = found[i]!;
+		const record = candidates[candidateIdx]!;
 		const matchOffset = found[i + 1]!;
 		const matchLength = found[i + 2]!;
-		const text = record.plainText;
+		const text = texts[candidateIdx]!;
 		const context = Math.floor(Math.max(0, snippetChars - matchLength) / 2);
 		const start = Math.max(0, matchOffset - context);
 		const end = Math.min(text.length, matchOffset + Math.min(matchLength, snippetChars) + context);
@@ -646,6 +665,8 @@ export interface ReadOptions extends RecordRangeOptions {
 	cursor?: string;
 	/** Page size in characters, headers included (default 12_000, cap 40_000). */
 	maxChars?: number;
+	/** Apply reader CoT-extraction projection (omit interrupted-thinking, inline `<think>`, snapcompact `¶think:`, refusals). */
+	omitThinking?: boolean;
 }
 
 export interface ReadPageEntry {
@@ -683,6 +704,7 @@ export function readBranchPage(snapshot: ActiveBranchSnapshot, options: ReadOpti
 	const range = resolveRecordRange(snapshot, options);
 	if ("error" in range) return failed(range.error);
 	const { records } = snapshot;
+	const omitThinking = options.omitThinking === true;
 	let index = range.start;
 	let offset = 0;
 	if (options.cursor !== undefined) {
@@ -691,7 +713,8 @@ export function readBranchPage(snapshot: ActiveBranchSnapshot, options: ReadOpti
 		index = Number(parsed[1]);
 		offset = Number(parsed[2]);
 		if (index < range.start || index > range.end) return failed(`cursor "${options.cursor}" is outside the requested range`);
-		if (offset > records[index]!.plainText.length) return failed(`cursor "${options.cursor}" is past the end of its entry`);
+		const cursorText = projectRecordText(records[index]!, omitThinking) ?? "";
+		if (offset > cursorText.length) return failed(`cursor "${options.cursor}" is past the end of its entry`);
 	}
 	const maxChars = Math.min(Math.max(Math.trunc(options.maxChars ?? DEFAULT_READ_CHARS), MIN_READ_CHARS), MAX_READ_CHARS);
 	const parts: string[] = [];
@@ -700,7 +723,7 @@ export function readBranchPage(snapshot: ActiveBranchSnapshot, options: ReadOpti
 
 	while (index <= range.end) {
 		const record = records[index]!;
-		const text = record.plainText;
+		const text = projectRecordText(record, omitThinking) ?? "";
 		const totalChars = text.length;
 		if (offset >= totalChars) {
 			index++;
@@ -735,7 +758,7 @@ export function readBranchPage(snapshot: ActiveBranchSnapshot, options: ReadOpti
 		offset = 0;
 	}
 	// Entries with nothing left to read do not keep the range open.
-	while (index <= range.end && offset >= records[index]!.plainText.length) {
+	while (index <= range.end && offset >= (projectRecordText(records[index]!, omitThinking) ?? "").length) {
 		index++;
 		offset = 0;
 	}
@@ -749,6 +772,10 @@ export interface ScoutOptions {
 	query: string;
 	/** Scout model (`scoutModel`, `@smol`, or the active model). */
 	model: Model;
+	/** Active session model that will receive the scout findings (its CoT-extraction policy also governs what may be returned). */
+	readerModel?: Model;
+	/** Explicitly force CoT-extraction omission even if neither `model` nor `readerModel` sets the flag. */
+	omitThinking?: boolean;
 	apiKey?: ApiKey;
 	/** Owning session ID; each scout gets a unique side `sessionId` derived from it. */
 	sessionId: string;
@@ -873,13 +900,17 @@ export async function runParallelMemoryScouts(snapshot: ActiveBranchSnapshot, op
 	// ~3 chars per token is a deliberately conservative sizing; the per-chunk preflight below is authoritative.
 	const hardChunkChars = options.maxChunkChars ?? Math.min(MAX_SCOUT_CHUNK_CHARS, Math.floor(windowTokens * 0.5 * 3));
 
+	const omitThinking =
+		options.omitThinking === true ||
+		omitsQuotedThinking(model) ||
+		(options.readerModel !== undefined && omitsQuotedThinking(options.readerModel));
 	let recordsTotal = 0;
 	let totalChars = 0;
 	for (let i = range.start; i <= range.end; i++) {
-		const length = snapshot.records[i]!.plainText.length;
-		if (length === 0) continue;
+		const text = projectRecordText(snapshot.records[i]!, omitThinking);
+		if (!text) continue;
 		recordsTotal++;
-		totalChars += Math.min(length, maxEntryChars) + SCOUT_ENTRY_OVERHEAD_CHARS;
+		totalChars += Math.min(text.length, maxEntryChars) + SCOUT_ENTRY_OVERHEAD_CHARS;
 	}
 	if (recordsTotal === 0) return empty("ok", "no text entries in the requested range");
 
@@ -890,8 +921,9 @@ export async function runParallelMemoryScouts(snapshot: ActiveBranchSnapshot, op
 	let currentChars = 0;
 	for (let i = range.start; i <= range.end; i++) {
 		const record = snapshot.records[i]!;
-		if (record.plainText.length === 0) continue;
-		const size = Math.min(record.plainText.length, maxEntryChars) + SCOUT_ENTRY_OVERHEAD_CHARS;
+		const text = projectRecordText(record, omitThinking);
+		if (!text) continue;
+		const size = Math.min(text.length, maxEntryChars) + SCOUT_ENTRY_OVERHEAD_CHARS;
 		const isLastChunk = chunks.length === scoutCount - 1;
 		if (current.length > 0 && (currentChars + size > hardChunkChars || (!isLastChunk && currentChars >= softChunkChars))) {
 			chunks.push(current);
@@ -943,6 +975,7 @@ export async function runParallelMemoryScouts(snapshot: ActiveBranchSnapshot, op
 			records,
 			turnByEntryId: snapshot.turnByEntryId,
 			maxEntryChars,
+			omitThinking,
 		});
 		const inputTokens = countRequestTokensExact(request, model);
 		if (inputTokens + SCOUT_OUTPUT_TOKENS > requestLimit) {
@@ -986,19 +1019,25 @@ export async function runParallelMemoryScouts(snapshot: ActiveBranchSnapshot, op
 		if (!parsed.ok) return failed("error", parsed.reason);
 
 		const recordById = new Map(records.map(record => [record.entryId, record]));
-		const normalizedText = new Map<string, string>();
+		const normalizedVisible = new Map<string, string>();
+		const normalizedRaw = new Map<string, string>();
 		const seen = new Set<string>();
 		const findings: ScoutFinding[] = [];
 		report.droppedUnverified = parsed.malformed;
 		for (const raw of parsed.findings) {
 			const record = recordById.get(raw.entryId);
 			const quote = normalizeQuoteText(raw.quote);
-			let haystack = record && normalizedText.get(record.entryId);
-			if (record && haystack === undefined) {
-				haystack = normalizeQuoteText(record.plainText);
-				normalizedText.set(record.entryId, haystack);
+			let visibleHaystack = record && normalizedVisible.get(record.entryId);
+			let rawHaystack = record && normalizedRaw.get(record.entryId);
+			if (record && visibleHaystack === undefined) {
+				visibleHaystack = normalizeQuoteText(projectRecordText(record, omitThinking) ?? "");
+				normalizedVisible.set(record.entryId, visibleHaystack);
 			}
-			if (!record || !quote || !haystack?.includes(quote)) {
+			if (record && rawHaystack === undefined) {
+				rawHaystack = normalizeQuoteText(record.plainText);
+				normalizedRaw.set(record.entryId, rawHaystack);
+			}
+			if (!record || !quote || !visibleHaystack?.includes(quote) || !rawHaystack?.includes(quote)) {
 				report.droppedUnverified++;
 				continue;
 			}

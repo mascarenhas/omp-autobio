@@ -9,8 +9,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
+import { convertToLlm, type ExtensionAPI, type ExtensionCommandContext, type ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -332,6 +333,8 @@ class FakeHost {
 	lastSideSignal: AbortSignal | undefined;
 	/** Optional custom fold summary prose for tests exercising specific compression ratios. */
 	foldResponder: ((call: FoldCall) => string) | undefined;
+	/** Optional raw side-call completion override (for simulating provider refusals or custom scout replies). */
+	completeOverride: CompleteFn | undefined;
 	onSettle: ((host: FakeHost) => void) | undefined;
 	/** Extra provider payload fields, as a provider adapter would add them. */
 	/** Result returned by the last `session_stop` hook (main sessions only, mirroring agent-session.ts). */
@@ -369,6 +372,7 @@ class FakeHost {
 		// A provider that answers late and ignores cancellation: the worst case for a cancelled fold.
 		const complete: CompleteFn = async (requestModel, context, callOptions) => {
 			this.lastSideSignal = callOptions?.signal;
+			if (this.completeOverride) return this.completeOverride(requestModel, context, callOptions);
 			const body = (context as Context).messages.map(message => (typeof message.content === "string" ? message.content : "")).join("\n");
 			if (JSON.stringify((context as Context).systemPrompt ?? "").includes("read-only retrieval scout")) {
 				this.scoutModels.push(requestModel);
@@ -589,7 +593,7 @@ class FakeHost {
 
 	async #execute(call: { id: string; name: string; arguments: Record<string, unknown> }): Promise<Record<string, unknown>> {
 		const tool = this.tools.get(call.name);
-		let result: { content: { type: string; text: string }[]; isError?: boolean };
+		let result: { content: { type: string; text: string }[]; details?: unknown; isError?: boolean };
 		if (!tool) result = { content: [{ type: "text", text: `ran ${call.name}` }] };
 		else {
 			const schema = tool.parameters as unknown as { parse: (value: unknown) => unknown };
@@ -602,6 +606,7 @@ class FakeHost {
 			toolCallId: call.id,
 			toolName: call.name,
 			content: result.content,
+			...(result.details !== undefined ? { details: result.details } : {}),
 			isError: result.isError === true,
 			timestamp: this.sm.tick(),
 		};
@@ -4164,5 +4169,191 @@ describe("v0.3.0: /autobio roll and archiveChain lifecycle", () => {
 		await h.command("roll --force");
 		expect(h.sm.getSessionFile()).toBe(adoptedFile);
 		expect(h.notices.at(-1)?.message).toContain("disk error before switch");
+	});
+});
+
+describe("v0.3.1: Anthropic reader policy across retrieval tools and refusal error isolation", () => {
+	test("keeps provider refusal text out of autobio_fold and autobio_timeline model outputs while preserving /autobio status diagnostics, and applies Claude reader policy to search/read/scout", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 6_000, tailTokens: 400 });
+		let refuseFold = true;
+		const h = await host(ws, {
+			model: SIGNED,
+			kind: "main",
+			hasUI: true,
+		});
+		h.completeOverride = async (requestModel, context) => {
+			if (refuseFold) {
+				return {
+					role: "assistant",
+					content: [],
+					api: requestModel.api,
+					provider: requestModel.provider,
+					model: requestModel.id,
+					usage: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					stopReason: "error",
+					errorMessage:
+						"Refusal (reasoning_extraction): This request was blocked as it seems to violate Anthropic's Terms of Service restrictions on reverse engineering or duplicating model outputs.",
+					stopDetails: { type: "refusal", category: "reasoning_extraction" },
+					timestamp: Date.now(),
+				} as unknown as AssistantMessage;
+			}
+			const text = String(context.messages[0]?.content ?? "");
+			expect(text).not.toContain("INTERRUPTED-LIVE-SECRET");
+			expect(text).not.toContain("BLOCK2-THINK-SECRET");
+			return {
+				role: "assistant",
+				content: [{ type: "text", text: JSON.stringify({ findings: [{ entryId: "e2", quote: "BLOCK2-THINK-SECRET", relevance: "bad" }] }) }],
+				api: requestModel.api,
+				provider: requestModel.provider,
+				model: requestModel.id,
+				usage: { input: 50, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 70, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "stop",
+				timestamp: Date.now(),
+			} as unknown as AssistantMessage;
+		};
+		h.smol = OTHER;
+
+		// Add turns including an interrupted-thinking custom message and multi-block assistant <think>.
+		await h.prompt(turnText(1), [{ text: "first visible" }]);
+		h.sm.appendCustomMessageEntry("interrupted-thinking", "INTERRUPTED-LIVE-SECRET", false);
+		await h.prompt(turnText(2), [{ text: "visible-block-1" }, { text: "<think>BLOCK2-THINK-SECRET</think>\nvisible-block-2" }]);
+
+		// 1. Refused autobio_fold tool returns safe model-facing error; operator /autobio status keeps full diagnostic.
+		const foldRes = await h.callTool("autobio_fold", { force: true });
+		expect(foldRes.isError).toBe(true);
+		expect(foldRes.text).toContain("refused by the provider");
+		expect(foldRes.text).not.toContain("reasoning_extraction");
+		expect(foldRes.text).not.toContain("Terms of Service");
+
+		const timelineRes = await h.callTool("autobio_timeline", {});
+		expect(timelineRes.text).toContain("refused by the provider");
+		expect(timelineRes.text).not.toContain("reasoning_extraction");
+		expect(timelineRes.text).not.toContain("Terms of Service");
+
+		await h.command("status");
+		const statusCard = h.sentMessages.at(-1)?.content ?? "";
+		expect(statusCard).toContain("reasoning_extraction");
+
+		// 2. Live search, read, and scout (running on non-Claude @smol) enforce Claude's reader policy.
+		refuseFold = false;
+		const searchHidden = await h.callTool("autobio_search", { query: "INTERRUPTED-LIVE-SECRET" });
+		expect(searchHidden.text).toContain("No matches");
+		const searchBlock2 = await h.callTool("autobio_search", { query: "BLOCK2-THINK-SECRET" });
+		expect(searchBlock2.text).toContain("No matches");
+		const readAll = await h.callTool("autobio_read", { fromTurn: 1, toTurn: 5 });
+		expect(readAll.text).toContain("visible-block-2");
+		expect(readAll.text).not.toContain("INTERRUPTED-LIVE-SECRET");
+		expect(readAll.text).not.toContain("BLOCK2-THINK-SECRET");
+		const scoutRes = await h.callTool("autobio_scout", { query: "secrets" });
+		expect(scoutRes.text).not.toContain("BLOCK2-THINK-SECRET");
+		expect(scoutRes.text).toContain("No findings");
+	});
+
+	test("retains structured safe refusal on autobio_timeline for category-less refusals without reasoning_extraction keyword", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 6_000, tailTokens: 400 });
+		const h = await host(ws, { model: SIGNED, kind: "main", hasUI: true });
+		h.completeOverride = async requestModel =>
+			({
+				role: "assistant",
+				content: [],
+				api: requestModel.api,
+				provider: requestModel.provider,
+				model: requestModel.id,
+				usage: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "error",
+				errorMessage: "Output blocked by upstream policy boundary alpha-9.",
+				stopDetails: { type: "refusal" },
+				timestamp: Date.now(),
+			}) as unknown as AssistantMessage;
+		await h.prompt(turnText(1), [{ text: "reply 1" }]);
+		await h.prompt(turnText(2), [{ text: "reply 2" }]);
+		const foldRes = await h.callTool("autobio_fold", { force: true });
+		expect(foldRes.isError).toBe(true);
+		expect(foldRes.text).toContain("refused by the provider");
+		expect(foldRes.text).not.toContain("alpha-9");
+
+		const timelineRes = await h.callTool("autobio_timeline", {});
+		expect(timelineRes.text).toContain("refused by the provider");
+		expect(timelineRes.text).not.toContain("alpha-9");
+
+		await h.command("status");
+		const statusCard = h.sentMessages.at(-1)?.content ?? "";
+		expect(statusCard).toContain("alpha-9");
+	});
+
+	test("withholds persisted unfiltered autobio_read results after switching from non-Claude to Claude across live context, retrieval, and folds", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 6_000, tailTokens: 400 });
+		const h = await host(ws, { model: PERSONA, kind: "main", hasUI: true });
+
+		// Turn 1 under non-Claude PERSONA: interrupted-thinking exists and autobio_read copies it into a persisted toolResult.
+		await h.prompt(turnText(1), [{ text: "initial work" }]);
+		h.sm.appendCustomMessageEntry("interrupted-thinking", "SWITCH-MODEL-COT-SECRET", false);
+		await h.prompt("read raw history", [
+			{ tools: [{ name: "autobio_read", args: { fromTurn: 1, toTurn: 5 } }] },
+			{ text: "read completed" },
+		]);
+		// Under PERSONA, the persisted toolResult actually captured the unfiltered interrupted-thinking text.
+		expect(h.toolResults.at(-1)?.text).toContain("SWITCH-MODEL-COT-SECRET");
+
+		// Switch active session model to Claude (`SIGNED`) and verify ZERO leakage across all three boundaries:
+		h.model = SIGNED;
+		await h.emit("model_select", { model: SIGNED, previousModel: PERSONA, source: "set" });
+
+		// (a) Retained live toolResult in `compileContextView` (even before any fold runs!).
+		await h.prompt("continue on claude", [{ text: "continued" }]);
+		const liveMessages = h.wire.at(-1)?.messages ?? [];
+		const readResults1 = liveMessages.filter(m => m.role === "toolResult" && m.toolName === "autobio_read");
+		expect(readResults1).toHaveLength(1);
+		expect(JSON.stringify(readResults1[0])).not.toContain("SWITCH-MODEL-COT-SECRET");
+		expect(JSON.stringify(readResults1[0])).toContain("earlier unfiltered history retrieval omitted");
+		// Through real host `convertToLlm` for Claude, the entire wire payload contains zero copies of the secret.
+		const llmLive = JSON.stringify(convertToLlm(liveMessages as unknown as AgentMessage[], SIGNED));
+		expect(llmLive).not.toContain("SWITCH-MODEL-COT-SECRET");
+
+		// (b) Re-reading / searching persisted history under Claude cannot recover the copy from the old toolResult.
+		const searchCopy = await h.callTool("autobio_search", { query: "SWITCH-MODEL-COT-SECRET" });
+		expect(searchCopy.text).toContain("No matches");
+		const readCopy = await h.callTool("autobio_read", { fromTurn: 1, toTurn: 10 });
+		expect(readCopy.text).not.toContain("SWITCH-MODEL-COT-SECRET");
+		expect(readCopy.text).toContain("earlier unfiltered history retrieval omitted");
+
+		// (c) A fresh Claude `autobio_read` result IS marked `cotFiltered: true` and stays intact in live context.
+		await h.prompt("fresh read on claude", [
+			{ tools: [{ name: "autobio_read", args: { fromTurn: 1, toTurn: 1 } }] },
+			{ text: "fresh read ok" },
+		]);
+		await h.prompt("follow up", [{ text: "ok" }]);
+		const afterFreshMessages = h.wire.at(-1)?.messages ?? [];
+		const readResults2 = afterFreshMessages.filter(m => m.role === "toolResult" && m.toolName === "autobio_read");
+		expect(readResults2).toHaveLength(2);
+		expect(JSON.stringify(readResults2[0])).toContain("earlier unfiltered history retrieval omitted");
+		expect(JSON.stringify(readResults2[1])).toContain("initial work");
+		expect(JSON.stringify(readResults2[1])).not.toContain("earlier unfiltered history retrieval omitted");
+		const afterFreshLlm = JSON.stringify(convertToLlm(afterFreshMessages as unknown as AgentMessage[], SIGNED));
+		expect(afterFreshLlm).not.toContain("SWITCH-MODEL-COT-SECRET");
+		// (d) Folding under Claude withholds the old unfiltered retrieval toolResult from the fold prompt too.
+		const capturedFoldInputs: string[] = [];
+		h.completeOverride = async (requestModel, context) => {
+			capturedFoldInputs.push(JSON.stringify(context));
+			return {
+				role: "assistant",
+				content: [{ type: "text", text: "I folded the earlier turns cleanly." }],
+				api: requestModel.api,
+				provider: requestModel.provider,
+				model: requestModel.id,
+				usage: { input: 50, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 70, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "stop",
+				timestamp: Date.now(),
+			} as unknown as AssistantMessage;
+		};
+		await h.prompt(turnText(5), [{ text: "more work" }]);
+		await h.prompt(turnText(6), [{ text: "even more work" }]);
+		const foldOut = await h.callTool("autobio_fold", { force: true, tailTokens: 0 });
+		expect(foldOut.isError).toBeFalsy();
+		expect(foldOut.text).toContain("Folded into");
+		expect(capturedFoldInputs.length).toBeGreaterThan(0);
+		for (const input of capturedFoldInputs) {
+			expect(input).not.toContain("SWITCH-MODEL-COT-SECRET");
+		}
 	});
 });

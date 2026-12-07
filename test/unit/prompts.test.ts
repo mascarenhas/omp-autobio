@@ -1,13 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { buildActiveBranchSnapshot, estimateTokensFromText } from "../../src/branch.ts";
+import { textWithoutThinking } from "@oh-my-pi/snapcompact";
+import { buildActiveBranchSnapshot, estimateTokensFromText, projectRecordText, PROVIDER_ERROR_NOT_EXECUTED_TEXT } from "../../src/branch.ts";
 import {
+	assistantText,
 	buildHalvingFoldRequest,
 	buildL1FoldRequest,
+	buildRangeSummaryRequest,
 	buildScoutRequest,
 	type FoldRequest,
+	INTERRUPTED_THINKING_CUSTOM_TYPE,
 	parseScoutFindings,
 	renderTurnAsQuotedTranscript,
+	stripLeadingThinkTags,
+	stripSnapcompactThinking,
 	validateSummaryResponse,
 } from "../../src/prompts.ts";
 import type { FoldSegment, TurnUnit } from "../../src/types.ts";
@@ -273,5 +279,303 @@ describe("validateSummaryResponse", () => {
 		expect(validateSummaryResponse(withTool, "m1").ok).toBe(false);
 		expect(validateSummaryResponse(reply([{ type: "text", text: "   \n" }]), "m1").ok).toBe(false);
 		expect(validateSummaryResponse(reply([{ type: "thinking", thinking: "only thoughts" }]), "m1").ok).toBe(false);
+	});
+});
+
+describe("classifier-cot-extraction omission (Anthropic)", () => {
+	test("omitThinking removes [my reasoning] and legend across L1 head/pin/retained/slice, halving, and range summary", () => {
+		const turns = turnsOf(
+			{ id: "h1", user: "HEAD-Q", answer: "HEAD-A" },
+			{ id: "r1", user: "RET-Q", answer: "RET-A" },
+			{ id: "s1", user: "SLICE-Q", answer: "SLICE-A" },
+		);
+		const [head, retained, slice] = turns as [TurnUnit, TurnUnit, TurnUnit];
+		const seg1 = segmentOver("L1-001", 1, [retained], "I inspected the module.");
+		const seg2 = segmentOver("L1-002", 1, [slice], "I ran the tests.");
+
+		const l1 = buildL1FoldRequest({
+			sliceTurns: [slice],
+			headTurns: [head],
+			priorSegments: [],
+			priorRetainedTurns: [retained],
+			targetTokens: 400,
+			personaName: "Orion",
+			omitThinking: true,
+		});
+		const l1Text = requestText(l1);
+		expect(l1Text).not.toContain("[my reasoning]");
+		expect(l1Text).not.toContain("weighing options for");
+		expect(l1Text).not.toContain("my reasoning");
+		expect(l1.systemPrompt[0]).toContain("Blocks labelled [me] and [my tool call:");
+		expect(l1Text).toContain("HEAD-A");
+		expect(l1Text).toContain("RET-A");
+		expect(l1Text).toContain("SLICE-A");
+
+		const halve = buildHalvingFoldRequest({
+			segmentsToMerge: [seg1, seg2],
+			headTurns: [head],
+			targetTokens: 200,
+			nextLevel: 2,
+			omitThinking: true,
+		});
+		const halveText = requestText(halve);
+		expect(halveText).not.toContain("[my reasoning]");
+		expect(halveText).not.toContain("weighing options for h1");
+		expect(halveText).not.toContain("and reasoning");
+
+		const merge = buildRangeSummaryRequest({
+			anchorPin: head,
+			items: [{ kind: "turn", turn: slice }],
+			targetTokens: 300,
+			omitThinking: true,
+		});
+		const mergeText = requestText(merge);
+		expect(mergeText).not.toContain("[my reasoning]");
+		expect(mergeText).not.toContain("weighing options for");
+		expect(merge.systemPrompt[0]).toContain("Blocks labelled [me] and [my tool call:");
+	});
+
+	test("strips closed, nested, and unclosed leading <think> tags while leaving mid-prose mentions intact", () => {
+		expect(stripLeadingThinkTags("<think>secret cot</think>\nVisible answer mentions <think> tag.")).toBe(
+			"Visible answer mentions <think> tag.",
+		);
+		expect(stripLeadingThinkTags("<think>outer <think>inner</think> leaked outer</think>\nVisible")).toBe("Visible");
+		expect(stripLeadingThinkTags("<thinking>outer <think>inner</think> outer</thinking>  <antml:thinking>b</antml:thinking>\nVisible")).toBe(
+			"Visible",
+		);
+		// Interrupted / unclosed leading reasoning fails closed to empty string.
+		expect(stripLeadingThinkTags("<think>interrupted private reasoning without closing")).toBe("");
+		expect(stripLeadingThinkTags("<think>outer <think>inner</think> unclosed outer")).toBe("");
+		expect(stripLeadingThinkTags("<think>closed</think>\n<thinking>unclosed tail")).toBe("");
+	});
+
+	test("strips a <think> preamble split at every position (including tag delimiters) to exact Visible answer across summary, transcript, and retrieval", () => {
+		const samples = [
+			"<think>private</think>Visible answer",
+			"<think>private</think>\nVisible answer",
+			"<think>outer <think>inner</think> outer</think>Visible answer",
+		];
+		for (const full of samples) {
+			for (let split = 1; split < full.length; split++) {
+				const splitMsg = {
+					role: "assistant",
+					content: [
+						{ type: "text", text: full.slice(0, split) },
+						{ type: "text", text: full.slice(split) },
+					],
+					stopReason: "stop",
+					model: "claude-haiku-5-5",
+					timestamp: T0 + 1_000,
+				};
+				// 1. Summary boundary (`assistantText` and `validateSummaryResponse`).
+				expect(assistantText(splitMsg as unknown as AssistantMessage)).toBe("Visible answer");
+				const validated = validateSummaryResponse(splitMsg as unknown as AssistantMessage, "claude-haiku-5-5");
+				expect(validated).toEqual({ ok: true, summary: "Visible answer" });
+
+				// 2. Quoted transcript boundary (`renderTurnAsQuotedTranscript`).
+				const snap = buildActiveBranchSnapshot(
+					[
+						{ type: "message", id: "u1", timestamp: iso(T0), message: { role: "user", content: "hi", timestamp: T0 } },
+						{ type: "message", id: "a1", timestamp: iso(T0 + 1_000), message: splitMsg },
+					] as unknown as Parameters<typeof buildActiveBranchSnapshot>[0],
+				);
+				const rendered = renderTurnAsQuotedTranscript(snap.turns[0]!, 4_000, 0);
+				expect(rendered).toContain("[me]\nVisible answer");
+				expect(rendered).not.toContain("private");
+				expect(rendered).not.toContain("inner");
+				expect(rendered).not.toContain("<think");
+
+				// 3. Retrieval projection boundary (`projectRecordText`).
+				const assistantRec = snap.records.find(r => r.entryId === "a1")!;
+				expect(projectRecordText(assistantRec, true)).toBe("Visible answer");
+			}
+		}
+	});
+
+	test("preserves canonical newline separators between untouched text blocks in retrieval and transcript projection", () => {
+		const multiBlockMsg = {
+			role: "assistant",
+			content: [
+				{ type: "text", text: "Build passed." },
+				{ type: "text", text: "Tests passed." },
+			],
+			stopReason: "stop",
+			model: "claude-haiku-5-5",
+			timestamp: T0 + 1_000,
+		};
+		const snap = buildActiveBranchSnapshot(
+			[
+				{ type: "message", id: "u1", timestamp: iso(T0), message: { role: "user", content: "status?", timestamp: T0 } },
+				{ type: "message", id: "a1", timestamp: iso(T0 + 1_000), message: multiBlockMsg },
+			] as unknown as Parameters<typeof buildActiveBranchSnapshot>[0],
+		);
+		const assistantRec = snap.records.find(r => r.entryId === "a1")!;
+		expect(projectRecordText(assistantRec, false)).toBe("Build passed.\nTests passed.");
+		expect(projectRecordText(assistantRec, true)).toBe("Build passed.\nTests passed.");
+		const rendered = renderTurnAsQuotedTranscript(snap.turns[0]!, 4_000, 0);
+		expect(rendered).toContain("[me]\nBuild passed.\nTests passed.");
+	});
+
+	test("stripSnapcompactThinking matches @oh-my-pi/snapcompact textWithoutThinking across raw, █-normalized, and dimmed tool output", () => {
+		const samples = [
+			"Legend: `¶user:`, `¶think:`, `¶ai:`, and `¶call:` open user, assistant reasoning, assistant, and tool.\n¶user: hi\n¶think: secret\n¶ai: hello",
+			"¶user:hi\u2588¶think:private thought\u2588¶ai:done",
+			"¶user:hi\u2588¶think:private\u2588¶note: still inside thought\u2588¶ai:done",
+			"¶user:hi\u2588¶think:trailing private",
+			"¶call:bash\u2588<out>\u2588\u000e¶think: literal dimmed tool output must stay\u000f\u2588</out>\u2588¶think:real private cot\u2588¶ai:visible",
+		];
+		for (const sample of samples) {
+			expect(stripSnapcompactThinking(sample)).toBe(textWithoutThinking(sample));
+		}
+		expect(stripSnapcompactThinking(samples[1]!)).toBe("¶user:hi\u2588¶ai:done");
+		expect(stripSnapcompactThinking(samples[4]!)).toContain("literal dimmed tool output must stay");
+		expect(stripSnapcompactThinking(samples[4]!)).not.toContain("real private cot");
+	});
+
+	test("drops API refusals, neutralizes assistant_stop_error placeholders, and scrubs snapcompact/legacy refused tool results", () => {
+		const snap = buildActiveBranchSnapshot(
+			[
+				{ type: "message", id: "u1", timestamp: iso(T0), message: { role: "user", content: "check it", timestamp: T0 } },
+				{
+					type: "custom_message",
+					id: "it1",
+					timestamp: iso(T0 + 500),
+					customType: INTERRUPTED_THINKING_CUSTOM_TYPE,
+					content: "DEMOTED-INTERRUPTED-COT-SECRET",
+					display: false,
+				},
+				{
+					type: "message",
+					id: "a1",
+					timestamp: iso(T0 + 1000),
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "text", text: "PARTIAL-REFUSED-TEXT" },
+							{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "ls" } },
+						],
+						stopReason: "error",
+						errorMessage: "Refusal (reasoning_extraction): This request was blocked as it seems to violate Terms of Service",
+						stopDetails: { type: "refusal", category: "reasoning_extraction" },
+						timestamp: T0 + 1000,
+					},
+				},
+				{
+					type: "message",
+					id: "tr1",
+					timestamp: iso(T0 + 1100),
+					message: {
+						role: "toolResult",
+						toolCallId: "tc1",
+						toolName: "bash",
+						content: [
+							{
+								type: "text",
+								text: "Tool call was not executed because the provider stream ended with an error before the tool could run: Refusal (reasoning_extraction): blocked by Terms of Service",
+							},
+						],
+						details: { __synthetic: true, source: "assistant_stop_error", upstreamError: "Refusal (reasoning_extraction)" },
+						isError: true,
+						timestamp: T0 + 1100,
+					},
+				},
+				{
+					type: "message",
+					id: "tr2",
+					timestamp: iso(T0 + 1200),
+					message: {
+						role: "toolResult",
+						toolCallId: "tc2",
+						toolName: "autobio_fold",
+						content: [
+							{
+								type: "text",
+								text: 'Fold error: summary response ended with stopReason "error": Refusal (reasoning_extraction): This request was blocked as it seems to violate Anthropic\'s Terms of Service',
+							},
+						],
+						isError: true,
+						timestamp: T0 + 1200,
+					},
+				},
+				{
+					type: "message",
+					id: "a2",
+					timestamp: iso(T0 + 1300),
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "text", text: "<thinking>CODEX-INBAND-COT</thinking>\nREAL-VISIBLE-ANSWER" },
+							{ type: "text", text: "<think>SECOND-BLOCK-UNCLOSED-COT" },
+						],
+						stopReason: "stop",
+						timestamp: T0 + 1300,
+					},
+				},
+				{
+					type: "branch_summary",
+					id: "bs1",
+					timestamp: iso(T0 + 1500),
+					fromId: "u1",
+					summary: "¶user: earlier\u2588¶think: SNAPCOMPACT-COT-SECRET\u2588¶ai: SUMMARY-KEPT",
+				},
+			] as unknown as Parameters<typeof buildActiveBranchSnapshot>[0],
+		);
+		const rendered = snap.turns.map(t => renderTurnAsQuotedTranscript(t, 4_000, 0)).join("\n\n");
+		expect(rendered).not.toContain("DEMOTED-INTERRUPTED-COT-SECRET");
+		expect(rendered).not.toContain("PARTIAL-REFUSED-TEXT");
+		expect(rendered).not.toContain("CODEX-INBAND-COT");
+		expect(rendered).not.toContain("SECOND-BLOCK-UNCLOSED-COT");
+		expect(rendered).not.toContain("reasoning_extraction");
+		expect(rendered).not.toContain("Terms of Service");
+		expect(rendered).not.toContain("SNAPCOMPACT-COT-SECRET");
+		expect(rendered).toContain(PROVIDER_ERROR_NOT_EXECUTED_TEXT);
+		expect(rendered).toContain("REAL-VISIBLE-ANSWER");
+		expect(rendered).toContain("SUMMARY-KEPT");
+	});
+
+	test("validateSummaryResponse strips inline <think> tags, rejects thought-only replies, and returns safe modelReason on refusals", () => {
+		const withThink = {
+			role: "assistant",
+			content: [
+				{ type: "text", text: "<think>outer <think>inner</think> leaked</think>\nFirst-person memory." },
+				{ type: "text", text: " <thinking>extra</thinking> Continued." },
+			],
+			stopReason: "stop",
+			model: "claude-haiku-5-5",
+		} as unknown as AssistantMessage;
+		const okRes = validateSummaryResponse(withThink, "claude-haiku-5-5");
+		expect(okRes.ok).toBe(true);
+		if (okRes.ok) {
+			expect(okRes.summary).toBe("First-person memory. Continued.");
+		}
+
+		const thoughtOnly = {
+			role: "assistant",
+			content: [{ type: "text", text: "<think>unclosed private reasoning" }],
+			stopReason: "stop",
+			model: "claude-haiku-5-5",
+		} as unknown as AssistantMessage;
+		expect(validateSummaryResponse(thoughtOnly, "claude-haiku-5-5")).toEqual({
+			ok: false,
+			reason: "summary response contained no prose",
+		});
+
+		const refusal = {
+			role: "assistant",
+			content: [],
+			stopReason: "error",
+			errorMessage: "Refusal (reasoning_extraction): This request was blocked as it seems to violate Anthropic's Terms of Service",
+			stopDetails: { type: "refusal", category: "reasoning_extraction" },
+			model: "claude-haiku-5-5",
+		} as unknown as AssistantMessage;
+		const refRes = validateSummaryResponse(refusal, "claude-haiku-5-5");
+		expect(refRes.ok).toBe(false);
+		if (!refRes.ok) {
+			expect(refRes.providerRefusal).toBe(true);
+			expect(refRes.reason).toContain("reasoning_extraction");
+			expect(refRes.modelReason).toBeDefined();
+			expect(refRes.modelReason!).not.toContain("reasoning_extraction");
+			expect(refRes.modelReason!).not.toContain("Terms of Service");
+		}
 	});
 });

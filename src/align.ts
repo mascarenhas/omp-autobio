@@ -8,9 +8,14 @@ import {
 	findOpenLoopAssistantIndices,
 	isEmptyFailedAssistant,
 	isRecord,
+	isUnfilteredRetrievalToolResult,
 	isValidAutobioState,
+	omitsQuotedThinking,
+	projectToolResultMessage,
 	renderMemorySegmentText,
 	scrubPreChangeAssistant,
+	stripLeadingThinkTags,
+	stripSnapcompactThinking,
 } from "./branch.ts";
 import type { ActiveBranchSnapshot, AutobioStateV1, BranchMessageRecord, FoldSegment } from "./types.ts";
 
@@ -154,9 +159,6 @@ function isHostOmittedAssistant(message: Record<string, unknown>): boolean {
 // Pre-change assistant scrubbing (`scrubPreChangeAssistant`, `carriesReasoningFloor`,
 // `dropEncryptedResponsesReasoning`) is shared from `./branch.ts` so local token accounting
 // matches `compileContextView` identically.
-function failOpen(reason: string): CompileContextResult {
-	return { changed: false, replacedSegmentIds: [], scrubbedAssistants: 0, failOpenReason: reason };
-}
 
 /**
  * Compiles the per-request view: each folded segment's span of persisted messages becomes one
@@ -185,8 +187,29 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 	const indexOf = (entryId: string | null | undefined) => (entryId ? (entryIndexById.get(entryId) ?? -1) : -1);
 	const prefixCommitIndex = indexOf(state.prefixCommitLeafEntryId);
 	const foldCommitIndex = segments.length > 0 ? indexOf(state.commitLeafEntryId) : -1;
+	const omitThinking = omitsQuotedThinking(options.model);
+	const failOpen = (reason: string): CompileContextResult => {
+		if (omitThinking) {
+			let scrubbedCount = 0;
+			const filtered = messages.map(message => {
+				if (isRecord(message) && isUnfilteredRetrievalToolResult(message)) {
+					scrubbedCount++;
+					return projectToolResultMessage(message, true) as unknown as AgentMessage;
+				}
+				return message;
+			});
+			if (scrubbedCount > 0) {
+				return { messages: filtered, changed: true, replacedSegmentIds: [], scrubbedAssistants: 0, failOpenReason: reason };
+			}
+		}
+		return { changed: false, replacedSegmentIds: [], scrubbedAssistants: 0, failOpenReason: reason };
+	};
+	const hasUnfilteredRetrieval =
+		omitThinking && messages.some(m => isRecord(m) && isUnfilteredRetrievalToolResult(m));
 	const unchanged: CompileContextResult = { changed: false, replacedSegmentIds: [], scrubbedAssistants: 0 };
-	if (segments.length === 0 && prefixCommitIndex < 0 && !state.inheritedCompactionSummary) return unchanged;
+	if (segments.length === 0 && prefixCommitIndex < 0 && !state.inheritedCompactionSummary && !hasUnfilteredRetrieval) {
+		return unchanged;
+	}
 	if (!isValidAutobioState(state, entryIndexById, snapshot.turns)) {
 		return failOpen("fold state does not match the active branch");
 	}
@@ -312,10 +335,16 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 	// What each request message becomes: itself, a scrubbed copy, or nothing.
 	const kept: (AgentMessage | undefined)[] = new Array(messages.length);
 	let scrubbedAssistants = 0;
+	let scrubbedRetrievals = 0;
 	for (let j = 0; j < messages.length; j++) {
 		const message = messages[j]!;
 		const recordIndex = recordOfMessage[j]!;
 		if (dropped[j] || (recordIndex >= 0 && folded[recordIndex])) continue;
+		if (omitThinking && isRecord(message) && isUnfilteredRetrievalToolResult(message)) {
+			kept[j] = projectToolResultMessage(message, true) as unknown as AgentMessage;
+			scrubbedRetrievals++;
+			continue;
+		}
 		kept[j] = message;
 		if (recordIndex < 0 || message.role !== "assistant") continue;
 		const record = records[recordIndex]!;
@@ -349,12 +378,19 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 	let prependedCompaction = false;
 	if (state.inheritedCompactionSummary && !messages.some(m => isRecord(m) && m.role === "compactionSummary")) {
 		const c = state.inheritedCompactionSummary;
+		const summary = omitThinking ? stripSnapcompactThinking(stripLeadingThinkTags(c.summary)) : c.summary;
+		const shortSummary =
+			c.shortSummary !== undefined
+				? omitThinking
+					? stripSnapcompactThinking(stripLeadingThinkTags(c.shortSummary))
+					: c.shortSummary
+				: undefined;
 		const summaryMsg = {
 			role: "compactionSummary" as const,
-			summary: c.summary,
+			summary,
 			tokensBefore: c.tokensBefore,
 			timestamp: c.timestamp,
-			...(c.shortSummary !== undefined ? { shortSummary: c.shortSummary } : {}),
+			...(shortSummary !== undefined ? { shortSummary } : {}),
 			...(c.warning !== undefined ? { warning: c.warning } : {}),
 			...(c.method !== undefined ? { method: c.method } : {}),
 			...(c.tokensAfter !== undefined ? { tokensAfter: c.tokensAfter } : {}),
@@ -366,7 +402,7 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 	const emitSegment = (segment: FoldSegment): void => {
 		const block: UserMessage = {
 			role: "user",
-			content: renderMemorySegmentText(segment),
+			content: renderMemorySegmentText(segment, { omitThinking }),
 			timestamp: segment.endTimestamp,
 		};
 		markPerCallContextMessage(block);
@@ -383,6 +419,8 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 	}
 	for (const segment of trailingBlocks) emitSegment(segment);
 
-	if (replacedSegmentIds.length === 0 && scrubbedAssistants === 0 && !prependedCompaction) return unchanged;
+	if (replacedSegmentIds.length === 0 && scrubbedAssistants === 0 && scrubbedRetrievals === 0 && !prependedCompaction) {
+		return unchanged;
+	}
 	return { messages: compiled, changed: true, replacedSegmentIds, scrubbedAssistants };
 }

@@ -602,4 +602,124 @@ describe("runParallelMemoryScouts", () => {
 		expect(h.calls[0]!.options.disableReasoning).toBe(true);
 		expect(h.calls[0]!.options.maxTokens!).toBeGreaterThan(10_000);
 	});
+
+	test("applies active readerModel CoT policy across search, read, and non-Claude scouts, and drops hidden or cross-gap quotes", async () => {
+		const claudeReader = {
+			id: "claude-opus-5-5",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			reasoning: true,
+			contextWindow: 1_000_000,
+			maxTokens: 128_000,
+		} as unknown as Model;
+		const deepseekScout = {
+			id: "deepseek-v4.1-flash",
+			provider: "opencode-go",
+			api: "openai-completions",
+			reasoning: true,
+			contextWindow: 1_000_000,
+			maxTokens: 32_000,
+		} as unknown as Model;
+		const iso = new Date(T0).toISOString();
+		const snap = buildActiveBranchSnapshot(
+			[
+				{ type: "message", id: "u1", timestamp: iso, message: { role: "user", content: "Find needle", timestamp: T0 } },
+				{
+					type: "custom_message",
+					id: "it1",
+					timestamp: iso,
+					customType: "interrupted-thinking",
+					content: "INTERRUPTED-COT-LEAK",
+					display: false,
+				},
+				{
+					type: "message",
+					id: "a1",
+					timestamp: iso,
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "text", text: "BLOCK-ONE-VISIBLE" },
+							{ type: "text", text: "<think>SECOND-BLOCK-COT-LEAK</think>\nVERIFIED-NEEDLE-77" },
+						],
+						stopReason: "stop",
+						timestamp: T0 + 1_000,
+					},
+				},
+				{
+					type: "branch_summary",
+					id: "bs1",
+					timestamp: iso,
+					fromId: "u1",
+					summary: "¶user: alpha\u2588¶think:SNAP-COT-LEAK\u2588¶ai: omega",
+				},
+				{
+					type: "message",
+					id: "a_refused",
+					timestamp: iso,
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "REFUSED-PARTIAL-LEAK" }],
+						stopReason: "error",
+						errorMessage: "Refusal (reasoning_extraction): blocked by Terms of Service",
+						stopDetails: { type: "refusal", category: "reasoning_extraction" },
+						timestamp: T0 + 2_000,
+					},
+				},
+			] as unknown as Parameters<typeof buildActiveBranchSnapshot>[0],
+		);
+
+		// 1. autobio_search with omitThinking hides interrupted-thinking, multi-block <think>, ¶think:, and refusals.
+		for (const secret of ["INTERRUPTED-COT-LEAK", "SECOND-BLOCK-COT-LEAK", "SNAP-COT-LEAK", "REFUSED-PARTIAL-LEAK"]) {
+			expect(searchBranchRecords(snap, { query: secret, omitThinking: true }).hits).toHaveLength(0);
+			const rx = await searchBranchRecordsAsync(snap, snap.state, secret, { regex: true, omitThinking: true });
+			expect(rx.hits).toHaveLength(0);
+		}
+		const visHit = searchBranchRecords(snap, { query: "VERIFIED-NEEDLE-77", omitThinking: true });
+		expect(visHit.hits).toHaveLength(1);
+		expect(visHit.hits[0]!.snippet).toContain("VERIFIED-NEEDLE-77");
+		expect(visHit.hits[0]!.snippet).not.toContain("SECOND-BLOCK-COT-LEAK");
+
+		// 2. autobio_read with omitThinking skips omitted entries cleanly (including trailing refused entry -> done=true).
+		const page = readBranchPage(snap, { fromTurn: 1, toTurn: 10, omitThinking: true });
+		expect(page.done).toBe(true);
+		expect(page.nextCursor).toBeUndefined();
+		expect(page.text).toContain("BLOCK-ONE-VISIBLE");
+		expect(page.text).toContain("VERIFIED-NEEDLE-77");
+		expect(page.text).not.toContain("INTERRUPTED-COT-LEAK");
+		expect(page.text).not.toContain("SECOND-BLOCK-COT-LEAK");
+		expect(page.text).not.toContain("SNAP-COT-LEAK");
+		expect(page.text).not.toContain("REFUSED-PARTIAL-LEAK");
+
+		// 3. Non-Claude scout serving a Claude readerModel MUST still omit hidden content and drop hidden or cross-gap quotes.
+		const h = scoutHarness(() =>
+			reply(
+				JSON.stringify({
+					findings: [
+						{ entryId: "a1", quote: "SECOND-BLOCK-COT-LEAK", relevance: "hidden cot must be dropped" },
+						{ entryId: "bs1", quote: "alpha\u2588¶ai: omega", relevance: "cross-gap stitched quote must be dropped" },
+						{ entryId: "a1", quote: "VERIFIED-NEEDLE-77", relevance: "exact visible needle" },
+					],
+				}),
+			),
+		);
+		const report = await runParallelMemoryScouts(snap, {
+			...h.options,
+			model: deepseekScout,
+			readerModel: claudeReader,
+			maxScouts: 1,
+		});
+		expect(report.status).toBe("ok");
+		expect(report.coverage.recordsTotal).toBe(3);
+		expect(report.coverage.recordsScanned).toBe(3);
+		expect(report.droppedUnverified).toBe(2);
+		expect(report.findings).toHaveLength(1);
+		expect(report.findings[0]!.quote).toBe("VERIFIED-NEEDLE-77");
+		const body = String(h.calls[0]!.context.messages[0]!.content);
+		expect(body).not.toContain("INTERRUPTED-COT-LEAK");
+		expect(body).not.toContain("SECOND-BLOCK-COT-LEAK");
+		expect(body).not.toContain("SNAP-COT-LEAK");
+		expect(body).not.toContain("REFUSED-PARTIAL-LEAK");
+		expect(body).toContain("VERIFIED-NEEDLE-77");
+	});
 });

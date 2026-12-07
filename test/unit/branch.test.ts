@@ -1485,4 +1485,67 @@ describe("pinned fold barriers (autobio-pin)", () => {
 		const userPinMeasured = measureCompiledContext(userPinSnap, userPinPlan, { total: 1_000, systemPromptTokens: 900, toolSchemaTokens: 100 }, claude);
 		expect(userPinMeasured.scrubbedPinnedTokens).toBeGreaterThan(0);
 	});
+
+	test("compiled token accounting uses reader-projected size for withheld unfiltered retrieval results without altering raw archive", () => {
+		const claude = {
+			id: "claude-haiku-5-5",
+			provider: "anthropic-api",
+			api: "anthropic-messages",
+			reasoning: true,
+			contextWindow: 100_000,
+			maxTokens: 128_000,
+		} as unknown as Model;
+		const nonClaude = {
+			id: "deepseek-v4.1-flash",
+			provider: "opencode-go",
+			api: "openai-completions",
+			reasoning: true,
+			contextWindow: 100_000,
+			maxTokens: 32_000,
+		} as unknown as Model;
+		const hugePayload = "historical log line alpha beta gamma delta epsilon zeta ".repeat(1_500);
+		const entries: Entry[] = [
+			user("u1", 1, "read huge history"),
+			assistant("a1", 2, [{ type: "toolCall", id: "tc1", name: "autobio_read", arguments: { fromTurn: 1, toTurn: 1 } }]),
+			{
+				type: "message",
+				id: "tr1",
+				timestamp: iso(3),
+				message: {
+					role: "toolResult",
+					toolCallId: "tc1",
+					toolName: "autobio_read",
+					content: [{ type: "text", text: hugePayload }],
+					isError: false,
+					timestamp: at(3),
+				},
+			},
+			assistant("a2", 4, [{ type: "text", text: "done" }]),
+		];
+
+		const fixed = { total: 1_000, systemPromptTokens: 900, toolSchemaTokens: 100 };
+		const budgets = computeEffectiveBudgets({ ...DEFAULT_PROFILE_CONFIG, enabled: true, budgetTokens: 20_000 }, 20_000, 1_000);
+
+		// 1. Built for Claude directly: snapshot prices the withheld notice, while raw `plainText` stays untouched.
+		const claudeSnap = buildActiveBranchSnapshot(entries, claude);
+		const trRec = claudeSnap.records.find(r => r.entryId === "tr1")!;
+		expect(trRec.plainText).toBe(hugePayload);
+		expect(trRec.estimatedTokens).toBeLessThan(200);
+		const claudePlan = partitionBranchForFold(claudeSnap, budgets, claudeSnap.state, claude);
+		const claudeMeasured = measureCompiledContext(claudeSnap, claudePlan, fixed, claude);
+		expect(claudeMeasured.compiledTokens).toBeLessThan(2_000);
+
+		// 2. Built without model (e.g. generic snapshot) then measured for Claude: `measureCompiledContext` also subtracts the withheld excess.
+		const rawSnap = buildActiveBranchSnapshot(entries);
+		expect(rawSnap.records.find(r => r.entryId === "tr1")!.estimatedTokens).toBeGreaterThan(10_000);
+		const rawPlan = partitionBranchForFold(rawSnap, budgets, rawSnap.state, claude);
+		const measuredFromRaw = measureCompiledContext(rawSnap, rawPlan, fixed, claude);
+		expect(measuredFromRaw.compiledTokens).toBeLessThan(2_000);
+
+		// 3. Non-Claude reader still counts the full unfiltered payload.
+		const otherSnap = buildActiveBranchSnapshot(entries, nonClaude);
+		const otherPlan = partitionBranchForFold(otherSnap, budgets, otherSnap.state, nonClaude);
+		const otherMeasured = measureCompiledContext(otherSnap, otherPlan, fixed, nonClaude);
+		expect(otherMeasured.compiledTokens).toBeGreaterThan(10_000);
+	});
 });

@@ -1,4 +1,10 @@
-import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentMessage,
+	isProviderRefusalMessage as coreIsProviderRefusalMessage,
+	PROVIDER_ERROR_NOT_EXECUTED_TEXT,
+	Tokenizer,
+	toProviderReplayMessage,
+} from "@oh-my-pi/pi-agent-core";
 import { calculatePromptTokens, getAnthropicCompactionPayload, isTranscriptUsageAnchor } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	type Api,
@@ -9,6 +15,7 @@ import {
 	reachesBudgetedHost,
 } from "@oh-my-pi/pi-ai";
 import { hasAnthropicMessageControls, normalizeToolCallId, transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { convertMessagesForContextView } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
@@ -236,6 +243,332 @@ function extractPlainText(message: Record<string, unknown>): string {
 	}
 	return parts.join("\n");
 }
+
+export const INTERRUPTED_THINKING_CUSTOM_TYPE = "interrupted-thinking";
+export const PROVIDER_REFUSAL_TOOL_ERROR_TEXT =
+	"Autobio side request was refused by the provider (see /autobio status for operator diagnostics).";
+export const UNFILTERED_RETRIEVAL_OMITTED_TEXT =
+	"[earlier unfiltered history retrieval omitted for this model; re-run autobio_search / autobio_read / autobio_scout to inspect with the active reader policy]";
+const RETRIEVAL_TOOL_NAMES: Readonly<Record<string, true>> = Object.freeze({
+	autobio_search: true,
+	autobio_read: true,
+	autobio_scout: true,
+});
+/**
+ * Whether quoted history, retrieval outputs, and side-inference transcripts read by `model` must omit
+ * assistant reasoning blocks, inline `<think>` preambles, snapcompact `¶think:` sections, and
+ * `interrupted-thinking` notes so provider classifiers (such as Anthropic's `reasoning_extraction`) do
+ * not refuse the request.
+ */
+export function omitsQuotedThinking(
+	model: Pick<Model, "provider" | "providerType" | "api" | "id" | "requestModelId" | "reasoning"> | null | undefined,
+): boolean {
+	if (!model) return false;
+	if (resolveCatalogPolicy(model).classifierCotExtraction === true) return true;
+	return model.provider === "anthropic" || model.provider === "anthropic-api" || model.providerType === "anthropic";
+}
+
+const THINK_TAG_NAMES = ["think", "thinking", "antml:thinking"] as const;
+const LEADING_THINK_OPEN_RE = /^<(think|thinking|antml:thinking)(?:\s[^<>]*?)?>/i;
+
+function makeTagMatcher(tag: string): RegExp {
+	return new RegExp(`<(/?)${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s[^<>]*?)?>`, "gi");
+}
+
+function isPartialOpenThinkTag(tail: string): boolean {
+	if (!tail.startsWith("<")) return false;
+	const lower = tail.toLowerCase();
+	for (const name of THINK_TAG_NAMES) {
+		const prefix = `<${name}`;
+		if (prefix.startsWith(lower)) return true;
+		if (lower.startsWith(prefix)) {
+			const next = lower[prefix.length];
+			if ((next === undefined || /\s/.test(next)) && !lower.includes(">") && !lower.slice(1).includes("<")) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+type LeadingThinkParse =
+	| { status: "none" }
+	| { status: "stripped"; remainder: string }
+	| { status: "incomplete"; atUnclosedTag: boolean; fallbackRemainder: string };
+
+function parseLeadingThinkPrefix(text: string): LeadingThinkParse {
+	let pos = 0;
+	const len = text.length;
+	let strippedAny = false;
+	while (pos < len) {
+		let wsEnd = pos;
+		while (wsEnd < len && /\s/.test(text[wsEnd]!)) wsEnd++;
+		if (wsEnd === len) {
+			return strippedAny
+				? { status: "stripped", remainder: "" }
+				: { status: "incomplete", atUnclosedTag: false, fallbackRemainder: text };
+		}
+		const tail = text.slice(wsEnd);
+		const open = LEADING_THINK_OPEN_RE.exec(tail);
+		if (!open || open[0].endsWith("/>")) {
+			if (isPartialOpenThinkTag(tail)) {
+				return { status: "incomplete", atUnclosedTag: false, fallbackRemainder: pos === 0 ? text : text.slice(pos) };
+			}
+			return strippedAny ? { status: "stripped", remainder: text.slice(pos) } : { status: "none" };
+		}
+		const tag = open[1]!.toLowerCase();
+		const tagRe = makeTagMatcher(tag);
+		tagRe.lastIndex = wsEnd + open[0].length;
+		let depth = 1;
+		let closedAt = -1;
+		for (;;) {
+			const match = tagRe.exec(text);
+			if (!match) break;
+			if (match[0].endsWith("/>")) continue;
+			if (match[1] === "/") {
+				depth--;
+				if (depth === 0) {
+					closedAt = tagRe.lastIndex;
+					break;
+				}
+			} else {
+				depth++;
+			}
+		}
+		if (closedAt < 0) {
+			return { status: "incomplete", atUnclosedTag: true, fallbackRemainder: "" };
+		}
+		strippedAny = true;
+		pos = closedAt;
+		while (pos < len && /\s/.test(text[pos]!)) pos++;
+	}
+	return strippedAny ? { status: "stripped", remainder: "" } : { status: "none" };
+}
+
+/**
+ * Strip leading `<think>` / `<thinking>` / `<antml:thinking>` preambles across a contiguous run of
+ * adjacent assistant text blocks. Handles every split position (including split opening/closing tag
+ * delimiters like `["<thi", "nk>..."]` and `["<think>...</thi", "nk>Visible"]`), nested tags, fresh
+ * leading tags in later text blocks, and unclosed/interrupted tags (failing closed to `""`) while
+ * keeping mid-prose `<think>` mentions untouched.
+ */
+export function stripLeadingThinkFromTextBlocks(blocks: readonly string[], untouchedSeparator = ""): string {
+	let out = "";
+	let prevStrippedEmpty = false;
+	let prevUntouched = false;
+	let i = 0;
+	const appendChunk = (chunk: string, wasStripped: boolean, rawStart: string, untouched: boolean): void => {
+		let piece = chunk;
+		if (out.length === 0 && prevStrippedEmpty) piece = piece.trimStart();
+		if (piece.length === 0) return;
+		if (out.length > 0) {
+			if (untouched && prevUntouched && untouchedSeparator.length > 0) {
+				out += untouchedSeparator;
+			} else if (wasStripped && !/\s$/.test(out) && !/^\s/.test(piece)) {
+				out += rawStart.startsWith(" ") || rawStart.startsWith("\t") ? " " : "\n";
+			}
+		}
+		out += piece;
+		prevStrippedEmpty = false;
+		prevUntouched = untouched;
+	};
+	while (i < blocks.length) {
+		const startIndex = i;
+		let acc = blocks[i]!;
+		let parsed = parseLeadingThinkPrefix(acc);
+		while (parsed.status === "incomplete" && i + 1 < blocks.length) {
+			i++;
+			acc += blocks[i]!;
+			parsed = parseLeadingThinkPrefix(acc);
+		}
+		const singleUntouched = i === startIndex && parsed.status === "none";
+		if (parsed.status === "none") {
+			appendChunk(acc, false, acc, singleUntouched);
+		} else if (parsed.status === "stripped") {
+			if (parsed.remainder.length > 0) appendChunk(parsed.remainder, true, acc, false);
+			else {
+				prevStrippedEmpty = true;
+				prevUntouched = false;
+			}
+		} else if (!parsed.atUnclosedTag && parsed.fallbackRemainder.length > 0) {
+			const fallbackUntouched = i === startIndex && parsed.fallbackRemainder === acc;
+			appendChunk(parsed.fallbackRemainder, parsed.fallbackRemainder !== acc, acc, fallbackUntouched);
+		} else if (parsed.atUnclosedTag) {
+			prevStrippedEmpty = true;
+			prevUntouched = false;
+		}
+		i++;
+	}
+	return out;
+}
+
+/** Strip leading closed, nested, or unclosed `<think>` / `<thinking>` / `<antml:thinking>` preambles from a single string. */
+export function stripLeadingThinkTags(text: string): string {
+	return stripLeadingThinkFromTextBlocks([text]);
+}
+const SNAPCOMPACT_DIM_ON = "\u000e";
+const SNAPCOMPACT_DIM_OFF = "\u000f";
+const SNAPCOMPACT_NEWLINE_GLYPH = "\u2588";
+const SNAPCOMPACT_THINK_LABEL = "¶think:";
+const SNAPCOMPACT_SECTION_START = new RegExp(`(?<=^|[\\n${SNAPCOMPACT_NEWLINE_GLYPH}])(?=¶(?:user|think|ai|call):)`);
+const SNAPCOMPACT_TRAILING_LINE_BREAKS = new RegExp(`[\\n${SNAPCOMPACT_NEWLINE_GLYPH}]+$`);
+const SNAPCOMPACT_LEGEND_REASONING_SCOPE =
+	/`¶user:`, `¶think:`, (`¶ai:`, (?:and )?`¶call:`:? (?:open )?user, )assistant reasoning, /g;
+
+/**
+ * Exact parity with `@oh-my-pi/snapcompact`'s `textWithoutThinking`: drops `¶think:` sections across both
+ * raw (`\n`) and normalized (`█`) archives while respecting dimmed tool-output bodies (`\u000e`..`\u000f`),
+ * and removes the reasoning scope from snapcompact legends. Inlined because compiled `omp` does not expose
+ * `@oh-my-pi/snapcompact` in its extension virtual-module table.
+ */
+export function stripSnapcompactThinking(text: string): string {
+	if (!text.includes(SNAPCOMPACT_THINK_LABEL)) return text;
+	const sections: string[] = [];
+	let dimOpen = false;
+	for (const piece of text.split(SNAPCOMPACT_SECTION_START)) {
+		if (dimOpen) sections[sections.length - 1] += piece;
+		else sections.push(piece);
+		const on = piece.lastIndexOf(SNAPCOMPACT_DIM_ON);
+		const off = piece.lastIndexOf(SNAPCOMPACT_DIM_OFF);
+		if (on !== off) dimOpen = on > off;
+	}
+	const kept = sections.filter(section => !section.startsWith(SNAPCOMPACT_THINK_LABEL));
+	let stripped = text;
+	if (kept.length !== sections.length) {
+		stripped = kept.join("");
+		if (sections.at(-1)?.startsWith(SNAPCOMPACT_THINK_LABEL)) {
+			stripped = stripped.replace(SNAPCOMPACT_TRAILING_LINE_BREAKS, "");
+		}
+	}
+	return stripped.replace(SNAPCOMPACT_LEGEND_REASONING_SCOPE, "`¶user:`, $1");
+}
+
+const PROVIDER_REFUSAL_ERROR_TEXT_RE =
+	/(?:^|\b)Refusal\s*[:(]|reasoning_extraction|Terms of Service restrictions on reverse engineering|duplicating model outputs/i;
+/** Whether an error string looks like a provider safety/ToS refusal explanation that should not be echoed back to a model. */
+export function isProviderRefusalErrorText(text: string): boolean {
+	return PROVIDER_REFUSAL_ERROR_TEXT_RE.test(text);
+}
+
+/** Whether an assistant message ended in a provider safety/policy refusal that must not be echoed back into later prompts. */
+export function isProviderRefusalMessage(message: Record<string, unknown>): boolean {
+	if (message.role === "assistant" && coreIsProviderRefusalMessage(message as unknown as AssistantMessage)) return true;
+	const details = isRecord(message.stopDetails) ? message.stopDetails : undefined;
+	if (
+		details?.type === "refusal" ||
+		details?.type === "sensitive" ||
+		details?.category === "refusal" ||
+		details?.category === "reasoning_extraction"
+	) {
+		return true;
+	}
+	return (
+		message.stopReason === "error" &&
+		typeof message.errorMessage === "string" &&
+		isProviderRefusalErrorText(message.errorMessage)
+	);
+}
+
+/**
+ * Whether a persisted `toolResult` came from an `autobio_search` / `autobio_read` / `autobio_scout` call
+ * that ran without CoT-extraction filtering (e.g. under a non-Claude model before switching to Claude, or
+ * before `v0.3.1`). Such results may contain copied `interrupted-thinking`, `<think>`, or `¶think:` text.
+ */
+export function isUnfilteredRetrievalToolResult(message: Record<string, unknown>): boolean {
+	if (message.role !== "toolResult" || message.isError === true) return false;
+	if (typeof message.toolName !== "string" || !Object.hasOwn(RETRIEVAL_TOOL_NAMES, message.toolName)) return false;
+	const details = isRecord(message.details) ? message.details : undefined;
+	return details?.cotFiltered !== true;
+}
+
+/**
+ * Project a persisted `toolResult` through the host replay policy: neutralizes host-generated
+ * `assistant_stop_error` synthetic placeholders (which embed the raw provider refusal explanation)
+ * and legacy `autobio_fold`/`autobio_scout` error tool results carrying provider refusal banners.
+ * When `omitThinking` is true, also withholds earlier unfiltered `autobio_search`/`read`/`scout`
+ * results so switching to a CoT-omitting reader cannot reintroduce filtered history.
+ */
+export function projectToolResultMessage(message: Record<string, unknown>, omitThinking = false): Record<string, unknown> {
+	const replayed = toProviderReplayMessage(message as unknown as Message);
+	const projected = isRecord(replayed) ? replayed : message;
+	if (
+		projected.isError === true &&
+		(projected.toolName === "autobio_fold" || projected.toolName === "autobio_scout") &&
+		isProviderRefusalErrorText(extractPlainText(projected))
+	) {
+		return { ...projected, content: [{ type: "text", text: PROVIDER_REFUSAL_TOOL_ERROR_TEXT }] };
+	}
+	if (omitThinking && isUnfilteredRetrievalToolResult(projected)) {
+		return { ...projected, content: [{ type: "text", text: UNFILTERED_RETRIEVAL_OMITTED_TEXT }] };
+	}
+	return projected;
+}
+
+/**
+ * Reader-projected plain text of one raw record (used by `autobio_search`, `autobio_read`, and
+ * `autobio_scout`). When `omitThinking` is false, returns the verbatim `record.plainText`. When
+ * `omitThinking` is true, drops `interrupted-thinking` entries and API-level provider refusals,
+ * strips leading/nested/unclosed `<think>` preambles across adjacent assistant text blocks, scrubs
+ * snapcompact `¶think:` sections from branch/compaction summaries, neutralizes `assistant_stop_error`
+ * and refused `autobio_fold`/`autobio_scout` tool results, and withholds earlier unfiltered retrieval
+ * tool results from non-Claude or pre-`v0.3.1` turns.
+ */
+export function projectRecordText(record: BranchMessageRecord, omitThinking: boolean): string | undefined {
+	if (!omitThinking) return record.plainText.length > 0 ? record.plainText : undefined;
+	if (record.entryType === "custom_message" && record.customType === INTERRUPTED_THINKING_CUSTOM_TYPE) {
+		return undefined;
+	}
+	if (record.role === "branchSummary" || record.role === "compactionSummary") {
+		const cleaned = stripSnapcompactThinking(stripLeadingThinkTags(record.plainText));
+		return cleaned.length > 0 ? cleaned : undefined;
+	}
+	const message = record.message;
+	if (isRecord(message)) {
+		if (message.role === "assistant") {
+			if (isProviderRefusalMessage(message)) return undefined;
+			const content = message.content;
+			if (typeof content === "string") {
+				const cleaned = stripLeadingThinkTags(content);
+				return cleaned.length > 0 ? cleaned : undefined;
+			}
+			if (Array.isArray(content)) {
+				const parts: string[] = [];
+				let textRun: string[] = [];
+				const flushTextRun = (): void => {
+					if (textRun.length === 0) return;
+					const cleaned = stripLeadingThinkFromTextBlocks(textRun, "\n");
+					if (cleaned.length > 0) parts.push(cleaned);
+					textRun = [];
+				};
+				for (const block of content) {
+					if (!isRecord(block)) continue;
+					if (block.type === "text" && typeof block.text === "string") {
+						textRun.push(block.text);
+					} else if (block.type === "toolCall") {
+						flushTextRun();
+						parts.push(`[tool_call ${String(block.name)}] ${JSON.stringify(block.arguments ?? {})}`);
+					} else if (block.type === "image") {
+						flushTextRun();
+						parts.push("[image]");
+					}
+				}
+				flushTextRun();
+				const joined = parts.join("\n");
+				return joined.length > 0 ? joined : undefined;
+			}
+		} else if (message.role === "toolResult") {
+			const text = extractPlainText(projectToolResultMessage(message, true));
+			return text.length > 0 ? text : undefined;
+		}
+	}
+	if (record.role === "assistant") {
+		const cleaned = stripLeadingThinkTags(record.plainText);
+		return cleaned.length > 0 ? cleaned : undefined;
+	}
+	return record.plainText.length > 0 ? record.plainText : undefined;
+}
+
+export { PROVIDER_ERROR_NOT_EXECUTED_TEXT };
 
 function toolCallNames(message: Record<string, unknown>): string[] {
 	if (message.role !== "assistant" || !Array.isArray(message.content)) return [];
@@ -854,11 +1187,15 @@ export function buildActiveBranchSnapshot(
 		const replay = entryMessage(entry, branch[i + 1]);
 		if (!replay) continue;
 		const message = replay.message as Record<string, unknown>;
+		const pricedMessage =
+			model && omitsQuotedThinking(model) && isUnfilteredRetrievalToolResult(message)
+				? projectToolResultMessage(message, true)
+				: message;
 		records.push({
 			entryId: entry.id,
 			branchIndex: i,
 			...replay,
-			estimatedTokens: estimateMessageTokens(message, model),
+			estimatedTokens: estimateMessageTokens(pricedMessage, model),
 			toolsUsed: toolCallNames(message),
 			plainText: extractPlainText(message),
 		});
@@ -883,10 +1220,12 @@ export function buildActiveBranchSnapshot(
 	}
 	const resolvedState = state ?? createEmptyAutobioState();
 	if (compactionSummaryTokens === 0 && compactionIndex < 0 && resolvedState.inheritedCompactionSummary) {
+		const rawSummary = resolvedState.inheritedCompactionSummary.summary;
+		const summary = model && omitsQuotedThinking(model) ? stripSnapcompactThinking(stripLeadingThinkTags(rawSummary)) : rawSummary;
 		compactionSummaryTokens = estimateMessageTokens(
 			{
 				role: "compactionSummary",
-				summary: resolvedState.inheritedCompactionSummary.summary,
+				summary,
 				tokensBefore: resolvedState.inheritedCompactionSummary.tokensBefore,
 				timestamp: resolvedState.inheritedCompactionSummary.timestamp,
 			},
@@ -1125,7 +1464,7 @@ function isoDay(timestamp: number): string | undefined {
  * verbatim history went, then the summary untouched. Deterministic, so the block is byte-stable
  * across requests.
  */
-export function renderMemorySegmentText(segment: FoldSegment): string {
+export function renderMemorySegmentText(segment: FoldSegment, options?: { omitThinking?: boolean }): string {
 	const header = [`Autobiographical Memory ${segment.id}`, `L${segment.level}`];
 	header.push(
 		segment.startTurn === segment.endTurn
@@ -1136,10 +1475,13 @@ export function renderMemorySegmentText(segment: FoldSegment): string {
 	const endDay = isoDay(segment.endTimestamp);
 	if (startDay && endDay) header.push(startDay === endDay ? startDay : `${startDay}..${endDay}`);
 	if (segment.toolsUsed.length > 0) header.push(`tools: ${segment.toolsUsed.join(", ")}`);
+	const body = options?.omitThinking
+		? stripSnapcompactThinking(stripLeadingThinkTags(segment.summary)).trim()
+		: segment.summary.trim();
 	return `[${header.join(" · ")}]
 (First-person recollection authored by your same model; verbatim history remains accessible via autobio_search / autobio_read / autobio_scout.)
 
-${segment.summary.trim()}`;
+${body}`;
 }
 
 const segmentTokensByModel = new WeakMap<FoldSegment, WeakMap<Model<Api>, number>>();
@@ -1151,7 +1493,10 @@ export function estimateMemorySegmentTokens(segment: FoldSegment, model?: Model<
 		const byModel = segmentTokensByModel.get(segment);
 		const cached = byModel?.get(model);
 		if (cached !== undefined) return cached;
-		const tokens = estimateMessageTokens({ role: "user", content: renderMemorySegmentText(segment), timestamp: 0 }, model);
+		const tokens = estimateMessageTokens(
+			{ role: "user", content: renderMemorySegmentText(segment, { omitThinking: omitsQuotedThinking(model) }), timestamp: 0 },
+			model,
+		);
 		if (byModel) byModel.set(model, tokens);
 		else segmentTokensByModel.set(segment, new WeakMap([[model, tokens]]));
 		return tokens;
@@ -1738,13 +2083,25 @@ export function measureCompiledContext(
 		for (const entry of pinTurn.entries) pinnedBranchIndices.add(entry.branchIndex);
 	}
 
+	const omitThinking = omitsQuotedThinking(model);
 	let scrubbedPreChangeTokens = 0;
 	let scrubbedHeadTokens = 0;
 	let scrubbedPinnedTokens = 0;
 	let firstNewlyScrubbedIdx = -1;
 	for (let i = 0; i < records.length; i++) {
 		const record = records[i]!;
-		if (folded.has(record.branchIndex) || record.role !== "assistant") continue;
+		if (folded.has(record.branchIndex)) continue;
+		if (record.role === "toolResult" && omitThinking && isRecord(record.message) && isUnfilteredRetrievalToolResult(record.message)) {
+			const projectedTokens = estimateMessageTokens(projectToolResultMessage(record.message, true), model);
+			if (projectedTokens < record.estimatedTokens) {
+				const removed = record.estimatedTokens - projectedTokens;
+				scrubbedPreChangeTokens += removed;
+				if (displayHeadEndIdx >= 0 && record.branchIndex <= displayHeadEndIdx) scrubbedHeadTokens += removed;
+				else if (pinnedBranchIndices.has(record.branchIndex)) scrubbedPinnedTokens += removed;
+			}
+			continue;
+		}
+		if (record.role !== "assistant") continue;
 		const projected = projectedKept[i] as AssistantMessage | undefined;
 		if (headStatus === "changed" && firstNewlyScrubbedIdx < 0 && !sameProjectedMessage(alreadyKept[i], projected)) {
 			firstNewlyScrubbedIdx = i;
@@ -1877,6 +2234,8 @@ export function measureCompiledContext(
 					projectedKept[j] as AssistantMessage | undefined,
 					model,
 				);
+			} else if (omitThinking && rec.role === "toolResult" && isRecord(rec.message) && isUnfilteredRetrievalToolResult(rec.message)) {
+				postAnchorTokens += Math.min(rec.estimatedTokens, estimateMessageTokens(projectToolResultMessage(rec.message, true), model));
 			} else {
 				postAnchorTokens += rec.estimatedTokens;
 			}

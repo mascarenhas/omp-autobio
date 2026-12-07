@@ -8,8 +8,8 @@ import {
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { estimateMemorySegmentTokens } from "./align.ts";
-import { countTokensExact, isValidAutobioState, partitionBranchForFold, segmentBranchEnd, segmentBranchStart } from "./branch.ts";
-import { checkTransportSupport, formatModelKey, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
+import { countTokensExact, isProviderRefusalErrorText, isValidAutobioState, partitionBranchForFold, segmentBranchEnd, segmentBranchStart } from "./branch.ts";
+import { checkTransportSupport, formatModelKey, omitsQuotedThinking, sideCallReasoningOptions, sideCallWireMaxTokens } from "./config.ts";
 import {
 	buildHalvingFoldRequest,
 	buildL1FoldRequest,
@@ -18,7 +18,7 @@ import {
 	DEFAULT_MAX_TOOL_RESULT_CHARS,
 	type FoldRequest,
 	renderTurnAsQuotedTranscript,
-	TURN_RENDER_LADDER,
+	turnRenderLadder,
 	validateSummaryResponse,
 } from "./prompts.ts";
 import type {
@@ -96,7 +96,7 @@ const SINGLE_SEGMENT_MIN_REDUCTION_RATIO = 0.2;
 export const SECRETS_BLOCKED_REASON =
 	"secrets.enabled is on: a fold would send raw history outside the host's secret obfuscation, so folding is paused";
 
-type StepFailure = { status: "unfit" | "error" | "blocked" | "aborted" | "stale"; reason: string };
+type StepFailure = { status: "unfit" | "error" | "blocked" | "aborted" | "stale"; reason: string; modelReason?: string };
 
 interface FoldOutcome {
 	result: FoldResult;
@@ -219,24 +219,38 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 				},
 			);
 		} catch (error) {
-			return interruption() ?? { status: "error", reason: `fold request failed: ${errorMessage(error)}` };
+			const interrupted = interruption();
+			if (interrupted) return interrupted;
+			const msg = errorMessage(error);
+			const reason = `fold request failed: ${msg}`;
+			return isProviderRefusalErrorText(msg)
+				? { status: "error", reason, modelReason: "fold request was refused by the provider (see /autobio status for operator diagnostics)" }
+				: { status: "error", reason };
 		}
 		const interrupted = interruption();
 		if (interrupted) return interrupted;
 		if (response.stopReason === "aborted") return { status: "aborted", reason: "fold aborted" };
 		const validated = validateSummaryResponse(response, capturedModel.id);
-		return validated.ok ? validated : { status: "error", reason: validated.reason };
+		return validated.ok
+			? validated
+			: { status: "error", reason: validated.reason, ...(validated.modelReason ? { modelReason: validated.modelReason } : {}) };
 	};
 
+	const omitThinking = omitsQuotedThinking(capturedModel);
+	const defaultThinkingChars = omitThinking ? 0 : DEFAULT_MAX_THINKING_CHARS;
+	const renderLadder = turnRenderLadder(omitThinking);
 	const defaultBoundTurnTokens = new Map<TurnUnit, number>();
 	/** Exact tokens of one turn unit's quoted transcript; counted once per unit at the default bound. */
 	const renderedTurnTokens = (turn: TurnUnit, maxToolResultChars: number, maxThinkingChars: number): number => {
-		if (maxToolResultChars !== DEFAULT_MAX_TOOL_RESULT_CHARS || maxThinkingChars !== DEFAULT_MAX_THINKING_CHARS) {
+		if (maxToolResultChars !== DEFAULT_MAX_TOOL_RESULT_CHARS || maxThinkingChars !== defaultThinkingChars) {
 			return countTokensExact(renderTurnAsQuotedTranscript(turn, maxToolResultChars, maxThinkingChars), capturedModel);
 		}
 		let tokens = defaultBoundTurnTokens.get(turn);
 		if (tokens === undefined) {
-			tokens = countTokensExact(renderTurnAsQuotedTranscript(turn), capturedModel);
+			tokens = countTokensExact(
+				renderTurnAsQuotedTranscript(turn, DEFAULT_MAX_TOOL_RESULT_CHARS, defaultThinkingChars),
+				capturedModel,
+			);
 			defaultBoundTurnTokens.set(turn, tokens);
 		}
 		return tokens;
@@ -253,10 +267,10 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		priorRetainedTurns: TurnUnit[],
 	): { request: FoldRequest; sliceTurns: TurnUnit[]; rawTokens: number; maxTokens: number } | StepFailure => {
 		let obstacle = "";
-		for (const { maxToolResultChars, maxThinkingChars } of TURN_RENDER_LADDER) {
+		for (const { maxToolResultChars, maxThinkingChars } of renderLadder) {
 			// Tighter bounds exist only to rescue a lone turn unit; user and assistant prose are never truncated.
 			const isDefaultBound =
-				maxToolResultChars === DEFAULT_MAX_TOOL_RESULT_CHARS && maxThinkingChars === DEFAULT_MAX_THINKING_CHARS;
+				maxToolResultChars === DEFAULT_MAX_TOOL_RESULT_CHARS && maxThinkingChars === defaultThinkingChars;
 			const maxCount = isDefaultBound ? run.length - offset : 1;
 			let count = 0;
 			let passTokens = 0;
@@ -289,11 +303,19 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 					customTemplate: config.prompts?.l1,
 					maxToolResultChars,
 					maxThinkingChars,
+					omitThinking,
 				});
 				const inputTokens = countRequestTokensExact(request, capturedModel);
 				let excess = inputTokens + visibleMax - requestLimit;
 				if (excess <= 0) {
-					const maxTokens = sideCallWireMaxTokens(capturedModel, visibleMax, inputTokens, wireLimit, FOLD_REASONING_HEADROOM_TOKENS);
+					const maxTokens = sideCallWireMaxTokens(
+						capturedModel,
+						visibleMax,
+						inputTokens,
+						wireLimit,
+						FOLD_REASONING_HEADROOM_TOKENS,
+						deps.reasoning,
+					);
 					return { request, sliceTurns, rawTokens, maxTokens };
 				}
 				if (count === 1) break;
@@ -310,7 +332,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		const turn = run[offset]!;
 		return {
 			status: "unfit",
-			reason: `turn ${turn.turn} (entry ${turn.startEntryId}, ~${turn.estimatedTokens} raw tokens) cannot be folded even alone with tool results cut to ${TURN_RENDER_LADDER.at(-1)!.maxToolResultChars} chars and reasoning omitted: ${obstacle}`,
+			reason: `turn ${turn.turn} (entry ${turn.startEntryId}, ~${turn.estimatedTokens} raw tokens) cannot be folded even alone with tool results cut to ${renderLadder.at(-1)!.maxToolResultChars} chars and reasoning omitted: ${obstacle}`,
 		};
 	};
 
@@ -482,10 +504,18 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 				nextLevel,
 				personaName,
 				customTemplate: config.prompts?.halve,
+				omitThinking,
 			});
 			const inputTokens = countRequestTokensExact(request, capturedModel);
 			if (inputTokens + visibleMax <= requestLimit) {
-				const maxTokens = sideCallWireMaxTokens(capturedModel, visibleMax, inputTokens, wireLimit, FOLD_REASONING_HEADROOM_TOKENS);
+				const maxTokens = sideCallWireMaxTokens(
+					capturedModel,
+					visibleMax,
+					inputTokens,
+					wireLimit,
+					FOLD_REASONING_HEADROOM_TOKENS,
+					deps.reasoning,
+				);
 				fit = { request, maxTokens, nextLevel };
 				break;
 			}

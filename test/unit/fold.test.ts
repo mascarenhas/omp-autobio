@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { AssistantMessage, Context, Effort, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type Context, type Effort, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { estimateMemorySegmentTokens } from "../../src/align.ts";
 import { type BranchEntryLike, buildActiveBranchSnapshot, countTokensExact, createEmptyAutobioState } from "../../src/branch.ts";
 import { DEFAULT_PROFILE_CONFIG } from "../../src/config.ts";
@@ -857,35 +858,100 @@ describe("SingleFlightFoldController", () => {
 		expect(exactRequestTokens(tightCall) + tightCall.options.maxTokens!).toBeLessThanOrEqual(Math.floor(6_000 * 0.9));
 	});
 
-	test("does not double-add reasoning headroom on adapters where pi-ai inflates thinking budgets", async () => {
+	test("grants headroom when reasoning stays off, and avoids double-adding when pi-ai inflates for explicit or mandatory effort", async () => {
 		const anthropicModel = {
-			id: "claude-opus",
-			provider: "anthropic",
+			id: "claude-sonnet-5-5",
+			provider: "anthropic-api",
 			api: "anthropic-messages",
 			reasoning: true,
-			contextWindow: 200_000,
-			maxTokens: 64_000,
-			thinking: { mode: "anthropic-adaptive", efforts: ["low", "high"] },
+			contextWindow: 1_000_000,
+			maxTokens: 128_000,
+			thinking: { mode: "anthropic-adaptive", efforts: ["minimal", "low", "medium", "high", "xhigh"] },
 		} as unknown as Model;
-		const h = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
-		h.live.model = anthropicModel;
-		const result = await runTransactionalFold(h.deps);
-		expect(result.status).toBe("folded");
-		expect(h.calls[0]!.options.disableReasoning).toBe(true);
-		expect(h.calls[0]!.options.maxTokens!).toBeLessThan(2_000);
+		const lowEffort = "low" as Effort;
 
 		for (const adapter of [
+			{ provider: "anthropic-api", api: "anthropic-messages", thinking: { mode: "anthropic-adaptive", efforts: ["low", "high"] } },
 			{ provider: "amazon-bedrock", api: "bedrock-converse-stream", thinking: { mode: "anthropic-adaptive", efforts: ["low", "high"] } },
 			{ provider: "google", api: "google-generative-ai", thinking: { mode: "google-level", efforts: ["low", "high"] } },
 			{ provider: "google-vertex", api: "google-vertex", thinking: { mode: "google-budget", efforts: ["low", "high"] } },
 		]) {
 			const m = { ...anthropicModel, ...adapter } as unknown as Model;
-			const run = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
-			run.live.model = m;
-			const res = await runTransactionalFold(run.deps);
-			expect(res.status).toBe("folded");
-			expect(run.calls[0]!.options.maxTokens!).toBeLessThan(2_000);
+
+			// Reasoning stays off under disableReasoning: pi-ai forwards maxTokens uninflated -> must include FOLD_REASONING_HEADROOM_TOKENS.
+			const disabledRun = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
+			disabledRun.live.model = m;
+			const disabledRes = await runTransactionalFold(disabledRun.deps);
+			expect(disabledRes.status).toBe("folded");
+			expect(disabledRun.calls[0]!.options.disableReasoning).toBe(true);
+			expect(disabledRun.calls[0]!.options.maxTokens!).toBeGreaterThan(12_000);
+
+			// Explicit reasoning pinned: pi-ai adds thinking budget on top -> keep uninflated visibleReserve.
+			const pinnedRun = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
+			pinnedRun.live.model = m;
+			const pinnedRes = await runTransactionalFold({ ...pinnedRun.deps, reasoning: lowEffort });
+			expect(pinnedRes.status).toBe("folded");
+			expect(pinnedRun.calls[0]!.options.disableReasoning).toBeUndefined();
+			expect(pinnedRun.calls[0]!.options.reasoning).toBe(lowEffort);
+			expect(pinnedRun.calls[0]!.options.maxTokens!).toBeLessThan(2_000);
 		}
+
+		const captureGoogleWireConfig = async (
+			model: Model,
+			opts: SimpleStreamOptions,
+		): Promise<Record<string, unknown> | undefined> => {
+			const ac = new AbortController();
+			let wire: Record<string, unknown> | undefined;
+			const stream = streamSimple(
+				model,
+				{ systemPrompt: ["sys"], messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: T0 }] },
+				{
+					apiKey: "test-key",
+					maxTokens: opts.maxTokens,
+					disableReasoning: opts.disableReasoning,
+					reasoning: opts.reasoning,
+					signal: ac.signal,
+					onPayload: payload => {
+						wire = payload as Record<string, unknown>;
+						ac.abort();
+					},
+				},
+			);
+			await stream.result().catch(() => {});
+			return wire?.config as Record<string, unknown> | undefined;
+		};
+
+		// Mandatory-effort Gemini 3+ (`requiresEffort: true`, `!suppressWhenOff`): pi-ai clamps `disableReasoning: true`
+		// to `low` and adds its own 4,096-token headroom, so autobio must pass uninflated `visibleReserve`.
+		const mandatoryGemini = getBundledModel("google", "gemini-4-neon");
+		expect(mandatoryGemini.thinking?.requiresEffort).toBe(true);
+		expect(mandatoryGemini.thinking?.suppressWhenOff).toBeFalsy();
+		const mandatoryRun = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
+		mandatoryRun.live.model = mandatoryGemini;
+		const mandatoryRes = await runTransactionalFold(mandatoryRun.deps);
+		expect(mandatoryRes.status).toBe("folded");
+		const mandatoryCall = mandatoryRun.calls[0]!;
+		expect(mandatoryCall.options.disableReasoning).toBe(true);
+		expect(mandatoryCall.options.maxTokens!).toBeLessThan(2_000);
+		const mandatoryCfg = await captureGoogleWireConfig(mandatoryGemini, mandatoryCall.options);
+		const mandatoryThinking = mandatoryCfg?.thinkingConfig as Record<string, unknown> | undefined;
+		expect(mandatoryCfg?.maxOutputTokens).toBe(mandatoryCall.options.maxTokens! + 4_096);
+		expect(mandatoryThinking?.thinkingLevel).toBe("LOW");
+
+		// When `suppressWhenOff: true` is also set, pi-ai leaves thinking off without inflating `maxOutputTokens`,
+		// so autobio grants headroom once and the wire adapter forwards it unchanged.
+		const suppressedGemini = {
+			...mandatoryGemini,
+			thinking: { ...mandatoryGemini.thinking, suppressWhenOff: true },
+		} as unknown as Model;
+		const suppressedRun = harness(branchOf("t1", "t2", "t3"), { budgets: { effectiveBudget: 20_000 } });
+		suppressedRun.live.model = suppressedGemini;
+		const suppressedRes = await runTransactionalFold(suppressedRun.deps);
+		expect(suppressedRes.status).toBe("folded");
+		const suppressedCall = suppressedRun.calls[0]!;
+		expect(suppressedCall.options.maxTokens!).toBeGreaterThan(12_000);
+		const suppressedCfg = await captureGoogleWireConfig(suppressedGemini, suppressedCall.options);
+		expect(suppressedCfg?.maxOutputTokens).toBe(suppressedCall.options.maxTokens);
 	});
 
 	test("single-segment Stage 2 halving stops at the prose density floor instead of churning micro-rephrases", async () => {
@@ -1241,5 +1307,125 @@ describe("pinned fold barriers (autobio-pin)", () => {
 		expect(res.deferred).toBeUndefined();
 		expect(res.reason).toContain("maxHalvingSteps=0");
 		expect(h.calls).toHaveLength(0);
+	});
+});
+
+describe("Anthropic classifier-cot-extraction handling", () => {
+	test("omits [my reasoning] and scrubs stored <think> segments across L1 batching and Stage 2 halving", async () => {
+		const claudeModel = {
+			id: "claude-opus-5-5",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			reasoning: true,
+			maxTokens: 128_000,
+			contextWindow: 1_000_000,
+		} as unknown as Model;
+		const iso = new Date(T0).toISOString();
+		const turnWithThinking = (id: string, idx: number): BranchEntryLike[] =>
+			[
+				{
+					type: "message",
+					id: `${id}a`,
+					timestamp: iso,
+					message: { role: "user", content: `USER-${id} ${"lorem ipsum dolor ".repeat(140)}`, timestamp: T0 + idx * 60_000 },
+				},
+				{
+					type: "message",
+					id: `${id}b`,
+					timestamp: iso,
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: `PRIVATE-THINKING-${id}`, thinkingSignature: "sig" },
+							{ type: "text", text: `ANSWER-${id}` },
+						],
+						stopReason: "stop",
+						timestamp: T0 + idx * 60_000 + 1_000,
+					},
+				},
+			] as unknown as BranchEntryLike[];
+		const branch = [
+			...turnWithThinking("h1", 0),
+			...turnWithThinking("old1", 1),
+			...turnWithThinking("old2", 2),
+			...turnWithThinking("t1", 3),
+			...turnWithThinking("t2", 4),
+			...turnWithThinking("tail", 5),
+		];
+		// Seed two existing stored segments (including legacy inline `<think>` and `¶think:` text) so Stage 2 halving fires.
+		const existingState = {
+			version: 1 as const,
+			headEndEntryId: "h1b",
+			commitLeafEntryId: "old2b",
+			nextSeq: 3,
+			prefixGeneration: 1,
+			segments: [
+				{
+					id: "L1-001",
+					level: 1,
+					startEntryId: "old1a",
+					endEntryId: "old1b",
+					startTurn: 2,
+					endTurn: 2,
+					startTimestamp: T0 + 60_000,
+					endTimestamp: T0 + 61_000,
+					rawTokens: 900,
+					summaryTokens: 450,
+					toolsUsed: [],
+					authoredByModel: "anthropic/claude-opus-5-5",
+					summary: `<think>LEGACY-STORED-COT-1</think>\nI finished old1. ${"detail ".repeat(350)}`,
+					createdAt: T0 + 62_000,
+				},
+				{
+					id: "L1-002",
+					level: 1,
+					startEntryId: "old2a",
+					endEntryId: "old2b",
+					startTurn: 3,
+					endTurn: 3,
+					startTimestamp: T0 + 120_000,
+					endTimestamp: T0 + 121_000,
+					rawTokens: 900,
+					summaryTokens: 450,
+					toolsUsed: [],
+					authoredByModel: "anthropic/claude-opus-5-5",
+					summary: `¶user: old2\u2588¶think:LEGACY-STORED-SNAP-COT\u2588¶ai:I finished old2. ${"notes ".repeat(350)}`,
+					createdAt: T0 + 122_000,
+				},
+			],
+			stats: { foldCount: 2, halvingCount: 0, lastFoldAt: T0 + 122_000, lastFoldTokensBefore: 1800, lastFoldTokensAfter: 900 },
+		};
+		const branchWithState = [
+			...branch,
+			{ type: "custom", id: "st1", timestamp: iso, customType: STATE_ENTRY_TYPE, data: existingState } as unknown as BranchEntryLike,
+		];
+		let callIndex = 0;
+		const h = harness(branchWithState, {
+			budgets: { headConvTargetTokens: 450, tailTargetTokens: 0, middleBudgetTokens: 500 },
+			respond: () => {
+				callIndex++;
+				return reply(callIndex === 1 ? "I completed t1 and t2 cleanly." : "I consolidated old1 and old2 cleanly.");
+			},
+		});
+		h.live.model = claudeModel;
+		const result = await runTransactionalFold(h.deps);
+		expect(result.status).toBe("folded");
+		// 1 batched L1 pass covering both t1 and t2 + 1 Stage 2 halving pass merging L1-001 & L1-002.
+		expect(h.calls).toHaveLength(2);
+		expect(result.halvingSteps).toBe(1);
+		const l1Text = h.calls[0]!.text;
+		const halveText = h.calls[1]!.text;
+		expect(l1Text).toContain("USER-h1");
+		expect(l1Text).toContain("ANSWER-t1");
+		expect(l1Text).toContain("ANSWER-t2");
+		expect(halveText).toContain("<memories_to_merge");
+		expect(halveText).toContain("I finished old1.");
+		expect(halveText).toContain("I finished old2.");
+		for (const reqText of [l1Text, halveText]) {
+			expect(reqText).not.toContain("PRIVATE-THINKING-");
+			expect(reqText).not.toContain("[my reasoning]");
+			expect(reqText).not.toContain("LEGACY-STORED-COT-1");
+			expect(reqText).not.toContain("LEGACY-STORED-SNAP-COT");
+		}
 	});
 });

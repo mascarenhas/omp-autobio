@@ -1,6 +1,6 @@
 # `omp-autobio`
 
-Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.4.10`).
+Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.5.0`).
 
 Instead of clearing sessions or replacing history with a third-person compaction summary, `omp-autobio` keeps one continuous, lossless JSONL trajectory and compiles each model request into three regions: a slow-changing **Foundation Head**, a first-person **Autobiographical Middle** written by the active model itself, and a verbatim **Tail**.
 
@@ -41,7 +41,7 @@ Compiled request view (ephemeral, rebuilt in the `context` hook)
 
 ## Installation and enabling
 
-Requires [`omp` `19.4.10`](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.10) and Bun.
+Requires [`omp` `19.5.0`](https://github.com/can1357/oh-my-pi/releases/tag/v19.5.0) and Bun.
 Run directly from a local checkout:
 
 ```bash
@@ -289,4 +289,4 @@ Options:
 | `--report <path>` | *(none)* | Write the JSON audit report to `<path>`. |
 | `--keep-tmp` | `false` | Keep the scratch directory after a passing run (failing runs always keep it). |
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.4.10 target).
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.5.0 target).

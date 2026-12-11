@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const SUPPORTED_HOST: readonly string[] = ["19.4.10"];
+export const SUPPORTED_HOST: readonly string[] = ["19.5.0"];
 
 export const EXTENSION_NAME = "omp-autobio";
 export const STATE_ENTRY_TYPE = "omp-autobio:state";

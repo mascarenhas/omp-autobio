@@ -393,6 +393,8 @@ export interface RuntimeStatusSnapshot {
 	lastError?: string;
 	/** Safe model-facing summary of `lastError` when the underlying error was a provider refusal. */
 	lastErrorForModel?: string;
+	/** Set when the latest compiled context request failed open and left raw messages unreplaced. */
+	lastFailOpenReason?: string;
 	budgets?: EffectiveBudgets;
 	headTokens: number;
 	/** Estimated token cost of an active pre-Autobio native compaction summary, or 0. */

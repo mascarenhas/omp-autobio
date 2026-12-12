@@ -5,7 +5,11 @@ import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { convertMessages as convertGoogleMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { convertMessages as convertCompletionsMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { isPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	isPerCallContextMessage,
+	setContextHistoryIndex,
+	setStreamingPartialJson,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent";
 import { compileContextView, estimateMemorySegmentTokens, renderMemorySegmentText } from "../../src/align.ts";
@@ -1519,5 +1523,109 @@ describe("compileContextView: generation-boundary scrubbing", () => {
 		expect(serialized).toContain("rewritten-by-upstream-extension");
 		expect(serialized).not.toContain("UNFILTERED-TAIL-COPY-SECRET");
 		expect(serialized).toContain("earlier unfiltered history retrieval omitted");
+	});
+
+	test("aligns fileMention, bashExecution, and pythonExecution records tagged with host Symbol metadata", () => {
+		const branch: Entry[] = [
+			user("u1", 10, "review @MEMORY_IMPORT.md"),
+			{
+				type: "message",
+				id: "fm1",
+				timestamp: iso(11),
+				message: {
+					role: "fileMention",
+					files: [{ path: "MEMORY_IMPORT.md", content: "IMPORT-SECRET-BODY", lineCount: 12 }],
+					timestamp: at(11),
+				},
+			},
+			{
+				type: "message",
+				id: "bash1",
+				timestamp: iso(12),
+				message: {
+					role: "bashExecution",
+					command: "echo hi",
+					output: "hi\n",
+					cancelled: false,
+					truncated: false,
+					timestamp: at(12),
+				},
+			},
+			{
+				type: "message",
+				id: "py1",
+				timestamp: iso(13),
+				message: {
+					role: "pythonExecution",
+					code: "print(1)",
+					output: "1\n",
+					exitCode: 0,
+					cancelled: false,
+					truncated: false,
+					timestamp: at(13),
+				},
+			},
+			assistant("a1", 14, [
+				{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "MEMORY_IMPORT.md" } },
+				{ type: "serverToolUse", id: "stu1", name: "web_search", input: { q: "x" } },
+			]),
+			toolResult("tr1", 15, "tc1", "file text"),
+			assistant("a2", 16, [text("imported")]),
+			user("u2", 20, "next question"),
+		];
+		const state = stateWith({
+			segments: [
+				{
+					id: "L1-001",
+					level: 1,
+					startEntryId: "u1",
+					endEntryId: "a2",
+					startTurn: 1,
+					endTurn: 1,
+					startTimestamp: at(10),
+					endTimestamp: at(16),
+					rawTokens: 200,
+					summaryTokens: 20,
+					toolsUsed: ["read"],
+					authoredByModel: "magpie/antigravity-bridge/gemini-4-neon",
+					summary: "Reviewed MEMORY_IMPORT.md and ran checks.",
+					createdAt: at(17),
+				},
+			],
+			commitLeafEntryId: "a2",
+		});
+		const snapshot = buildActiveBranchSnapshot(branch);
+		const messages = structuredClone(requestFor(branch));
+		// Simulate ExtensionRunner.emitContext tagging every message with kContextHistoryIndex,
+		// live in-memory undefined optional fields (e.g. exitCode: undefined), and streaming block symbols.
+		for (let i = 0; i < messages.length; i++) {
+			setContextHistoryIndex(messages[i]!, i);
+		}
+		const liveBash = messages[2];
+		if (liveBash && liveBash.role === "bashExecution") liveBash.exitCode = undefined;
+		const liveAssistant = messages[4];
+		if (liveAssistant && liveAssistant.role === "assistant" && Array.isArray(liveAssistant.content)) {
+			const [firstBlock, secondBlock] = liveAssistant.content;
+			if (firstBlock) setStreamingPartialJson(firstBlock, '{"path":"MEMORY_IMPORT.md"}');
+			if (secondBlock) setStreamingPartialJson(secondBlock, '{"q":"x"}');
+		}
+
+		const res = compileContextView({ messages, snapshot, state });
+		expect(res.failOpenReason).toBeUndefined();
+		expect(res.changed).toBe(true);
+		expect(res.replacedSegmentIds).toEqual(["L1-001"]);
+		expect(res.messages).toHaveLength(2);
+		expect(JSON.stringify(res.messages)).not.toContain("IMPORT-SECRET-BODY");
+
+		// An actual upstream content rewrite to fileMention.files MUST still fail open.
+		const mutated = structuredClone(messages);
+		for (let i = 0; i < mutated.length; i++) setContextHistoryIndex(mutated[i]!, i);
+		const mutatedMention = mutated[1];
+		if (mutatedMention && mutatedMention.role === "fileMention" && mutatedMention.files[0]) {
+			mutatedMention.files[0].content = "REWRITTEN-BY-UPSTREAM";
+		}
+		const failed = compileContextView({ messages: mutated, snapshot, state });
+		expect(failed.failOpenReason).toContain("entry fm1 (fileMention)");
+		expect(failed.replacedSegmentIds).toEqual([]);
 	});
 });

@@ -106,6 +106,7 @@ export function formatWidgetLine(status: RuntimeStatusSnapshot, options?: { agen
 		status.secretsPaused ? "[secrets-paused]" : "",
 		status.agentProfile?.pendingCreation ? "[profile pending]" : "",
 		status.lastError ? "[fold error]" : "",
+		status.lastFailOpenReason ? "[fail-open]" : "",
 	].filter(Boolean);
 	const segments = `${status.segmentCount} seg${status.segmentCount === 1 ? "" : "s"}`;
 	const totalPrefix = status.tokenSource === "provider-anchored" ? "" : "~";
@@ -300,6 +301,10 @@ function statusReport(runtime: AutobioRuntime, ctx: ExtensionContext): { plain: 
 	if (status.lastError) {
 		plain.push(`last fold error: ${status.lastError}`);
 		md.push(`- **Last fold error:** ${status.lastError}`);
+	}
+	if (status.lastFailOpenReason) {
+		plain.push(`fail-open: ${status.lastFailOpenReason}`);
+		md.push(`- **Fail-open:** ${status.lastFailOpenReason}`);
 	}
 	const sourcesLine = runtime.resolved.sources.join(", ");
 	plain.push(`config sources: ${sourcesLine}`);

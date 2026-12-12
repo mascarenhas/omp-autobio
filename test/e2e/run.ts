@@ -740,7 +740,57 @@ const rollover: Scenario = {
 	},
 };
 
-const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge, rollover];
+const fileMentionFold: Scenario = {
+	id: "file-mention-fold",
+	title: "folding a turn containing an @file mention (fileMention) compiles cleanly through omp ExtensionRunner.emitContext without failing open",
+	async run(c, k) {
+		const profilePath = join(c.agent, "agents", "vega.md");
+		writeProfile(profilePath, "vega", "I am Vega. PROFILE-FM-HEAD.");
+		writeFileSync(join(c.repo, "IMPORT_NOTES.md"), "IMPORT-FILE-NEEDLE-9911\n" + "context line\n".repeat(40));
+		writeWorkspaceConfig(c, {
+			enabled: true,
+			agentProfile: "vega",
+			budgetTokens: 9_600,
+			tailTokens: 900,
+			softThresholdRatio: 0.56,
+			autoThresholdRatio: 0.9,
+			targetRatio: 0.46,
+			minSummaryTokens: 100,
+			maxSummaryTokens: 400,
+		});
+		c.mock.setScript({
+			rules: [{ when: isFold, reply: foldReply }],
+			default: { text: "Acknowledged." },
+		});
+
+		const r1 = await runOmp(c, "Turn 1. Review @IMPORT_NOTES.md carefully. Remember NEEDLE-FM-T1.", { args: MINIMAL_ARGS });
+		k.eq(r1.code, 0, "turn 1 (@IMPORT_NOTES.md) exit code");
+		k.ok(r1.main[0]?.transcript.includes("IMPORT-FILE-NEEDLE-9911"), "turn 1 auto-read @IMPORT_NOTES.md onto the wire");
+		const [sessionFile] = sessionFiles(c);
+		k.ok(
+			readSession(sessionFile!).entries.some(e => e.type === "message" && (e.message as { role?: string } | undefined)?.role === "fileMention"),
+			"session JSONL recorded a fileMention entry",
+		);
+
+		for (let t = 2; t <= 3; t++) {
+			const r = await runOmp(c, turnPrompt(t), { args: MINIMAL_ARGS });
+			k.eq(r.code, 0, `turn ${t} exit code`);
+		}
+		const rFold = await runOmp(c, "/autobio fold --force", { args: MINIMAL_ARGS });
+		k.eq(rFold.code, 0, "fold exit code");
+
+		const r4 = await runOmp(c, "Turn 4. Continue after folding the fileMention turn.", { args: MINIMAL_ARGS });
+		k.eq(r4.code, 0, "turn 4 exit code");
+		k.ok(!r4.stderr.includes("context view left unchanged"), `turn 4 must not fail open (stderr: ${r4.stderr.slice(0, 300)})`);
+		k.ok(r4.main[0]?.transcript.includes(`${MEMORY_MARKER}L1-001`), "turn 4 emits L1-001 memory block on wire");
+		k.ok(!r4.main[0]?.transcript.includes("IMPORT-FILE-NEEDLE-9911"), "turn 4 replaced raw fileMention body with L1-001");
+
+		const recorded = states(readSession(sessionFile!).entries);
+		k.eq(recorded.at(-1)?.anchorFenceEntryId, undefined, "clean post-fold turn wrote no fail-open anchorFenceEntryId");
+	},
+};
+
+const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge, rollover, fileMentionFold];
 async function runScenario(scenario: Scenario, keep: boolean): Promise<{ ok: boolean; ms: number; failures: string[] }> {
 	const T = mkdtempSync(join(tmpdir(), `omp-autobio-e2e-${scenario.id}-`));
 	const c: Ctx = {

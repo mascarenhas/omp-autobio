@@ -280,6 +280,7 @@ export class AutobioRuntime {
 	unfitReason: string | undefined;
 	lastError: string | undefined;
 	lastErrorForModel: string | undefined;
+	lastFailOpenReason: string | undefined;
 	#ctx: ExtensionContext | undefined;
 	/** The session's settings as last seen inside a handler scope; detached fold work reads it later. */
 	#settings: Settings | undefined;
@@ -496,6 +497,7 @@ export class AutobioRuntime {
 		this.unfitReason = undefined;
 		this.lastError = undefined;
 		this.lastErrorForModel = undefined;
+		this.lastFailOpenReason = undefined;
 		this.#configured = true;
 		this.#model = ctx.model;
 
@@ -886,6 +888,7 @@ export class AutobioRuntime {
 			unfitReason: this.unfitReason,
 			lastError: this.lastError,
 			...(this.lastErrorForModel !== undefined ? { lastErrorForModel: this.lastErrorForModel } : {}),
+			...(this.lastFailOpenReason !== undefined ? { lastFailOpenReason: this.lastFailOpenReason } : {}),
 			budgets: measured?.budgets,
 			headTokens: fixed + Math.max(0, (measured?.plan.headTokens ?? 0) - (measured?.contextMeasurement.scrubbedHeadTokens ?? 0)),
 			compactionSummaryTokens: measured?.snapshot.compactionSummaryTokens ?? 0,
@@ -976,6 +979,7 @@ export class AutobioRuntime {
 		this.unfitReason = undefined;
 		this.lastError = undefined;
 		this.lastErrorForModel = undefined;
+		this.lastFailOpenReason = undefined;
 		this.appendState({
 			version: 1,
 			headEndEntryId: keptSegments.length > 0 ? live.headEndEntryId : null,
@@ -1463,7 +1467,10 @@ export class AutobioRuntime {
 				leafIndexBeforeRequest,
 				providerAttempts: 0,
 			};
+			const prevFailOpen = this.lastFailOpenReason;
+			this.lastFailOpenReason = compiled.failOpenReason;
 			if (compiled.failOpenReason) this.#warnOnce(ctx, `context view left unchanged: ${compiled.failOpenReason}`);
+			if (prevFailOpen !== this.lastFailOpenReason) this.refreshWidget(ctx);
 			return compiled.messages ? { messages: compiled.messages } : undefined;
 		});
 

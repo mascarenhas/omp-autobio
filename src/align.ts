@@ -43,6 +43,44 @@ export interface CompileContextResult {
 	failOpenReason?: string;
 }
 
+/**
+ * JSON-level structural equality: compares arrays, primitives, and enumerable string-keyed properties
+ * (treating omitted keys and explicit `undefined` identically, matching JSONL serialization).
+ * Intentionally ignores Symbol-keyed runtime metadata attached by the host (such as
+ * `ExtensionRunner.emitContext`'s `kContextHistoryIndex` or streaming block symbols), which causes
+ * `Bun.deepEquals` to reject live copies of persisted `fileMention`/`bashExecution` records.
+ */
+function sameJsonValue(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (typeof a === "number" && typeof b === "number") return Number.isNaN(a) && Number.isNaN(b);
+	if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+	if (a instanceof Date || b instanceof Date) {
+		return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+	}
+	if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) return Bun.deepEquals(a, b);
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (!sameJsonValue(a[i], b[i])) return false;
+		}
+		return true;
+	}
+	const left = a as Record<string, unknown>;
+	const right = b as Record<string, unknown>;
+	let leftDefined = 0;
+	for (const key of Object.keys(left)) {
+		const leftValue = left[key];
+		if (leftValue === undefined) continue;
+		leftDefined++;
+		if (!Object.hasOwn(right, key) || !sameJsonValue(leftValue, right[key])) return false;
+	}
+	let rightDefined = 0;
+	for (const key of Object.keys(right)) {
+		if (right[key] !== undefined) rightDefined++;
+	}
+	return leftDefined === rightDefined;
+}
+
 /** Same block: text by its text, an image by its bytes, a tool call by what it invokes, anything else structurally. */
 function sameBlock(a: unknown, b: unknown): boolean {
 	if (!isRecord(a) || !isRecord(b) || a.type !== b.type) return false;
@@ -52,9 +90,9 @@ function sameBlock(a: unknown, b: unknown): boolean {
 		case "image":
 			return a.mimeType === b.mimeType && a.data === b.data;
 		case "toolCall":
-			return a.id === b.id && a.name === b.name && Bun.deepEquals(a.arguments, b.arguments);
+			return a.id === b.id && a.name === b.name && sameJsonValue(a.arguments, b.arguments);
 		default:
-			return Bun.deepEquals(a, b);
+			return sameJsonValue(a, b);
 	}
 }
 
@@ -130,7 +168,7 @@ function matchesRecord(
 		default:
 			return typeof persisted.content === "string" || Array.isArray(persisted.content)
 				? sameContent(persisted.content, live.content)
-				: Bun.deepEquals(persisted, live);
+				: sameJsonValue(persisted, live);
 	}
 }
 

@@ -4356,4 +4356,38 @@ describe("v0.3.1: Anthropic reader policy across retrieval tools and refusal err
 			expect(input).not.toContain("SWITCH-MODEL-COT-SECRET");
 		}
 	});
+
+	test("surfaces fail-open state in widget, /autobio status, and autobio_timeline and clears it on clean compile", async () => {
+		const ws = workspace({ ...FOLDING_CONFIG, budgetTokens: 6_000, tailTokens: 300 });
+		const h = await host(ws, { model: PERSONA, kind: "main", hasUI: true });
+
+		await h.prompt(turnText(1), [{ text: "reply 1" }]);
+		await h.prompt(turnText(2), [{ text: "reply 2" }]);
+		const foldOut = await h.callTool("autobio_fold", { force: true, tailTokens: 0 });
+		expect(foldOut.isError).toBeFalsy();
+
+		// Trigger a real fail-open by mutating the folded user message before the context handler sees it.
+		const savedMessages = h.sm
+			.getBranch()
+			.filter(e => e.type === "message" && e.message)
+			.map(e => structuredClone(e.message!));
+		const broken = structuredClone(savedMessages);
+		broken[0] = { ...(broken[0] as Record<string, unknown>), content: "upstream-rewrote-turn-1" };
+		await h.emit("context", { messages: broken });
+
+		expect(h.widgets.get("omp-autobio")?.[0]).toContain("[fail-open]");
+		await h.command("status");
+		const failStatus = h.sentMessages.at(-1)?.content ?? "";
+		expect(failStatus).toContain("Fail-open:");
+		expect(failStatus).toContain("L1-001");
+		const timeline = await h.callTool("autobio_timeline", {});
+		expect(timeline.text).toContain("fail-open:");
+
+		// A subsequent clean compile clears lastFailOpenReason and removes [fail-open] from the widget and status.
+		await h.emit("context", { messages: savedMessages });
+		expect(h.widgets.get("omp-autobio")?.[0]).not.toContain("[fail-open]");
+		await h.command("status");
+		const okStatus = h.sentMessages.at(-1)?.content ?? "";
+		expect(okStatus).not.toContain("Fail-open:");
+	});
 });

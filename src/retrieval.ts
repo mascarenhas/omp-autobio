@@ -338,6 +338,7 @@ export function formatTimelineReport(snapshot: ActiveBranchSnapshot, options: Ti
 				: candidate;
 			flags.push(`last error: ${shownError}`);
 		}
+		if (status.lastFailOpenReason) flags.push(`fail-open: ${status.lastFailOpenReason}`);
 		lines.push(`Runtime: ${flags.join(" · ")}`);
 		const suppression = status.suppression;
 		lines.push(

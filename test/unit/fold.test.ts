@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { type AssistantMessage, type Context, type Effort, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { estimateMemorySegmentTokens } from "../../src/align.ts";
-import { type BranchEntryLike, buildActiveBranchSnapshot, countTokensExact, createEmptyAutobioState } from "../../src/branch.ts";
+import { compileContextView, estimateMemorySegmentTokens } from "../../src/align.ts";
+import { type BranchEntryLike, buildActiveBranchSnapshot, countTokensExact, createEmptyAutobioState, isValidAutobioState } from "../../src/branch.ts";
 import { DEFAULT_PROFILE_CONFIG } from "../../src/config.ts";
-import { AUTOBIO_PIN_CUSTOM_TYPE, STATE_ENTRY_TYPE } from "../../src/env.ts";
+import { ARCHIVE_ANCHOR_ENTRY_TYPE, AUTOBIO_PIN_CUSTOM_TYPE, STATE_ENTRY_TYPE } from "../../src/env.ts";
 import {
 	type CompleteFn,
 	type FoldContextDeps,
@@ -1427,5 +1427,239 @@ describe("Anthropic classifier-cot-extraction handling", () => {
 			expect(reqText).not.toContain("LEGACY-STORED-COT-1");
 			expect(reqText).not.toContain("LEGACY-STORED-SNAP-COT");
 		}
+	});
+
+	test("unlockHead folds multi-turn locked Head with zero hindsight and prepends L1 segments without touching existing memories", async () => {
+		const raw = branchOf("h1", "h2", "e1", "e2", "u5", "tail");
+		const seg1 = seededSegment("L1-001", 1, "e1", "e1", 3, "EXISTING-MEMORY-T3", 450);
+		const seg2 = seededSegment("L1-002", 1, "e2", "e2", 4, "EXISTING-MEMORY-T4", 450);
+		const baseState: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			headEndEntryId: "h2d",
+			segments: [seg1, seg2],
+			nextSeq: 3,
+			commitLeafEntryId: "e2d",
+			prefixGeneration: 2,
+			stats: { foldCount: 2, halvingCount: 1, lastFoldAt: T0, lastFoldTokensBefore: 3_000, lastFoldTokensAfter: 900 },
+		};
+		const branch = [...raw, stateEntry("st-base", baseState)];
+		let pass = 0;
+		const h = harness(branch, {
+			// Tight enough so h1 and h2 fold in two separate left-to-right L1 passes, and Middle (900+) is
+			// intentionally over middleBudgetTokens (500) to prove unlockHead never runs Stage 2 halving.
+			config: { maxInputTokensPerPass: 650, minSummaryTokens: 40, maxSummaryTokens: 200 },
+			budgets: { headConvTargetTokens: 0, tailTargetTokens: 0, middleBudgetTokens: 500 },
+			respond: () => {
+				pass++;
+				return reply(pass === 1 ? "I completed head turn one (HEAD-MEM-1)." : "I completed head turn two (HEAD-MEM-2).");
+			},
+		});
+
+		const result = await runTransactionalFold({ ...h.deps, unlockHead: true });
+		expect(result.status).toBe("folded");
+		expect(result.halvingSteps).toBe(0);
+		expect(h.calls).toHaveLength(2);
+		// Pass 1 sees ONLY h1: no <opening_turns>, no h2, no later existing memories, no unfolded/tail turns.
+		expect(h.calls[0]!.text).toContain("CANARY-h1");
+		expect(h.calls[0]!.text).not.toContain("<opening_turns");
+		expect(h.calls[0]!.text).not.toContain("CANARY-h2");
+		expect(h.calls[0]!.text).not.toContain("EXISTING-MEMORY-T3");
+		expect(h.calls[0]!.text).not.toContain("CANARY-u5");
+		expect(h.calls[0]!.text).not.toContain("CANARY-tail");
+		// Pass 2 sees ONLY L1-003 (just written for h1) and h2: still zero hindsight of existing segments after Head.
+		expect(h.calls[1]!.text).toContain("HEAD-MEM-1");
+		expect(h.calls[1]!.text).toContain("CANARY-h2");
+		expect(h.calls[1]!.text).not.toContain("<opening_turns");
+		expect(h.calls[1]!.text).not.toContain("EXISTING-MEMORY-T3");
+		expect(h.calls[1]!.text).not.toContain("EXISTING-MEMORY-T4");
+		expect(h.calls[1]!.text).not.toContain("CANARY-u5");
+
+		const next = result.state!;
+		expect(next.headEndEntryId).toBeNull();
+		expect(next.nextSeq).toBe(5);
+		expect(next.prefixGeneration).toBe(3);
+		expect(next.stats.foldCount).toBe(4);
+		expect(next.stats.halvingCount).toBe(1);
+		expect(next.segments.map(s => [s.id, s.startTurn, s.endTurn])).toEqual([
+			["L1-003", 1, 1],
+			["L1-004", 2, 2],
+			["L1-001", 3, 3],
+			["L1-002", 4, 4],
+		]);
+		// Existing segments are preserved bit-for-bit untouched.
+		expect(next.segments[2]).toEqual(seg1);
+		expect(next.segments[3]).toEqual(seg2);
+		expect(result.addedSegments?.map(s => s.id)).toEqual(["L1-003", "L1-004"]);
+		expect(result.tokensAfter!).toBeLessThan(result.tokensBefore!);
+		expect(result.reason).toContain("2 existing segment(s) untouched");
+		expect(result.reason).toContain("run /autobio fold --force to condense");
+	});
+
+	test("unlockHead is noop when no Head is locked and strictly atomic on unfit Head turns", async () => {
+		const raw = branchOf("h1", { id: "h2", user: GIANT_PROSE }, "e1", "tail");
+		const seg1 = seededSegment("L1-001", 1, "e1", "e1", 3, "EXISTING-T3", 200);
+		// 1. No locked Head -> noop with zero model calls.
+		const unlockedState: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			headEndEntryId: null,
+			segments: [seg1],
+			nextSeq: 2,
+			commitLeafEntryId: "e1d",
+			prefixGeneration: 1,
+		};
+		const hNoop = harness([...raw, stateEntry("st-noop", unlockedState)], {});
+		const noopRes = await runTransactionalFold({ ...hNoop.deps, unlockHead: true });
+		expect(noopRes.status).toBe("noop");
+		expect(noopRes.reason).toContain("no opening turns are locked");
+		expect(hNoop.calls).toHaveLength(0);
+
+		// 2. Locked 2-turn Head where h1 folds cleanly but h2 is unfit -> strictly atomic (no partial state).
+		const lockedState: AutobioStateV1 = { ...unlockedState, headEndEntryId: "h2d" };
+		const hUnfit = harness([...raw, stateEntry("st-locked", lockedState)], {
+			config: { maxInputTokensPerPass: 2_000, minSummaryTokens: 40, maxSummaryTokens: 200 },
+			budgets: { headConvTargetTokens: 0, tailTargetTokens: 0 },
+			respond: () => reply("I summarized h1 cleanly."),
+		});
+		const unfitRes = await runTransactionalFold({ ...hUnfit.deps, unlockHead: true });
+		expect(unfitRes.status).toBe("unfit");
+		expect(unfitRes.state).toBeUndefined();
+		expect(hUnfit.calls).toHaveLength(1);
+	});
+
+	test("unlockHead ahead of archived segments preserves wire order and prevents live-before-archived Stage 2 merges", async () => {
+		const iso = new Date(T0).toISOString();
+		const h1 = turnEntries({ id: "h1" }, 0);
+		const tail = turnEntries({ id: "t4" }, 3);
+		const anchor: BranchEntryLike = {
+			type: "custom",
+			id: "anc-1",
+			timestamp: iso,
+			customType: ARCHIVE_ANCHOR_ENTRY_TYPE,
+			data: { version: 1, skippedTurns: 2, startTurn: 2, endTurn: 3 },
+		} as BranchEntryLike;
+		const arch1: FoldSegment = {
+			...seededSegment("L1-001", 1, "a2", "a2", 2, "ARCHIVED-T2", 400),
+			archived: true,
+			anchorEntryId: "anc-1",
+		};
+		const arch2: FoldSegment = {
+			...seededSegment("L1-002", 1, "a3", "a3", 3, "ARCHIVED-T3", 400),
+			archived: true,
+			anchorEntryId: "anc-1",
+		};
+		const baseState: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			headEndEntryId: "h1d",
+			segments: [arch1, arch2],
+			nextSeq: 3,
+			commitLeafEntryId: "h1d",
+			prefixGeneration: 1,
+		};
+		const branch = [...h1, anchor, ...tail, stateEntry("st-arch", baseState)];
+		const h = harness(branch, {
+			config: { minSummaryTokens: 40, maxSummaryTokens: 200 },
+			budgets: { headConvTargetTokens: 0, tailTargetTokens: 0, middleBudgetTokens: 1_200 },
+			respond: () => reply("I unlocked and folded head turn 1 (LIVE-HEAD-MEM)."),
+		});
+		const unlocked = await runTransactionalFold({ ...h.deps, unlockHead: true });
+		expect(unlocked.status).toBe("folded");
+		const nextState = unlocked.state!;
+		expect(nextState.headEndEntryId).toBeNull();
+		expect(nextState.segments.map(s => [s.id, Boolean(s.archived), s.startTurn, s.endTurn])).toEqual([
+			["L1-003", false, 1, 1],
+			["L1-001", true, 2, 2],
+			["L1-002", true, 3, 3],
+		]);
+
+		// Verify validity and wire compilation order: [L1-003 (live)] -> [L1-001 (archived)] -> [L1-002 (archived)] -> [t4].
+		const branchAfter = [...branch, stateEntry("st-unlocked", nextState)];
+		const snapAfter = buildActiveBranchSnapshot(branchAfter, MODEL);
+		expect(isValidAutobioState(snapAfter.state, snapAfter.entryIndexById, snapAfter.turns)).toBe(true);
+		const liveMsgs = snapAfter.records.map(r => {
+			const msg = r.message as Record<string, unknown>;
+			return (msg.role === "assistant" && !msg.api ? { ...msg, api: MODEL.api } : msg) as never;
+		});
+		const compiled = compileContextView({ messages: liveMsgs, snapshot: snapAfter, model: MODEL });
+		expect(compiled.changed).toBe(true);
+		const wire = JSON.stringify(compiled.messages);
+		const iHead = wire.indexOf("LIVE-HEAD-MEM");
+		const iArch1 = wire.indexOf("ARCHIVED-T2");
+		const iArch2 = wire.indexOf("ARCHIVED-T3");
+		const iTail = wire.indexOf("CANARY-t4");
+		expect(iHead).toBeGreaterThan(-1);
+		expect(iArch1).toBeGreaterThan(iHead);
+		expect(iArch2).toBeGreaterThan(iArch1);
+		expect(iTail).toBeGreaterThan(iArch2);
+		expect(wire).not.toContain("CANARY-h1");
+
+		// Now run a normal Stage 2 halving fold with tight Middle budget: live L1-003 MUST NOT merge with archived L1-001.
+		const hHalve = harness(branchAfter, {
+			config: { minSummaryTokens: 40, maxSummaryTokens: 200, maxHalvingSteps: 2 },
+			budgets: { headConvTargetTokens: 0, tailTargetTokens: 0, middleBudgetTokens: 500 },
+			respond: call => {
+				if (call.text.includes("LIVE-HEAD-MEM")) {
+					// Refuse single-segment compression of live L1-003 so Stage 2 moves on to the archived run.
+					return reply(`I kept live head dense. ${"dense ".repeat(140)}`);
+				}
+				return reply("I condensed archived turns 2 and 3 (CONDENSED-ARCH-2-3).");
+			},
+		});
+		const halved = await runTransactionalFold(hHalve.deps);
+		expect(halved.status).toBe("folded");
+		expect(halved.state!.segments.map(s => [s.id, Boolean(s.archived), s.startTurn, s.endTurn])).toEqual([
+			["L1-003", false, 1, 1],
+			["L2-004", true, 2, 3],
+		]);
+		expect(halved.state!.segments[1]!.startEntryId).toBe("a2a");
+		expect(halved.state!.segments[1]!.endEntryId).toBe("a3d");
+		expect(halved.state!.segments[1]!.anchorEntryId).toBe("anc-1");
+	});
+
+	test("unlockHead splits Head turns across dropped archive turn gaps instead of spanning missing turns", async () => {
+		const iso = new Date(T0).toISOString();
+		const h1 = turnEntries({ id: "h1" }, 0);
+		const gapAnchor: BranchEntryLike = {
+			type: "custom",
+			id: "anc-gap",
+			timestamp: iso,
+			customType: ARCHIVE_ANCHOR_ENTRY_TYPE,
+			data: { version: 1, skippedTurns: 2, startTurn: 2, endTurn: 3 },
+		} as BranchEntryLike;
+		const h4 = turnEntries({ id: "h4" }, 3);
+		const e5 = turnEntries({ id: "e5" }, 4);
+		const tail = turnEntries({ id: "t6" }, 5);
+		const seg5 = seededSegment("L1-001", 1, "e5", "e5", 5, "EXISTING-T5", 200);
+		const baseState: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			headEndEntryId: "h4d",
+			segments: [seg5],
+			nextSeq: 2,
+			commitLeafEntryId: "e5d",
+			prefixGeneration: 1,
+		};
+		const branch = [...h1, gapAnchor, ...h4, ...e5, ...tail, stateEntry("st-gap", baseState)];
+		let pass = 0;
+		const h = harness(branch, {
+			config: { maxInputTokensPerPass: 50_000, minSummaryTokens: 40, maxSummaryTokens: 200 },
+			budgets: { headConvTargetTokens: 0, tailTargetTokens: 0, middleBudgetTokens: 2_000 },
+			respond: () => {
+				pass++;
+				return reply(pass === 1 ? "I remembered turn 1 before gap." : "I remembered turn 4 after gap.");
+			},
+		});
+		const res = await runTransactionalFold({ ...h.deps, unlockHead: true });
+		expect(res.status).toBe("folded");
+		expect(h.calls).toHaveLength(2);
+		expect(h.calls[0]!.text).toContain("CANARY-h1");
+		expect(h.calls[0]!.text).not.toContain("CANARY-h4");
+		expect(h.calls[1]!.text).toContain("CANARY-h4");
+		expect(res.state!.headEndEntryId).toBeNull();
+		expect(res.state!.segments.map(s => [s.id, s.startTurn, s.endTurn, s.startEntryId, s.endEntryId])).toEqual([
+			["L1-002", 1, 1, "h1a", "h1d"],
+			["L1-003", 4, 4, "h4a", "h4d"],
+			["L1-001", 5, 5, "e5a", "e5d"],
+		]);
+		const snapAfter = buildActiveBranchSnapshot([...branch, stateEntry("st-after-gap", res.state!)], MODEL);
+		expect(isValidAutobioState(snapAfter.state, snapAfter.entryIndexById, snapAfter.turns)).toBe(true);
 	});
 });

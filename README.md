@@ -1,6 +1,6 @@
 # `omp-autobio`
 
-Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.5.1`).
+Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.6.0`).
 
 Instead of clearing sessions or replacing history with a third-person compaction summary, `omp-autobio` keeps one continuous, lossless JSONL trajectory and compiles each model request into three regions: a slow-changing **Foundation Head**, a first-person **Autobiographical Middle** written by the active model itself, and a verbatim **Tail**.
 
@@ -41,7 +41,7 @@ Compiled request view (ephemeral, rebuilt in the `context` hook)
 
 ## Installation and enabling
 
-Requires [`omp` `19.5.1`](https://github.com/can1357/oh-my-pi/releases/tag/v19.5.1) and Bun.
+Requires [`omp` `19.6.0`](https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0) and Bun.
 Run directly from a local checkout:
 
 ```bash
@@ -107,7 +107,7 @@ I am Vega...
 - **Required frontmatter:** non-empty string `name` (pattern `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`; `main` and `sub` are reserved) and non-empty string `description`.
 - **Optional runtime frontmatter (applied on `/autobio start`):**
   - `model`: YAML array or comma-separated string of model specs; the first supported, resolvable model with credentials is selected.
-  - `thinking-level` (also accepts `thinkingLevel` or `thinking`): `inherit`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
+  - `thinking-level` (also accepts `thinkingLevel` or `thinking`): `inherit`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `persistent`.
 - **Frontmatter preservation:** Parsed with `omp`'s native `parseFrontmatter` (tolerating leading HTML comments before `---`). Leading comments and unknown frontmatter fields (such as `tools`) are preserved verbatim when `autobio_profile` updates the body.
 - **Discovery precedence:**
   1. Explicit path (contains `/`, starts with `~`, or ends with `.md`).
@@ -147,7 +147,7 @@ All 6 tools register with `loadMode: "essential"` and `defaultInactive: true`. T
 
 ### Operator commands (`/autobio`)
 
-In TUI and Tern modes, multi-line reports (`/autobio status`, `/autobio profile`, `/autobio inspect`, `/autobio config`, `/autobio fold`, `/autobio roll`, and `/autobio start` listing profiles) render as persistent conversation cards (`excludeFromContext: true`, never sent to the model and never starting a turn), while short status confirmations and errors use notifications. In print mode info writes to `stdout` and warnings/errors to `stderr` (JSON/RPC modes write to `stderr`).
+In TUI and Tern modes, multi-line reports (`/autobio status`, `/autobio profile`, `/autobio inspect`, `/autobio config`, `/autobio fold`, `/autobio unlock-head`, `/autobio roll`, and `/autobio start` listing profiles) render as persistent conversation cards (`excludeFromContext: true`, never sent to the model and never starting a turn), while short status confirmations and errors use notifications. In print mode info writes to `stdout` and warnings/errors to `stderr` (JSON/RPC modes write to `stderr`).
 
 | Command | Effect |
 |---|---|
@@ -158,6 +158,7 @@ In TUI and Tern modes, multi-line reports (`/autobio status`, `/autobio profile`
 | `/autobio detach` | Unbind the current profile (dropped from the Foundation Head on the next prompt). |
 | `/autobio profile` | Display the bound profile's metadata, `contentHash`, token estimate, and body. |
 | `/autobio fold [--force] [--tail <tokens>]` | Trigger a fold immediately (`--force` bypasses `softThresholdTokens`; `--tail <tokens>` sets a one-shot Tail target in `[0, tailTargetTokens]`, keeps ≥ 1 turn unit, and also bypasses `softThresholdTokens`). |
+| `/autobio unlock-head` | Surgically unlock and fold only the locked opening Head turns into L1 segment(s) prepended ahead of existing memories, clearing `headEndEntryId` without modifying or dropping existing segments (zero hindsight, atomic on failure). |
 | `/autobio roll [--fold] [--force] [--tail <tokens>]` | Archive folded history into the existing immutable `.jsonl` file and switch to a lean successor session (`parentSession` linked) carrying the bound config, compiled memory segments, `archiveChain`, and verbatim Tail (plus any locked Head turns and pinned fold barriers) so resume and view switching stay fast while `autobio_search`, `autobio_read`, `autobio_scout`, and `autobio_timeline` continue spanning the full archive chain. `--fold` (or `--tail <tokens>`) runs a fold first; `--force` rolls even without new live segments. |
 | `/autobio enable` / `/autobio disable` | Enable or disable autobiographical context for this session (`disable` restores suppressed host settings and leaves segments on the branch; prompts sent while inactive clear `lastSystemPromptDigest` so re-enabling fences those replies behind a prefix change). |
 | `/autobio inspect [id]` | List all active memory segments, or render one segment in full with provenance. |
@@ -289,4 +290,4 @@ Options:
 | `--report <path>` | *(none)* | Write the JSON audit report to `<path>`. |
 | `--keep-tmp` | `false` | Keep the scratch directory after a passing run (failing runs always keep it). |
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.5.1 target).
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.6.0 target).

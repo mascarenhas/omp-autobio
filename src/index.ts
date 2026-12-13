@@ -146,6 +146,15 @@ function isAutobioHeadBlock(block: string): boolean {
 }
 
 /**
+ * Reads the live active model across both event and command contexts. `ExtensionRunner.createCommandContext`
+ * spreads `createContext()`, turning the `ctx.model` getter into a snapshot at command entry, whereas
+ * `ctx.models.current()` stays bound to the live session model getter across awaits.
+ */
+function liveModel(ctx: ExtensionContext): Model | undefined {
+	return typeof ctx.models?.current === "function" ? ctx.models.current() : ctx.model;
+}
+
+/**
  * Inserts or replaces the Autobio Head block in-place so forked sessions inheriting a parent's
  * `systemPrompt` verbatim keep exact block order and byte-identical KV cache prefixes without
  * duplicating the Head block.
@@ -317,6 +326,8 @@ export class AutobioRuntime {
 	#lastSettledAssistantId: string | undefined;
 	readonly #anchorFixedOverhead = new Map<string, FixedOverheadBreakdown>();
 	#autoRetryNotBefore = 0;
+	/** Monotonic fold-operation sequence; superseded background callbacks check ownership instead of `fold.inFlight`. */
+	#foldOpSeq = 0;
 	/** Revision key (and unfit reason, if any) of a background auto-fold that already settled as unfit or non-deferred noop. */
 	#autoExhausted: { key: string; unfitReason?: string } | undefined;
 	#snapshotCache:
@@ -348,7 +359,7 @@ export class AutobioRuntime {
 	 */
 	enter(ctx: ExtensionContext): string | undefined {
 		this.#bind(ctx);
-		if (!this.#configured || ctx.model !== this.#model) this.#reconfigure(ctx);
+		if (!this.#configured || liveModel(ctx) !== this.#model) this.#reconfigure(ctx);
 		this.#enforceSecretsPolicy();
 		return this.active ? undefined : (this.inactiveReason ?? "inactive");
 	}
@@ -498,14 +509,15 @@ export class AutobioRuntime {
 		this.lastError = undefined;
 		this.lastErrorForModel = undefined;
 		this.lastFailOpenReason = undefined;
+		const activeModel = liveModel(ctx);
 		this.#configured = true;
-		this.#model = ctx.model;
+		this.#model = activeModel;
 
 		const snapshot = this.snapshot(ctx);
 		this.#sessionEntry = snapshot.sessionConfigEntry;
 		this.resolved = resolveAutobioConfig({
 			cwd: ctx.cwd,
-			modelId: ctx.model ? formatModelKey(ctx.model) : undefined,
+			modelId: activeModel ? formatModelKey(activeModel) : undefined,
 			sessionEntry: snapshot.sessionConfigEntry,
 			env: this.deps.env,
 		});
@@ -519,7 +531,7 @@ export class AutobioRuntime {
 			if (!this.profileRef) this.#warnOnce(ctx, `agent profile "${config.agentProfile}" not found; continuing without a core identity profile`);
 		}
 
-		this.transport = checkTransportSupport(ctx.model);
+		this.transport = checkTransportSupport(activeModel);
 		if (!config.enabled) this.inactiveReason = "disabled (enable it with /autobio enable, /autobio start, or configuration)";
 		else if (ctx.agent.kind !== "main" && !config.enableInSubagents) this.inactiveReason = "subagent session (enableInSubagents is off)";
 		else if (!this.transport.supported) this.inactiveReason = this.transport.reason ?? "unsupported transport";
@@ -567,7 +579,7 @@ export class AutobioRuntime {
 		const manager = ctx.sessionManager;
 		const sessionId = manager.getSessionId();
 		const leafId = manager.getLeafId();
-		const model = ctx.model;
+		const model = liveModel(ctx);
 		const branch = manager.getBranch();
 		let pruneMark = 0;
 		for (let i = branch.length - 1; i >= 0; i--) {
@@ -788,12 +800,13 @@ export class AutobioRuntime {
 	}
 
 	#resolveFixedOverhead(ctx: ExtensionContext, systemPromptOverride?: readonly string[]): FixedOverheadBreakdown {
-		if (systemPromptOverride) return this.#fixedOverhead(systemPromptOverride, ctx.model);
+		const model = liveModel(ctx);
+		if (systemPromptOverride) return this.#fixedOverhead(systemPromptOverride, model);
 		const system = ctx.getSystemPrompt();
-		if (!this.active) return this.#fixedOverhead(system, ctx.model);
+		if (!this.active) return this.#fixedOverhead(system, model);
 		const head = this.#headLockedToRun() ? this.#appliedHead! : this.#headBlock(ctx).block;
 		// Replace any stale Autobio Head block in-place (preserving block order) so two Heads are never counted.
-		return this.#fixedOverhead(mergeHeadIntoSystemPrompt(system, head).systemPrompt, ctx.model);
+		return this.#fixedOverhead(mergeHeadIntoSystemPrompt(system, head).systemPrompt, model);
 	}
 
 	#preparedMatchesSnapshot(
@@ -814,7 +827,7 @@ export class AutobioRuntime {
 
 	/** Budget geometry and partition of the live branch; undefined without a model or a usable window. */
 	measure(ctx: ExtensionContext): Measurement | undefined {
-		const model = ctx.model;
+		const model = liveModel(ctx);
 		if (!model) return undefined;
 		const windowTokens = model.contextWindow ?? ctx.getContextUsage()?.contextWindow ?? 0;
 		if (!(windowTokens > 0) && this.config.budgetTokens === undefined) return undefined;
@@ -862,10 +875,11 @@ export class AutobioRuntime {
 	}
 
 	status(ctx: ExtensionContext): RuntimeStatusSnapshot {
+		const model = liveModel(ctx);
 		const measured = this.measure(ctx);
 		const profile = this.loadProfile(ctx);
 		const fixed = measured?.fixedOverhead.total ?? this.#fixedOverheadCache?.value.total ?? 0;
-		const profileTokens = profile ? countTokensExact(profile.body, ctx.model) : 0;
+		const profileTokens = profile ? countTokensExact(profile.body, model) : 0;
 		return {
 			enabled: this.config.enabled,
 			active: this.active,
@@ -880,7 +894,7 @@ export class AutobioRuntime {
 						...(this.config.profileReadOnly ? { readOnly: true } : {}),
 					}
 				: undefined,
-			modelId: ctx.model ? formatModelKey(ctx.model) : undefined,
+			modelId: model ? formatModelKey(model) : undefined,
 			transport: this.transport,
 			secretsPaused: this.active && this.secretsEnabled(),
 			foldingInFlight: this.fold.inFlight,
@@ -1006,7 +1020,7 @@ export class AutobioRuntime {
 		const staged = this.fold.takeStagedIfValid({
 			sessionGeneration: this.#generation,
 			snapshot: this.snapshot(ctx),
-			model: ctx.model,
+			model: liveModel(ctx),
 		});
 		if (!staged) return false;
 		this.appendState(staged.state);
@@ -1047,7 +1061,7 @@ export class AutobioRuntime {
 			sessionId: ctx.sessionManager.getSessionId(),
 			sessionGeneration: this.#generation,
 			getSessionGeneration: () => this.#generation,
-			getModel: () => ctx.model,
+			getModel: () => liveModel(ctx),
 			getSnapshot: () => this.snapshot(ctx),
 			config: this.config,
 			budgets: measured.budgets,
@@ -1118,18 +1132,19 @@ export class AutobioRuntime {
 		if (this.fold.inFlightKind === "background") {
 			if (explicitOverride) {
 				// Explicit Tail or rollover-note intent supersedes the detached auto-fold.
+				this.#foldOpSeq++;
 				this.fold.cancelBackground();
 			} else {
 				const capturedGen = this.#generation;
 				const capturedSessionId = ctx.sessionManager.getSessionId();
-				const capturedModel = ctx.model;
+				const capturedModel = liveModel(ctx);
 				const capturedNextSeq = measured.snapshot.state.nextSeq;
 				await this.fold.waitForBackground(options.signal);
 				if (options.signal?.aborted) return { result: { status: "aborted", reason: "fold aborted" }, deferred: false };
 				if (
 					this.#generation !== capturedGen ||
 					ctx.sessionManager.getSessionId() !== capturedSessionId ||
-					ctx.model !== capturedModel
+					liveModel(ctx) !== capturedModel
 				) {
 					return {
 						result: { status: "stale", reason: "session or model changed while waiting for the in-flight fold" },
@@ -1155,7 +1170,62 @@ export class AutobioRuntime {
 				if (!measured) return { result: { status: "blocked", reason: "no active model or context window" }, deferred: false };
 			}
 		}
+		if (!this.fold.inFlight) this.#foldOpSeq++;
 		const pending = this.fold.runImmediate(this.#foldDeps(ctx, measured, options), { stage: true });
+		this.refreshWidget(ctx);
+		const result = await pending;
+		this.#recordFoldOutcome(result);
+		let deferred = false;
+		if (result.status === "folded") {
+			this.#autoExhausted = undefined;
+			deferred = !(ctx.isIdle() && !this.#loopOpen && this.publishStaged(ctx));
+		}
+		this.refreshWidget(ctx);
+		return { result, deferred };
+	}
+
+	/**
+	 * Operator-initiated surgical Head unlock: folds ONLY the locked opening Head turns into L1
+	 * segment(s) prepended ahead of existing memories and clears `headEndEntryId` to `null` without
+	 * modifying or dropping existing segments.
+	 */
+	async requestUnlockHead(ctx: ExtensionContext, options: { signal?: AbortSignal } = {}): Promise<FoldRequestOutcome> {
+		const refusal = this.enter(ctx);
+		if (refusal) return { result: { status: "blocked", reason: refusal }, deferred: false };
+		if (this.fold.hasStaged && ctx.isIdle() && !this.#loopOpen) {
+			if (this.publishStaged(ctx)) this.refreshWidget(ctx);
+		}
+		// Verify unlock eligibility BEFORE dropping or cancelling any mid-turn background fold.
+		const measured = this.measure(ctx);
+		if (!measured) return { result: { status: "blocked", reason: "no active model or context window" }, deferred: false };
+		if (measured.snapshot.state.headEndEntryId === null || measured.plan.headTurns.length === 0) {
+			return {
+				result: { status: "noop", reason: "no opening turns are locked in the Foundation Head" },
+				deferred: false,
+			};
+		}
+		if (this.fold.hasStaged) {
+			if (this.fold.stagedKind === "background") {
+				this.fold.dropStagedBackground();
+			} else {
+				return {
+					result: {
+						status: "blocked",
+						reason: "a completed fold is already waiting to take effect when the current turn ends; wait for the turn to finish and retry",
+					},
+					deferred: false,
+				};
+			}
+		}
+		if (this.fold.inFlightKind === "background") {
+			this.#foldOpSeq++;
+			this.fold.cancelBackground();
+		}
+		if (!this.fold.inFlight) this.#foldOpSeq++;
+		const pending = this.fold.runImmediate(
+			{ ...this.#foldDeps(ctx, measured, { signal: options.signal }), unlockHead: true },
+			{ stage: true },
+		);
 		this.refreshWidget(ctx);
 		const result = await pending;
 		this.#recordFoldOutcome(result);
@@ -1188,7 +1258,7 @@ export class AutobioRuntime {
 				sessionId: ctx.sessionManager.getSessionId(),
 				sessionGeneration: this.#generation,
 				getSessionGeneration: () => this.#generation,
-				getModel: () => ctx.model,
+				getModel: () => liveModel(ctx),
 				getSnapshot: () => this.snapshot(ctx),
 				config: this.config,
 				budgets: measured.budgets,
@@ -1238,8 +1308,9 @@ export class AutobioRuntime {
 					: undefined;
 			return;
 		}
-		const geometryKey = ctx.model
-			? `${measured.snapshot.state.nextSeq}:${formatModelKey(ctx.model)}:${budgets.effectiveBudget}:${budgets.middleBudgetTokens}:${budgets.fixedOverheadTokens}:${plan.headTokens}:${plan.pinnedTokens}:${plan.retainedVerbatimTokens}:${plan.middleSegmentTokens}`
+		const activeModel = liveModel(ctx);
+		const geometryKey = activeModel
+			? `${measured.snapshot.state.nextSeq}:${formatModelKey(activeModel)}:${budgets.effectiveBudget}:${budgets.middleBudgetTokens}:${budgets.fixedOverheadTokens}:${plan.headTokens}:${plan.pinnedTokens}:${plan.retainedVerbatimTokens}:${plan.middleSegmentTokens}`
 			: undefined;
 		const autoExhaustedKey =
 			geometryKey === undefined
@@ -1252,9 +1323,9 @@ export class AutobioRuntime {
 			return;
 		}
 		const generation = this.#generation;
+		const opSeq = ++this.#foldOpSeq;
 		const started = this.fold.startBackground(this.#foldDeps(ctx, measured, {}), result => {
-			if (generation !== this.#generation) return;
-			if (result.status === "aborted" && this.fold.inFlight) return;
+			if (generation !== this.#generation || opSeq !== this.#foldOpSeq) return;
 			this.#recordFoldOutcome(result);
 			if (result.status === "folded") this.#autoExhausted = undefined;
 			else if (autoExhaustedKey !== undefined && (result.status === "unfit" || (result.status === "noop" && !result.deferred))) {

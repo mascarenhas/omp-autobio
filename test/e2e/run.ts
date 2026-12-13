@@ -790,7 +790,102 @@ const fileMentionFold: Scenario = {
 	},
 };
 
-const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge, rollover, fileMentionFold];
+const unlockHeadScenario: Scenario = {
+	id: "unlock-head",
+	title: "/autobio unlock-head surgically folds a locked Head turn without touching existing Middle segments",
+	async run(c, k) {
+		const profilePath = join(c.agent, "agents", "vega.md");
+		writeProfile(profilePath, "vega", "I am Vega. PROFILE-UNLOCK-HEAD.");
+		writeWorkspaceConfig(c, {
+			enabled: true,
+			agentProfile: "vega",
+			budgetTokens: 9_600,
+			headConversationTokens: 1_200,
+			tailTokens: 900,
+			softThresholdRatio: 0.56,
+			autoThresholdRatio: 0.9,
+			targetRatio: 0.46,
+			minSummaryTokens: 100,
+			maxSummaryTokens: 400,
+		});
+		c.mock.setScript({
+			rules: [
+				{ when: isFold, reply: foldReply },
+				{
+					when: r => r.last.includes("verify unlocked head") && r.last.startsWith("user:"),
+					times: 1,
+					reply: { tools: [tool("autobio_read", { segmentId: "L1-003" })] },
+				},
+			],
+			default: { text: "Acknowledged." },
+		});
+
+		const r1 = await runOmp(c, `Turn 1. Remember LOCKED-HEAD-NEEDLE-777. ${filler(1, 3_600)}`, { args: MINIMAL_ARGS });
+		k.eq(r1.code, 0, "turn 1 exit code");
+		const r2 = await runOmp(c, turnPrompt(2), { args: MINIMAL_ARGS });
+		k.eq(r2.code, 0, "turn 2 exit code");
+		const r3 = await runOmp(c, turnPrompt(3), { args: MINIMAL_ARGS });
+		k.eq(r3.code, 0, "turn 3 exit code");
+
+		// First fold locks Turn 1 into headEndEntryId and folds Turn 2 (condensed into L2-002 under the tight Middle budget).
+		const rFold = await runOmp(c, "/autobio fold --force --tail 0", { args: MINIMAL_ARGS });
+		k.eq(rFold.code, 0, "initial fold exit code");
+		const [sessionFile] = sessionFiles(c);
+		const stateBefore = states(readSession(sessionFile!).entries).at(-1);
+		k.ok(typeof stateBefore?.headEndEntryId === "string", "turn 1 locked in headEndEntryId");
+		k.eq(stateBefore?.segments.map(s => [s.id, s.startTurn, s.endTurn]), [["L2-002", 2, 2]], "existing segment covers turn 2");
+		const existingSummary = stateBefore?.segments[0]?.summary;
+
+		// Turn 4 still carries raw Turn 1 in Head alongside L2-002.
+		const r4 = await runOmp(c, "Turn 4. Confirm locked head is still verbatim.", { args: MINIMAL_ARGS });
+		k.eq(r4.code, 0, "turn 4 exit code");
+		k.ok(r4.main[0]?.transcript.includes("LOCKED-HEAD-NEEDLE-777"), "locked turn 1 stays verbatim on turn 4");
+		k.ok(r4.main[0]?.transcript.includes(`${MEMORY_MARKER}L2-002`), "L2-002 emitted on turn 4");
+
+		// Restore headConversationTokens to 0 and surgically unlock Head.
+		writeWorkspaceConfig(c, {
+			enabled: true,
+			agentProfile: "vega",
+			budgetTokens: 9_600,
+			headConversationTokens: 0,
+			tailTokens: 900,
+			softThresholdRatio: 0.56,
+			autoThresholdRatio: 0.9,
+			targetRatio: 0.46,
+			minSummaryTokens: 100,
+			maxSummaryTokens: 400,
+		});
+		const rUnlock = await runOmp(c, "/autobio unlock-head", { args: MINIMAL_ARGS });
+		k.eq(rUnlock.code, 0, "unlock-head exit code");
+		k.ok(rUnlock.stdout.includes("L1-003"), `unlock-head reported L1-003 (stdout: ${rUnlock.stdout})`);
+		k.ok(rUnlock.stdout.includes("1 existing segment(s) untouched"), "unlock-head preserved existing segment");
+		const unlockFoldReqs = rUnlock.requests.filter(isFold);
+		k.eq(unlockFoldReqs.length, 1, "unlock-head made exactly one L1 fold call");
+		k.ok(unlockFoldReqs[0]!.transcript.includes("LOCKED-HEAD-NEEDLE-777"), "unlock-head folded Turn 1");
+		k.ok(!unlockFoldReqs[0]!.transcript.includes("NEEDLE-T2"), "unlock-head had zero hindsight of later turns");
+
+		const stateAfter = states(readSession(sessionFile!).entries).at(-1);
+		k.eq(stateAfter?.headEndEntryId, null, "headEndEntryId cleared to null");
+		k.eq(
+			stateAfter?.segments.map(s => [s.id, s.startTurn, s.endTurn]),
+			[["L1-003", 1, 1], ["L2-002", 2, 2]],
+			"L1-003 prepended before untouched L2-002",
+		);
+		k.eq(stateAfter?.segments[1]?.summary, existingSummary, "existing L2-002 summary unchanged");
+
+		// Turn 5 compiles [L1-003] before [L2-002] without raw Turn 1, and autobio_read recovers Turn 1 verbatim.
+		const r5 = await runOmp(c, "Turn 5. Please verify unlocked head via autobio_read.", { args: MINIMAL_ARGS });
+		k.eq(r5.code, 0, "turn 5 exit code");
+		const wire = r5.main[0]?.transcript ?? "";
+		const iUnlocked = wire.indexOf(`${MEMORY_MARKER}L1-003`);
+		const iExisting = wire.indexOf(`${MEMORY_MARKER}L2-002`);
+		k.ok(iUnlocked >= 0 && iExisting > iUnlocked, "turn 5 wire places L1-003 before L2-002");
+		k.ok(!wire.includes("LOCKED-HEAD-NEEDLE-777"), "turn 5 wire replaced raw locked Turn 1");
+		k.ok(r5.main[1]?.last.includes("LOCKED-HEAD-NEEDLE-777"), "autobio_read(L1-003) recovered raw Turn 1 verbatim");
+	},
+};
+
+const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge, rollover, fileMentionFold, unlockHeadScenario];
 async function runScenario(scenario: Scenario, keep: boolean): Promise<{ ok: boolean; ms: number; failures: string[] }> {
 	const T = mkdtempSync(join(tmpdir(), `omp-autobio-e2e-${scenario.id}-`));
 	const c: Ctx = {

@@ -32,6 +32,7 @@ const SUBCOMMANDS: Record<string, string> = {
 	detach: "Unbind the profile from this session",
 	profile: "Show the bound core identity profile",
 	fold: "Fold now: fold [--force] [--tail <tokens>]",
+	"unlock-head": "Fold locked opening Head turns into Middle and unlock headEndEntryId without touching existing memories",
 	roll: "Archive folded history into a lean new session while keeping memories & search: roll [--fold] [--force] [--tail <tokens>]",
 	enable: "Turn autobiographical context on for this session",
 	disable: "Turn it off for this session",
@@ -49,6 +50,7 @@ const THINKING_LEVELS: Record<string, true> = {
 	high: true,
 	xhigh: true,
 	max: true,
+	persistent: true,
 };
 
 type Level = "info" | "warning" | "error";
@@ -780,6 +782,20 @@ async function run(pi: ExtensionAPI, runtime: AutobioRuntime, raw: string, ctx: 
 			});
 			const failed = outcome.result.status !== "folded" && outcome.result.status !== "noop";
 			const text = describeFoldResult(outcome.result, outcome.deferred);
+			reportBlock(pi, ctx, "autobio-fold", text, text, failed ? "warning" : "info");
+			break;
+		}
+		case "unlock-head": {
+			if (args.positional.length > 0 || args.flags.size > 0 || args.values.size > 0) {
+				report(ctx, "usage: /autobio unlock-head (takes no arguments)", "warning");
+				break;
+			}
+			const outcome = await runtime.requestUnlockHead(ctx);
+			const failed = outcome.result.status !== "folded" && outcome.result.status !== "noop";
+			let text = describeFoldResult(outcome.result, outcome.deferred);
+			if (outcome.result.status === "folded" && runtime.config.headConversationTokens > 0) {
+				text += ` Note: headConversationTokens is still configured to ${runtime.config.headConversationTokens}; set it to 0 in config if you do not want a future /autobio reset-state to lock opening turns again.`;
+			}
 			reportBlock(pi, ctx, "autobio-fold", text, text, failed ? "warning" : "info");
 			break;
 		}

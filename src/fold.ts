@@ -67,6 +67,8 @@ export interface FoldContextDeps {
 	now?: () => number;
 	/** Provider-anchored compiled context tokens before this fold started (omitted when tokenizer-only). */
 	wireTokensBefore?: number;
+	/** Unlock and fold only the locked opening Head turns ahead of existing segments without touching them. */
+	unlockHead?: boolean;
 }
 
 /** Content- and identity-bound cache key for a single-segment density-floor refusal on one model. */
@@ -171,6 +173,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 
 	const base = deps.getSnapshot();
 	const baseState = base.state;
+	const unlockHead = deps.unlockHead === true;
 	const tailOverride = deps.tailTokens;
 	const plan = partitionBranchForFold(
 		base,
@@ -180,9 +183,16 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		baseState,
 		capturedModel,
 	);
+	if (unlockHead && (baseState.headEndEntryId === null || plan.headTurns.length === 0)) {
+		return { result: { status: "noop", reason: "no opening turns are locked in the Foundation Head" }, baseState };
+	}
+	if (unlockHead && plan.headTurns.some(turn => turn.pinned)) {
+		return { result: { status: "error", reason: "locked Head contains a pinned fold barrier and cannot be folded" }, baseState };
+	}
 	const segmentCost = (segment: FoldSegment): number => estimateMemorySegmentTokens(segment, capturedModel);
 	const baseMiddleTokens = plan.existingSegments.reduce((sum, segment) => sum + segmentCost(segment), 0);
 	let segments = plan.existingSegments;
+	let headSegments: FoldSegment[] = [];
 	let nextSeq = baseState.nextSeq;
 	const indexOfEntry = (entryId: string): number => base.entryIndexById.get(entryId) ?? -1;
 	const pinnedBeforeIndex = (beforeIdx: number): TurnUnit[] =>
@@ -292,10 +302,12 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 				const clamped = Math.min(Math.max(proportional, config.minSummaryTokens), config.maxSummaryTokens);
 				const targetTokens = Math.max(1, Math.min(clamped, Math.floor(rawTokens / 2)));
 				const visibleMax = outputReserve(targetTokens);
+				const headForPrompt = unlockHead ? [] : plan.headTurns;
+				const priorForPrompt = unlockHead ? headSegments : segments;
 				const request = buildL1FoldRequest({
 					sliceTurns,
-					headTurns: plan.headTurns,
-					priorSegments: segments,
+					headTurns: headForPrompt,
+					priorSegments: priorForPrompt,
 					priorPinnedTurns,
 					priorRetainedTurns,
 					targetTokens,
@@ -324,8 +336,10 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 					excess -= renderedTurnTokens(run[offset + count]!, maxToolResultChars, maxThinkingChars);
 				}
 			}
+			const headCountForMsg = unlockHead ? 0 : plan.headTurns.length;
+			const priorCountForMsg = (unlockHead ? headSegments : segments).length;
 			obstacle =
-				`with ${plan.headTurns.length} Head turn(s), ${segments.length} earlier segment(s) and the output reserve, the request exceeds ` +
+				`with ${headCountForMsg} Head turn(s), ${priorCountForMsg} earlier segment(s) and the output reserve, the request exceeds ` +
 				`${requestLimit} tokens (90% of the ${budgets.effectiveBudget}-token effective budget); raise budgetTokens, switch to a ` +
 				"larger-window model, or lower headConversationTokens";
 		}
@@ -347,17 +361,34 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	const maxUnshrinkableResidueTokens = Math.max(minPrePinCompressibleTokens, config.minSummaryTokens * 2);
 	const pinStartIndices = plan.pinnedTurns.map(pin => indexOfEntry(pin.startEntryId)).filter(idx => idx >= 0);
 
+	// Split a list of live turns into maximal contiguous global-turn runs (matching `partitionBranchForFold`
+	// at archive-gap boundaries left by `/autobio reset-state --drop-archived` so one segment never spans missing turns).
+	const splitContiguousTurnRuns = (turns: readonly TurnUnit[]): TurnUnit[][] => {
+		const runs: TurnUnit[][] = [];
+		let active: TurnUnit[] = [];
+		for (const turn of turns) {
+			if (active.length > 0 && turn.turn !== active[active.length - 1]!.turn + 1) {
+				runs.push(active);
+				active = [];
+			}
+			active.push(turn);
+		}
+		if (active.length > 0) runs.push(active);
+		return runs;
+	};
 	// Stage 1: fold each contiguous unfolded run separated by pinned barriers, strictly left-to-right.
-	// Pre-pin runs never see pins or turns after them (zero hindsight).
-	for (let runIdx = 0; runIdx < plan.unfoldedMiddleRuns.length && !failure; runIdx++) {
-		const run = plan.unfoldedMiddleRuns[runIdx]!;
+	// Pre-pin runs never see pins or turns after them (zero hindsight). In `unlockHead` mode, fold ONLY
+	// the locked opening Head turns with zero hindsight of later segments and prepend them atomically.
+	const runsToFold = unlockHead ? splitContiguousTurnRuns(plan.headTurns) : plan.unfoldedMiddleRuns;
+	for (let runIdx = 0; runIdx < runsToFold.length && !failure; runIdx++) {
+		const run = runsToFold[runIdx]!;
 		const runEndIdx = indexOfEntry(run.at(-1)!.endEntryId);
-		const followedByPin = pinStartIndices.some(p => p > runEndIdx);
+		const followedByPin = !unlockHead && pinStartIndices.some(p => p > runEndIdx);
 		const runStartIdx = indexOfEntry(run[0]!.startEntryId);
-		const priorPinnedTurns = pinnedBeforeIndex(runStartIdx);
-		const priorRetainedTurns = [...plan.retainedVerbatimTurns, ...skippedPrePinTurns].filter(
-			turn => indexOfEntry(turn.endEntryId) < runStartIdx,
-		);
+		const priorPinnedTurns = unlockHead ? [] : pinnedBeforeIndex(runStartIdx);
+		const priorRetainedTurns = unlockHead
+			? []
+			: [...plan.retainedVerbatimTurns, ...skippedPrePinTurns].filter(turn => indexOfEntry(turn.endEntryId) < runStartIdx);
 		for (let offset = 0; offset < run.length; ) {
 			if (followedByPin) {
 				let remainingTokens = 0;
@@ -411,7 +442,8 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 				};
 				break;
 			}
-			segments = [...segments, segment];
+			if (unlockHead) headSegments = [...headSegments, segment];
+			else segments = [...segments, segment];
 			nextSeq++;
 			l1Passes++;
 			foldedRawTokens += fit.rawTokens;
@@ -419,8 +451,15 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			offset += fit.sliceTurns.length;
 		}
 	}
-	// Stage 2: stepwise halving within contiguous segment runs separated by pinned barriers or retained verbatim turns.
-	// Never merges across a pinned or verbatim turn; when the oldest run hits its density floor, moves to the next run.
+	if (unlockHead) {
+		// Head unlocking is strictly atomic: partial unlocking would either violate headEndEntryId
+		// ordering or strand unfoldable Head turns in retainedVerbatimTurns ahead of existing segments.
+		if (failure) return { result: failure, baseState };
+		segments = [...headSegments, ...plan.existingSegments];
+	}
+	// Stage 2: stepwise halving within contiguous segment runs separated by pinned barriers, retained verbatim turns,
+	// or live-into-archived transitions (e.g. a live unlocked Head segment preceding archived or hybrid segments from a
+	// prior rollover, since FoldSegment carries `archivedStartEntryId` only for an archived prefix, not an archived interior).
 	const partitionSegmentRuns = (segs: readonly FoldSegment[]): Array<{ offset: number; segs: FoldSegment[] }> => {
 		if (segs.length === 0) return [];
 		const turnIndices = base.turns.map(turn => indexOfEntry(turn.startEntryId)).filter(idx => idx >= 0);
@@ -433,7 +472,8 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			const currStart = segmentBranchStart(curr, base.entryIndexById);
 			const crossesTurn = turnIndices.some(t => t > prevEnd && t < currStart);
 			const crossesTurnGap = curr.startTurn !== prev.endTurn + 1;
-			if (crossesTurn || crossesTurnGap) {
+			const crossesIntoArchived = !prev.archived && (curr.archived === true || curr.archivedStartEntryId !== undefined);
+			if (crossesTurn || crossesTurnGap || crossesIntoArchived) {
 				runs.push({ offset: start, segs: segs.slice(start, i) });
 				start = i;
 			}
@@ -468,7 +508,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 		}
 		return Math.max(config.minSummaryTokens, Math.floor(selectedTokens * 0.5)) < selectedTokens;
 	};
-	while (!failure && halvingAttempts < config.maxHalvingSteps) {
+	while (!unlockHead && !failure && halvingAttempts < config.maxHalvingSteps) {
 		const middleTokens = segments.reduce((sum, segment) => sum + segmentCost(segment), 0);
 		if (middleTokens <= stage2MiddleBudget) break;
 		const runs = partitionSegmentRuns(segments);
@@ -656,7 +696,7 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 			: undefined;
 	const state: AutobioStateV1 = {
 		...liveState,
-		headEndEntryId: plan.headEndEntryId,
+		headEndEntryId: unlockHead ? null : plan.headEndEntryId,
 		segments,
 		nextSeq,
 		commitLeafEntryId: leafEntryId,
@@ -677,9 +717,21 @@ async function executeFold(deps: FoldContextDeps): Promise<FoldOutcome> {
 	for (const key of committedDenseKeys) denseSingleSegments?.add(key);
 	const retainedSegmentKeys = new Set(segments.map(segment => denseSingleSegmentKey(segment, modelKey)));
 	const newlyDenseProvisional = [...provisionalDenseKeys].filter(key => retainedSegmentKeys.has(key));
-	let reason = `folded ${foldedTurns} turn(s) into ${l1Passes} L1 segment(s)`;
-	if (halvingSteps > 0) reason += `, ${halvingSteps} halving merge(s)`;
-	if (failure) reason += `; stopped at an unfoldable unit: ${failure.reason}`;
+	let reason: string;
+	if (unlockHead) {
+		const existingCount = plan.existingSegments.length;
+		const preserved = existingCount > 0 ? ` (${existingCount} existing segment(s) untouched)` : "";
+		const newMiddleTokens = segments.reduce((sum, segment) => sum + segmentCost(segment), 0);
+		const overBudget =
+			newMiddleTokens > budgets.middleBudgetTokens
+				? `; Middle is now ~${newMiddleTokens} of ${budgets.middleBudgetTokens} budget (run /autobio fold --force to condense)`
+				: "";
+		reason = `unlocked and folded ${foldedTurns} Head turn(s) into ${l1Passes} L1 segment(s)${preserved}${overBudget}`;
+	} else {
+		reason = `folded ${foldedTurns} turn(s) into ${l1Passes} L1 segment(s)`;
+		if (halvingSteps > 0) reason += `, ${halvingSteps} halving merge(s)`;
+		if (failure) reason += `; stopped at an unfoldable unit: ${failure.reason}`;
+	}
 	return {
 		result: {
 			status: "folded",

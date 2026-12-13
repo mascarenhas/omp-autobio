@@ -1354,4 +1354,332 @@ describe("rollover & archiveChain", () => {
 			]),
 		).toEqual(["openai/gpt-b", "anthropic/claude-a"]);
 	});
+
+	test("unlockHead after rollover keeps S1 archived memories intact and subsequent rollover archives Turn 1 in S2 with full retrieval", async () => {
+		const dir = makeTmpDir();
+		const s1File = join(dir, "2026-12-06T00-00-00-000Z_s1-unlock.jsonl");
+		const s1Branch = linkLinear([
+			...makeTurnEntries(1, `Locked head turn 1 NEEDLE-LOCKED-H1. ${"detail ".repeat(40)}`, `Reply 1. ${"note ".repeat(30)}`),
+			...makeTurnEntries(2, `Middle turn 2 NEEDLE-MID-T2. ${"detail ".repeat(40)}`, `Reply 2. ${"note ".repeat(30)}`),
+			...makeTurnEntries(3, `Middle turn 3 NEEDLE-MID-T3. ${"detail ".repeat(40)}`, `Reply 3. ${"note ".repeat(30)}`),
+			...makeTurnEntries(4, "Tail turn 4 NEEDLE-TAIL-T4.", "Reply 4."),
+			{
+				type: "custom",
+				id: "st1",
+				parentId: null,
+				timestamp: "2026-12-06T00:10:00.000Z",
+				customType: STATE_ENTRY_TYPE,
+				data: {
+					...createEmptyAutobioState(),
+					headEndEntryId: "a1",
+					segments: [
+						{
+							id: "L1-001",
+							level: 1,
+							startEntryId: "u2",
+							endEntryId: "a3",
+							startTurn: 2,
+							endTurn: 3,
+							startTimestamp: 2,
+							endTimestamp: 3,
+							rawTokens: 900,
+							summaryTokens: 60,
+							toolsUsed: [],
+							authoredByModel: "test/m1",
+							summary: "Existing archived memory of turns 2 and 3.",
+							createdAt: 100,
+						},
+					],
+					nextSeq: 2,
+					commitLeafEntryId: "a3",
+					prefixGeneration: 1,
+				},
+			},
+		]);
+		writeSessionJsonl(s1File, "s1-unlock", dir, s1Branch);
+
+		// Roll S1 -> S2: Turn 1 stays locked verbatim in S2, L1-001 becomes archived in S1.
+		const roll1 = buildRolledOverSession({
+			sessionId: "s1-unlock",
+			sessionFile: s1File,
+			cwd: dir,
+			branch: s1Branch,
+			snapshot: buildActiveBranchSnapshot(s1Branch, MODEL),
+		});
+		writeRolledOverSessionFile(roll1);
+		const s2Entries = roll1.entries as unknown as BranchEntryLike[];
+		const snap2Pre = buildActiveBranchSnapshot(s2Entries, MODEL);
+		expect(snap2Pre.state.headEndEntryId).toBe("a1");
+		expect(snap2Pre.state.segments.map(s => [s.id, Boolean(s.archived), s.startTurn, s.endTurn])).toEqual([
+			["L1-001", true, 2, 3],
+		]);
+
+		// Unlock Head on S2: folds ONLY Turn 1 into live L1-002 ahead of archived L1-001.
+		const unlockRes = await new SingleFlightFoldController().runImmediate({
+			sessionId: roll1.newSessionId,
+			sessionGeneration: 1,
+			getSessionGeneration: () => 1,
+			getSnapshot: () => snap2Pre,
+			getModel: () => MODEL,
+			getApiKeyResolver: () => "test-key",
+			isSecretsEnabled: () => false,
+			config: { ...DEFAULT_PROFILE_CONFIG, minSummaryTokens: 20 },
+			budgets: {
+				windowTokens: 200_000,
+				effectiveBudget: 20_000,
+				fixedOverheadTokens: 1_000,
+				headConvTargetTokens: 0,
+				middleBudgetTokens: 8_000,
+				tailTargetTokens: 1_000,
+				targetTokens: 9_000,
+				softThresholdTokens: 10_000,
+				autoThresholdTokens: 15_000,
+				hardThresholdTokens: 17_000,
+			},
+			completeFn: async () => fakeAssistant("Unlocked memory of turn 1 (H1)."),
+			unlockHead: true,
+		});
+		expect(unlockRes.status).toBe("folded");
+		const s2Unlocked = linkLinear([
+			...(roll1.entries as unknown as Array<Record<string, unknown> & BranchEntryLike>),
+			{
+				type: "custom",
+				id: "st-unlock",
+				parentId: null,
+				timestamp: "2026-12-06T00:20:00.000Z",
+				customType: STATE_ENTRY_TYPE,
+				data: unlockRes.state!,
+			},
+		]);
+		writeSessionJsonl(roll1.newSessionFile, roll1.newSessionId, dir, s2Unlocked, s1File);
+		const snap2Unlocked = buildActiveBranchSnapshot(s2Unlocked, MODEL);
+		expect(snap2Unlocked.state.headEndEntryId).toBeNull();
+		expect(snap2Unlocked.state.segments.map(s => [s.id, Boolean(s.archived), s.startTurn, s.endTurn])).toEqual([
+			["L1-002", false, 1, 1],
+			["L1-001", true, 2, 3],
+		]);
+
+		// Roll S2 -> S3: archives Turn 1 in S2 and merges the anchor cleanly with S1 (turns 1..3).
+		const roll2 = buildRolledOverSession({
+			sessionId: roll1.newSessionId,
+			sessionFile: roll1.newSessionFile,
+			cwd: dir,
+			branch: s2Unlocked,
+			snapshot: snap2Unlocked,
+		});
+		writeRolledOverSessionFile(roll2);
+		const snap3 = buildActiveBranchSnapshot(roll2.entries as unknown as BranchEntryLike[], MODEL);
+		expect(snap3.state.headEndEntryId).toBeNull();
+		expect(snap3.state.segments.map(s => [s.id, Boolean(s.archived), s.startTurn, s.endTurn])).toEqual([
+			["L1-002", true, 1, 1],
+			["L1-001", true, 2, 3],
+		]);
+		expect(snap3.turns.map(t => t.turn)).toEqual([4]);
+
+		// Retrieval on S3 seamlessly spans S2 (turn 1), S1 (turns 2-3), and live S3 (turn 4) in order.
+		const cache = new ArchiveCache();
+		const unified = await buildRetrievalSnapshot(snap3, cache, {}, { liveSessionFile: roll2.newSessionFile, sessionsRoot: dir });
+		expect(unified.missingArchives).toEqual([]);
+		expect(unified.snapshot.turns.map(t => t.turn)).toEqual([1, 2, 3, 4]);
+		const hit1 = searchBranchRecords(unified.snapshot, { query: "NEEDLE-LOCKED-H1" });
+		const hit2 = searchBranchRecords(unified.snapshot, { query: "NEEDLE-MID-T2" });
+		expect(hit1.hits[0]?.turn).toBe(1);
+		expect(hit1.hits[0]?.segmentId).toBe("L1-002");
+		expect(hit2.hits[0]?.turn).toBe(2);
+		expect(hit2.hits[0]?.segmentId).toBe("L1-001");
+	});
+
+	test("unlockHead ahead of a hybrid archived+live segment prevents Stage 2 from merging across the archive boundary and keeps autobio_read intact", async () => {
+		const dir = makeTmpDir();
+		const s1File = join(dir, "2026-12-06T00-00-00-000Z_s1-hybrid-head.jsonl");
+		const s1Branch = linkLinear([
+			...makeTurnEntries(1, `Locked head turn 1 NEEDLE-HYB-H1. ${"detail ".repeat(40)}`, `Reply 1. ${"note ".repeat(30)}`),
+			...makeTurnEntries(2, `Archived turn 2 NEEDLE-HYB-ARCH-T2. ${"detail ".repeat(40)}`, `Reply 2. ${"note ".repeat(30)}`),
+			...makeTurnEntries(3, `Archived turn 3 NEEDLE-HYB-ARCH-T3. ${"detail ".repeat(40)}`, `Reply 3. ${"note ".repeat(30)}`),
+			...makeTurnEntries(4, `Live turn 4 NEEDLE-HYB-LIVE-T4. ${"detail ".repeat(40)}`, `Reply 4. ${"note ".repeat(30)}`),
+			{
+				type: "custom",
+				id: "st1",
+				parentId: null,
+				timestamp: "2026-12-06T00:10:00.000Z",
+				customType: STATE_ENTRY_TYPE,
+				data: {
+					...createEmptyAutobioState(),
+					headEndEntryId: "a1",
+					segments: [
+						{
+							id: "L1-001",
+							level: 1,
+							startEntryId: "u2",
+							endEntryId: "a3",
+							startTurn: 2,
+							endTurn: 3,
+							startTimestamp: 2,
+							endTimestamp: 3,
+							rawTokens: 900,
+							summaryTokens: 120,
+							toolsUsed: [],
+							authoredByModel: "test/m1",
+							summary: `Archived memory of turns 2 and 3. ${"archived ".repeat(45)}`,
+							createdAt: 100,
+						},
+					],
+					nextSeq: 2,
+					commitLeafEntryId: "a3",
+					prefixGeneration: 1,
+				},
+			},
+		]);
+		writeSessionJsonl(s1File, "s1-hybrid-head", dir, s1Branch);
+
+		// Roll S1 -> S2: Turn 1 stays locked in Head, L1-001 becomes archived, Turn 4 stays live.
+		const roll1 = buildRolledOverSession({
+			sessionId: "s1-hybrid-head",
+			sessionFile: s1File,
+			cwd: dir,
+			branch: s1Branch,
+			snapshot: buildActiveBranchSnapshot(s1Branch, MODEL),
+		});
+		writeRolledOverSessionFile(roll1);
+
+		// Append live turns 5–6 in S2 and run a fold that creates a hybrid segment L2-003 (archivedStartEntryId="u2", startEntryId="u4", endEntryId="a5").
+		const s2WithLive = linkLinear([
+			...(roll1.entries as unknown as Array<Record<string, unknown> & BranchEntryLike>),
+			...makeTurnEntries(5, `Live turn 5 NEEDLE-HYB-LIVE-T5. ${"detail ".repeat(40)}`, `Reply 5. ${"note ".repeat(30)}`),
+			...makeTurnEntries(6, "Tail turn 6.", "Reply 6."),
+		]);
+		const snap2Pre = buildActiveBranchSnapshot(s2WithLive, MODEL);
+		const hybridFold = await new SingleFlightFoldController().runImmediate({
+			sessionId: roll1.newSessionId,
+			sessionGeneration: 1,
+			getSessionGeneration: () => 1,
+			getSnapshot: () => snap2Pre,
+			getModel: () => MODEL,
+			getApiKeyResolver: () => "test-key",
+			isSecretsEnabled: () => false,
+			config: { ...DEFAULT_PROFILE_CONFIG, minSummaryTokens: 20, maxHalvingSteps: 2 },
+			budgets: {
+				windowTokens: 200_000,
+				effectiveBudget: 20_000,
+				fixedOverheadTokens: 1_000,
+				headConvTargetTokens: 0,
+				middleBudgetTokens: 80,
+				tailTargetTokens: 100,
+				targetTokens: 140,
+				softThresholdTokens: 100,
+				autoThresholdTokens: 150,
+				hardThresholdTokens: 180,
+			},
+			completeFn: async () => fakeAssistant(`Hybrid summary of turns 2-5. ${"hybrid ".repeat(40)}`),
+		});
+		expect(hybridFold.status).toBe("folded");
+		const s2Hybrid = linkLinear([
+			...s2WithLive,
+			{ type: "custom", id: "st-hyb", parentId: null, timestamp: "2026-12-06T00:20:00.000Z", customType: STATE_ENTRY_TYPE, data: hybridFold.state! },
+		]);
+		const snap2Hybrid = buildActiveBranchSnapshot(s2Hybrid, MODEL);
+		expect(snap2Hybrid.state.headEndEntryId).toBe("a1");
+		const hybridSeg = snap2Hybrid.state.segments[0]!;
+		expect(hybridSeg.archived).toBeUndefined();
+		expect(hybridSeg.archivedStartEntryId).toBe("u2");
+		expect(hybridSeg.startEntryId).toBe("u4");
+
+		// Unlock Head ahead of the hybrid segment -> prepends live L1-004 (turn 1) before hybrid L2-003 (turns 2-5).
+		const unlockRes = await new SingleFlightFoldController().runImmediate({
+			sessionId: roll1.newSessionId,
+			sessionGeneration: 1,
+			getSessionGeneration: () => 1,
+			getSnapshot: () => snap2Hybrid,
+			getModel: () => MODEL,
+			getApiKeyResolver: () => "test-key",
+			isSecretsEnabled: () => false,
+			config: { ...DEFAULT_PROFILE_CONFIG, minSummaryTokens: 20 },
+			budgets: {
+				windowTokens: 200_000,
+				effectiveBudget: 20_000,
+				fixedOverheadTokens: 1_000,
+				headConvTargetTokens: 0,
+				middleBudgetTokens: 8_000,
+				tailTargetTokens: 100,
+				targetTokens: 9_000,
+				softThresholdTokens: 10_000,
+				autoThresholdTokens: 15_000,
+				hardThresholdTokens: 17_000,
+			},
+			completeFn: async () => fakeAssistant(`Unlocked live head turn 1. ${"head ".repeat(35)}`),
+			unlockHead: true,
+		});
+		expect(unlockRes.status).toBe("folded");
+		const s2Unlocked = linkLinear([
+			...s2Hybrid,
+			{ type: "custom", id: "st-hyb-unlock", parentId: null, timestamp: "2026-12-06T00:25:00.000Z", customType: STATE_ENTRY_TYPE, data: unlockRes.state! },
+		]);
+		writeSessionJsonl(roll1.newSessionFile, roll1.newSessionId, dir, s2Unlocked, s1File);
+		const snap2Unlocked = buildActiveBranchSnapshot(s2Unlocked, MODEL);
+		expect(snap2Unlocked.state.segments.map(s => [s.id, s.startTurn, s.endTurn, s.archivedStartEntryId ?? null])).toEqual([
+			[unlockRes.addedSegments![0]!.id, 1, 1, null],
+			[hybridSeg.id, 2, 5, "u2"],
+		]);
+
+		// Now run a subsequent Stage 2 halving fold with tight Middle budget:
+		// Stage 2 MUST NOT merge live head segment (turn 1) with hybrid segment (turns 2-5, archivedStartEntryId="u2").
+		const halveAfterUnlock = await new SingleFlightFoldController().runImmediate({
+			sessionId: roll1.newSessionId,
+			sessionGeneration: 1,
+			getSessionGeneration: () => 1,
+			getSnapshot: () => snap2Unlocked,
+			getModel: () => MODEL,
+			getApiKeyResolver: () => "test-key",
+			isSecretsEnabled: () => false,
+			config: { ...DEFAULT_PROFILE_CONFIG, minSummaryTokens: 20, maxHalvingSteps: 3 },
+			budgets: {
+				windowTokens: 200_000,
+				effectiveBudget: 20_000,
+				fixedOverheadTokens: 1_000,
+				headConvTargetTokens: 0,
+				middleBudgetTokens: 50,
+				tailTargetTokens: 100,
+				targetTokens: 140,
+				softThresholdTokens: 100,
+				autoThresholdTokens: 150,
+				hardThresholdTokens: 180,
+			},
+			completeFn: async (_m, ctx) => {
+				const body = String(ctx.messages[0]?.content ?? "");
+				// Verify no halving call ever combines both live head turn 1 and hybrid turns 2-5.
+				expect(body.includes("Unlocked live head turn 1") && body.includes("Hybrid summary of turns 2-5")).toBe(false);
+				return fakeAssistant("Condensed single run.");
+			},
+		});
+		expect(halveAfterUnlock.status).toBe("folded");
+		const s2Halved = linkLinear([
+			...s2Unlocked,
+			{ type: "custom", id: "st-hyb-halved", parentId: null, timestamp: "2026-12-06T00:30:00.000Z", customType: STATE_ENTRY_TYPE, data: halveAfterUnlock.state! },
+		]);
+		writeSessionJsonl(roll1.newSessionFile, roll1.newSessionId, dir, s2Halved, s1File);
+		const snap2Halved = buildActiveBranchSnapshot(s2Halved, MODEL);
+		// Live turn 1 segment and hybrid turns 2-5 segment remain distinct; hybrid keeps archivedStartEntryId="u2".
+		expect(snap2Halved.state.segments).toHaveLength(2);
+		expect(snap2Halved.state.segments[0]!.startTurn).toBe(1);
+		expect(snap2Halved.state.segments[0]!.endTurn).toBe(1);
+		const survivingHybrid = snap2Halved.state.segments[1]!;
+		expect(survivingHybrid.startTurn).toBe(2);
+		expect(survivingHybrid.endTurn).toBe(5);
+		expect(survivingHybrid.archivedStartEntryId).toBe("u2");
+
+		// Verbatim retrieval by segmentId on the surviving hybrid segment still loads archived S1 turns 2-3!
+		const cache = new ArchiveCache();
+		const retrieval = await buildRetrievalSnapshot(
+			snap2Halved,
+			cache,
+			{ segmentId: survivingHybrid.id },
+			{ liveSessionFile: roll1.newSessionFile, sessionsRoot: dir },
+		);
+		expect(retrieval.missingArchives).toEqual([]);
+		const page = readBranchPage(retrieval.snapshot, { segmentId: survivingHybrid.id, maxChars: 20_000 });
+		expect(page.text).toContain("NEEDLE-HYB-ARCH-T2");
+		expect(page.text).toContain("NEEDLE-HYB-ARCH-T3");
+		expect(page.text).toContain("NEEDLE-HYB-LIVE-T4");
+		expect(page.text).toContain("NEEDLE-HYB-LIVE-T5");
+	});
 });

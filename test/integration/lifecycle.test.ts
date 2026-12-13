@@ -478,6 +478,7 @@ class FakeHost {
 				return host.model;
 			},
 			models: {
+				current: () => host.model,
 				resolve: (spec: string) =>
 					spec === "@smol" ? host.smol : [PERSONA, OTHER, SIGNED, CURSOR].find(m => `${m.provider}/${m.id}` === spec),
 			},
@@ -530,7 +531,9 @@ class FakeHost {
 	}
 
 	command(args: string): Promise<void> {
-		return this.#command!(args, this.ctx());
+		// Mirror omp 19.6.0's `ExtensionRunner.createCommandContext()` which spreads `createContext()`,
+		// turning `ctx.model` into a snapshot at command entry while `ctx.models.current()` stays live.
+		return this.#command!(args, { ...this.ctx() });
 	}
 
 	async callTool(name: string, params: Record<string, unknown>): Promise<{ text: string; isError?: boolean; details?: unknown }> {
@@ -4389,5 +4392,311 @@ describe("v0.3.1: Anthropic reader policy across retrieval tools and refusal err
 		await h.command("status");
 		const okStatus = h.sentMessages.at(-1)?.content ?? "";
 		expect(okStatus).not.toContain("Fail-open:");
+	});
+});
+
+describe("v0.3.5: /autobio unlock-head lifecycle", () => {
+	test("/autobio unlock-head folds only the locked Head, preserves existing segments, updates status/widget, and keeps raw lookup intact", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 20_000,
+			autoThresholdRatio: 0.9,
+			headConversationTokens: 600,
+			tailTokens: 300,
+			minSummaryTokens: 40,
+			maxSummaryTokens: 200,
+		});
+		const h = await host(ws, { model: PERSONA, kind: "main", hasUI: true });
+
+		// Turn 1 gets locked in Head (~450 tok <= 600); Turns 2–3 fold into L1-001 while Turn 4 stays in Tail.
+		await h.prompt(`TURN1-LOCKED-NEEDLE ${"opening detail ".repeat(140)}`, [{ text: "reply 1" }]);
+		await h.prompt(`TURN2-MID-NEEDLE ${turnText(2)}`, [{ text: "reply 2" }]);
+		await h.prompt(`TURN3-MID-NEEDLE ${turnText(3)}`, [{ text: "reply 3" }]);
+		await h.prompt("turn 4 tail", [{ text: "reply 4" }]);
+
+		const initialFold = await h.callTool("autobio_fold", { force: true, tailTokens: 0 });
+		expect(initialFold.isError).toBeFalsy();
+		const stateBefore = h.runtime.snapshot(h.ctx()).state;
+		expect(stateBefore.headEndEntryId).not.toBeNull();
+		expect(stateBefore.segments.map(s => [s.id, s.startTurn, s.endTurn])).toEqual([["L1-001", 2, 3]]);
+		const existingSeg = structuredClone(stateBefore.segments[0]!);
+
+		// Reject unexpected arguments cleanly.
+		await h.command("unlock-head --force");
+		expect(h.notices.at(-1)?.message).toContain("usage: /autobio unlock-head");
+		expect(h.runtime.snapshot(h.ctx()).state.headEndEntryId).toBe(stateBefore.headEndEntryId);
+
+		// Unlock Head while headConversationTokens > 0 still configured -> folds Turn 1, preserves L1-001, and notes config.
+		await h.command("unlock-head");
+		const card = h.sentMessages.at(-1)?.content ?? "";
+		expect(card).toContain("Folded into L1-002 (turns 1–1)");
+		expect(card).toContain("1 existing segment(s) untouched");
+		expect(card).toContain("headConversationTokens is still configured to 600");
+
+		const stateAfter = h.runtime.snapshot(h.ctx()).state;
+		expect(stateAfter.headEndEntryId).toBeNull();
+		expect(stateAfter.segments).toHaveLength(2);
+		expect(stateAfter.segments[0]!.id).toBe("L1-002");
+		expect(stateAfter.segments[0]!.startTurn).toBe(1);
+		expect(stateAfter.segments[0]!.endTurn).toBe(1);
+		expect(stateAfter.segments[1]).toEqual(existingSeg);
+
+		// Second unlock-head is a clean noop.
+		await h.command("unlock-head");
+		expect(h.sentMessages.at(-1)?.content).toContain("Fold noop: no opening turns are locked");
+
+		// /autobio status shows no locked turns and widget shows 2 segs.
+		await h.command("status");
+		expect(h.sentMessages.at(-1)?.content).not.toContain("locked turn(s)");
+		expect(h.widgets.get("omp-autobio")?.[0]).toContain("2 segs");
+
+		// Next prompt emits [L1-002] BEFORE [L1-001] and replaces raw TURN1-LOCKED-NEEDLE.
+		await h.prompt("turn 5 after unlock", [{ text: "reply 5" }]);
+		const wire = JSON.stringify(h.wire.at(-1)?.messages ?? []);
+		const iUnlocked = wire.indexOf("[Autobiographical Memory L1-002");
+		const iExisting = wire.indexOf("[Autobiographical Memory L1-001");
+		expect(iUnlocked).toBeGreaterThan(-1);
+		expect(iExisting).toBeGreaterThan(iUnlocked);
+		expect(wire).not.toContain("TURN1-LOCKED-NEEDLE");
+
+		// Raw history lookup still finds Turn 1 verbatim under L1-002.
+		const searched = await h.callTool("autobio_search", { query: "TURN1-LOCKED-NEEDLE" });
+		expect(searched.text).toContain("L1-002");
+		const read = await h.callTool("autobio_read", { segmentId: "L1-002" });
+		expect(read.text).toContain("TURN1-LOCKED-NEEDLE");
+	});
+
+	test("/autobio unlock-head publishes an idle staged fold first and ignores a stale staged fold without falsely blocking", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 20_000,
+			autoThresholdRatio: 0.9,
+			headConversationTokens: 600,
+			tailTokens: 300,
+			minSummaryTokens: 40,
+			maxSummaryTokens: 200,
+		});
+		const h = await host(ws, { model: PERSONA, kind: "main", hasUI: true });
+
+		await h.prompt(`HEAD-STAGED-NEEDLE ${"opening detail ".repeat(140)}`, [{ text: "reply 1" }]);
+		await h.prompt(turnText(2), [{ text: "reply 2" }]);
+		await h.prompt(turnText(3), [{ text: "reply 3" }]);
+		await h.prompt("tail 4", [{ text: "reply 4" }]);
+		await h.callTool("autobio_fold", { force: true, tailTokens: 0 });
+		expect(h.runtime.snapshot(h.ctx()).state.headEndEntryId).not.toBeNull();
+
+		// Stage a new fold mid-turn (idle = false), then return to idle and run unlock-head:
+		// the staged fold for Turn 4–5 must publish first rather than being dropped or blocking unlock-head.
+		await h.prompt(turnText(5), [{ text: "reply 5" }]);
+		await h.prompt("tail 6", [{ text: "reply 6" }]);
+		h.idle = false;
+		const staged = await h.callTool("autobio_fold", { force: true, tailTokens: 0 });
+		expect(staged.isError).toBeFalsy();
+		expect(h.runtime.fold.hasStaged).toBe(true);
+		h.idle = true;
+
+		await h.command("unlock-head");
+		const state = h.runtime.snapshot(h.ctx()).state;
+		expect(state.headEndEntryId).toBeNull();
+		// Published L1-002 (turns 4-5) + newly prepended L1-003 (turn 1) + original L1-001 (turns 2-3).
+		expect(state.segments.map(s => [s.id, s.startTurn, s.endTurn])).toEqual([
+			["L1-003", 1, 1],
+			["L1-001", 2, 3],
+			["L1-002", 4, 5],
+		]);
+
+		// Genuinely stale staged immediate fold while idle: mutate state revision after staging so
+		// `takeStagedIfValid` discards it, then verify `/autobio unlock-head` succeeds instead of falsely blocking.
+		const wsStale = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 20_000,
+			autoThresholdRatio: 0.9,
+			headConversationTokens: 600,
+			tailTokens: 300,
+			minSummaryTokens: 40,
+			maxSummaryTokens: 200,
+		});
+		const hs = await host(wsStale, { model: PERSONA, kind: "main", hasUI: true });
+		await hs.prompt(`HEAD-STALE-NEEDLE ${"opening detail ".repeat(140)}`, [{ text: "reply 1" }]);
+		await hs.prompt(turnText(2), [{ text: "reply 2" }]);
+		await hs.prompt(turnText(3), [{ text: "reply 3" }]);
+		await hs.prompt("tail 4", [{ text: "reply 4" }]);
+		await hs.callTool("autobio_fold", { force: true, tailTokens: 0 });
+		await hs.prompt(turnText(5), [{ text: "reply 5" }]);
+		await hs.prompt("tail 6", [{ text: "reply 6" }]);
+		hs.idle = false;
+		await hs.callTool("autobio_fold", { force: true, tailTokens: 0 });
+		expect(hs.runtime.fold.hasStaged).toBe(true);
+		expect(hs.runtime.fold.stagedKind).toBe("immediate");
+		// Advance live state revision underneath so the staged immediate fold is genuinely stale.
+		const liveSt = hs.runtime.snapshot(hs.ctx()).state;
+		hs.runtime.appendState({ ...liveSt, nextSeq: liveSt.nextSeq + 1, prefixGeneration: liveSt.prefixGeneration + 1 });
+		hs.idle = true;
+
+		await hs.command("unlock-head");
+		const afterStale = hs.runtime.snapshot(hs.ctx()).state;
+		expect(afterStale.headEndEntryId).toBeNull();
+		expect(afterStale.segments.map(s => [s.startTurn, s.endTurn])).toEqual([
+			[1, 1],
+			[2, 3],
+		]);
+		expect(hs.sentMessages.at(-1)?.content).toContain("Folded into");
+	});
+
+	test("/autobio unlock-head uses live model CAS across mid-command model switch under createCommandContext snapshot", async () => {
+		const ws = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 20_000,
+			autoThresholdRatio: 0.9,
+			headConversationTokens: 600,
+			tailTokens: 300,
+			minSummaryTokens: 40,
+			maxSummaryTokens: 200,
+		});
+		const h = await host(ws, { model: PERSONA, kind: "main", hasUI: true });
+		await h.prompt(`MODEL-SWITCH-HEAD ${"opening detail ".repeat(140)}`, [{ text: "reply 1" }]);
+		await h.prompt(turnText(2), [{ text: "reply 2" }]);
+		await h.prompt(turnText(3), [{ text: "reply 3" }]);
+		await h.prompt("tail 4", [{ text: "reply 4" }]);
+		await h.callTool("autobio_fold", { force: true, tailTokens: 0 });
+		const lockedBefore = h.runtime.snapshot(h.ctx()).state.headEndEntryId;
+		expect(lockedBefore).not.toBeNull();
+
+		// Switch h.model mid-unlock while FakeHost.command() holds a snapshotted ctx.model (like omp 19.6.0).
+		h.completeOverride = async requestModel => {
+			h.model = OTHER;
+			return {
+				role: "assistant",
+				content: [{ type: "text", text: "Summary authored by old model." }],
+				api: requestModel.api,
+				provider: requestModel.provider,
+				model: requestModel.id,
+				usage: { input: 50, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 70, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "stop",
+				timestamp: Date.now(),
+			} as unknown as AssistantMessage;
+		};
+		await h.command("unlock-head");
+		expect(h.sentMessages.at(-1)?.content).toContain("Fold stale: active model changed while folding");
+		expect(h.runtime.snapshot(h.ctx()).state.headEndEntryId).toBe(lockedBefore);
+	});
+
+	test("/autobio unlock-head does not cancel background fold when no Head is locked, and superseded background callbacks cannot erase unlock errors", async () => {
+		// 1. No locked Head + mid-turn background fold in flight -> unlock-head returns noop without cancelling background fold.
+		const wsNoHead = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 20_000,
+			autoThresholdRatio: 0.9,
+			headConversationTokens: 0,
+			tailTokens: 300,
+			minSummaryTokens: 40,
+			maxSummaryTokens: 200,
+		});
+		const hNoHead = await host(wsNoHead, { model: PERSONA, kind: "main", hasUI: true });
+		await hNoHead.prompt(turnText(1), [{ text: "reply 1" }]);
+		await hNoHead.prompt(turnText(2), [{ text: "reply 2" }]);
+		await hNoHead.prompt("tail 3", [{ text: "reply 3" }]);
+		const bgGate1 = Promise.withResolvers<void>();
+		let bgAborted1 = false;
+		const started1 = hNoHead.runtime.fold.startBackground(
+			{
+				sessionId: hNoHead.sm.getSessionId(),
+				sessionGeneration: 1,
+				getSessionGeneration: () => 1,
+				getModel: () => hNoHead.model,
+				getSnapshot: () => hNoHead.runtime.snapshot(hNoHead.ctx()),
+				config: hNoHead.runtime.config,
+				budgets: hNoHead.runtime.measure(hNoHead.ctx())!.budgets,
+				isSecretsEnabled: () => false,
+				getApiKeyResolver: () => "test-key",
+				completeFn: async (requestModel, _ctx, opts) => {
+					opts?.signal?.addEventListener("abort", () => {
+						bgAborted1 = true;
+						bgGate1.resolve();
+					});
+					await bgGate1.promise;
+					return {
+						role: "assistant",
+						content: [{ type: "text", text: "Background fold survived." }],
+						api: requestModel.api,
+						provider: requestModel.provider,
+						model: requestModel.id,
+						usage: { input: 50, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 70, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+						stopReason: "stop",
+						timestamp: Date.now(),
+					} as unknown as AssistantMessage;
+				},
+			},
+		);
+		expect(started1).toBe(true);
+		hNoHead.idle = false;
+		await hNoHead.command("unlock-head");
+		expect(hNoHead.sentMessages.at(-1)?.content).toContain("Fold noop: no opening turns are locked");
+		expect(bgAborted1).toBe(false);
+		expect(hNoHead.runtime.fold.inFlightKind).toBe("background");
+		bgGate1.resolve();
+		await hNoHead.runtime.fold.whenIdle();
+		expect(hNoHead.runtime.fold.hasStaged).toBe(true);
+		// Mid-turn unlock-head when no Head is locked also leaves the staged background fold intact.
+		await hNoHead.command("unlock-head");
+		expect(hNoHead.runtime.fold.hasStaged).toBe(true);
+
+		// 2. Cancelled background fold settling AFTER a superseding unlock-head fails must not erase unlock's lastError.
+		const wsErr = workspace({
+			...FOLDING_CONFIG,
+			budgetTokens: 20_000,
+			autoThresholdRatio: 0.9,
+			headConversationTokens: 600,
+			tailTokens: 300,
+			minSummaryTokens: 40,
+			maxSummaryTokens: 200,
+		});
+		const hErr = await host(wsErr, { model: PERSONA, kind: "main", hasUI: true });
+		await hErr.prompt(`ERR-HEAD-NEEDLE ${"opening detail ".repeat(140)}`, [{ text: "reply 1" }]);
+		await hErr.prompt(turnText(2), [{ text: "reply 2" }]);
+		await hErr.prompt(turnText(3), [{ text: "reply 3" }]);
+		await hErr.prompt("tail 4", [{ text: "reply 4" }]);
+		await hErr.callTool("autobio_fold", { force: true, tailTokens: 0 });
+		expect(hErr.runtime.snapshot(hErr.ctx()).state.headEndEntryId).not.toBeNull();
+
+		// Trigger a real background auto-fold that lingers after abort until released manually.
+		const lateBgRelease = Promise.withResolvers<void>();
+		let callCount = 0;
+		hErr.completeOverride = async () => {
+			callCount++;
+			if (callCount === 1) {
+				await lateBgRelease.promise;
+				throw new Error("background cancelled late");
+			}
+			throw new Error("unlock-head provider outage");
+		};
+		// Force auto-fold by lowering autoThreshold via workspace config and adding a turn.
+		writeFileSync(
+			join(wsErr.cwd, ".omp", "autobio.json"),
+			JSON.stringify({
+				...FOLDING_CONFIG,
+				budgetTokens: 20_000,
+				softThresholdRatio: 0.05,
+				autoThresholdRatio: 0.05,
+				headConversationTokens: 600,
+				tailTokens: 100,
+				minSummaryTokens: 40,
+				maxSummaryTokens: 200,
+			}),
+		);
+		await hErr.runtime.rehydrate(hErr.ctx());
+		await hErr.prompt(turnText(5), [{ text: "reply 5" }]);
+		await hErr.prompt(turnText(6), [{ text: "reply 6" }]);
+		expect(hErr.runtime.fold.inFlightKind).toBe("background");
+
+		// Supersede with unlock-head, which fails with error and finishes while background promise is still pending.
+		await hErr.command("unlock-head");
+		expect(hErr.runtime.fold.inFlight).toBe(false);
+		expect(hErr.runtime.lastError).toContain("unlock-head provider outage");
+
+		// Now release the cancelled background promise -> its late callback MUST NOT wipe runtime.lastError!
+		lateBgRelease.resolve();
+		await new Promise(resolve => setTimeout(resolve, 20));
+		expect(hErr.runtime.lastError).toContain("unlock-head provider outage");
 	});
 });

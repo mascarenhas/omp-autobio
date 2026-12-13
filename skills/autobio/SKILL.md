@@ -187,6 +187,7 @@ be acted on.
 | `/autobio attach <name\|path>` / `/autobio detach` | Bind an existing profile to this session (and turn autobiographical context on), or unbind it |
 | `/autobio profile` | Show the bound profile |
 | `/autobio fold [--force] [--tail <tokens>]` | Fold now; `--tail` sets the verbatim Tail size for this fold only |
+| `/autobio unlock-head` | Fold locked opening Head turns into Middle and clear `headEndEntryId` without touching existing memories |
 | `/autobio roll [--fold] [--force] [--tail <tokens>]` | Archive folded history into the existing session file and switch to a lean new session while keeping memories, verbatim Tail, and searchable archive chain |
 | `/autobio enable` / `/autobio disable` | Turn autobiographical context on or off for this session |
 | `/autobio inspect [id]` | List memory segments, or show one in full |

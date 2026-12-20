@@ -17,7 +17,7 @@ import {
 import { hasAnthropicMessageControls, normalizeToolCallId, transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
-import { convertMessagesForContextView } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertMessagesForContextView, LIVE_DELEGATION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
@@ -160,11 +160,40 @@ function contentChars(content: unknown): number {
 	return chars;
 }
 
+interface LiveDelegationTurn {
+	role: "user" | "assistant";
+	text: string;
+}
+
+/** Validated preceding spoken turns carried by a `live-delegation` message (`session/messages.ts:1225-1234`). */
+function extractLiveDelegationConversation(details: unknown): LiveDelegationTurn[] {
+	if (!isRecord(details) || !Array.isArray(details.conversation)) return [];
+	const turns: LiveDelegationTurn[] = [];
+	for (const turn of details.conversation) {
+		if (!isRecord(turn) || typeof turn.text !== "string") continue;
+		if (turn.role !== "user" && turn.role !== "assistant") continue;
+		turns.push({ role: turn.role, text: turn.text });
+	}
+	return turns;
+}
+
+function formatLiveDelegationText(request: string, conversation: readonly LiveDelegationTurn[]): string {
+	if (conversation.length === 0) return request;
+	const lines = conversation.map(turn => `- ${turn.role === "assistant" ? "You (spoken)" : "User"}: ${turn.text}`);
+	return `Spoken since the previous request (oldest first; "You (spoken)" is what the voice said for you):\n${lines.join("\n")}\n\n${request}`;
+}
+
 /** Legacy chars/4 fallback for non-AgentMessage values or malformed objects that cannot be tokenized natively. */
 function estimateMessageTokensChars4(message: Record<string, unknown>): number {
 	let chars: number;
 	if (message.role === "branchSummary" || message.role === "compactionSummary") {
 		chars = typeof message.summary === "string" ? message.summary.length : 0;
+	} else if (
+		message.role === "custom" &&
+		message.customType === LIVE_DELEGATION_MESSAGE_TYPE &&
+		typeof message.content === "string"
+	) {
+		chars = formatLiveDelegationText(message.content, extractLiveDelegationConversation(message.details)).length;
 	} else if (typeof message.content === "string" || Array.isArray(message.content)) {
 		chars = contentChars(message.content);
 	} else {
@@ -216,6 +245,21 @@ export function estimateMessageTokens(
 		message.role === "assistant" && !isRecord(message.usage) ? { ...message, usage: ZERO_USAGE } : message;
 	const excludeEncryptedReasoning = options?.excludeEncryptedReasoning ?? (model === undefined);
 	try {
+		if (
+			normalized.role === "custom" &&
+			normalized.customType === LIVE_DELEGATION_MESSAGE_TYPE &&
+			typeof normalized.content === "string"
+		) {
+			// Host expands `live-delegation` via `voiceRequestTemplate`, injecting `details.conversation`
+			// and `whileBusy` (`session/messages.ts:1337-1346`). Price the expanded LLM form directly.
+			const expanded = convertMessagesForContextView([normalized as unknown as AgentMessage], model);
+			if (expanded.length > 0) {
+				const tok = tokenizerForModel(model);
+				let total = 0;
+				for (const item of expanded) total += tok.countMessage(item.message, { excludeEncryptedReasoning });
+				return total;
+			}
+		}
 		return tokenizerForModel(model).countMessage(normalized as unknown as AgentMessage, { excludeEncryptedReasoning });
 	} catch {
 		return estimateMessageTokensChars4(message);
@@ -226,6 +270,13 @@ export function estimateMessageTokens(
 function extractPlainText(message: Record<string, unknown>): string {
 	if (message.role === "branchSummary" || message.role === "compactionSummary") {
 		return typeof message.summary === "string" ? message.summary : "";
+	}
+	if (
+		message.role === "custom" &&
+		message.customType === LIVE_DELEGATION_MESSAGE_TYPE &&
+		typeof message.content === "string"
+	) {
+		return formatLiveDelegationText(message.content, extractLiveDelegationConversation(message.details));
 	}
 	const content = message.content;
 	if (typeof content === "string") return content;
@@ -643,6 +694,15 @@ function entryMessage(
 			customType === AUTOBIO_PIN_CUSTOM_TYPE && typeof details?.label === "string" && details.label.trim()
 				? details.label.trim()
 				: undefined;
+		const liveConversation =
+			customType === LIVE_DELEGATION_MESSAGE_TYPE ? extractLiveDelegationConversation(details) : [];
+		const liveDetails =
+			customType === LIVE_DELEGATION_MESSAGE_TYPE && (liveConversation.length > 0 || details?.whileBusy === true)
+				? {
+						...(liveConversation.length > 0 ? { conversation: liveConversation } : {}),
+						...(details?.whileBusy === true ? { whileBusy: true } : {}),
+					}
+				: undefined;
 		return {
 			entryType: "custom_message",
 			role: "custom",
@@ -654,6 +714,7 @@ function entryMessage(
 				content: fields.content,
 				display: fields.display,
 				...(typeof fields.attribution === "string" ? { attribution: fields.attribution } : {}),
+				...(liveDetails ? { details: liveDetails } : {}),
 				timestamp,
 			},
 			timestamp,
@@ -1566,6 +1627,7 @@ export function scrubPreChangeAssistant(
 	}
 
 	const payload = message.providerPayload;
+	const payloadType: string | undefined = payload?.type;
 	let nextPayload = payload;
 	if (payload?.type === "openaiResponsesHistory" && responses) {
 		const floorOnly: OpenAIResponsesHistoryPayload = {
@@ -1576,7 +1638,8 @@ export function scrubPreChangeAssistant(
 			encryptedReasoningFloor: true,
 		};
 		nextPayload = payload.encryptedReasoningFloor === true ? floorOnly : undefined;
-	} else if (payload?.type === "geminiNativeContent" && content !== message.content) {
+	} else if (payloadType === "geminiNativeContent" && content !== message.content) {
+		// Legacy transcripts on disk may still carry removed `geminiNativeContent` payloads.
 		nextPayload = undefined;
 	}
 
@@ -1666,7 +1729,7 @@ function isWireVisibleMessage(message: Message): boolean {
 		if (payload?.type === "openaiResponsesHistory" && Array.isArray(payload.items) && payload.items.length > 0) {
 			return true;
 		}
-		if (payload?.type === "geminiNativeContent" || payload?.type === "anthropicCompaction") return true;
+		if (payload?.type === "anthropicCompaction") return true;
 		if (!Array.isArray(message.content) || message.content.length === 0) return false;
 		for (const block of message.content) {
 			if (!isRecord(block)) continue;
@@ -1709,31 +1772,69 @@ function isGoogleApi(api: Api): boolean {
 	);
 }
 
-function toolResultHoistsUserImageTurn(model: Model<Api>): boolean {
-	if (!Array.isArray(model.input) || !model.input.includes("image")) return false;
+const COMPLETIONS_AUDIO_MIME_TYPES: Readonly<Record<string, true>> = {
+	"audio/wav": true,
+	"audio/x-wav": true,
+	"audio/wave": true,
+	"audio/mpeg": true,
+	"audio/mp3": true,
+};
+
+/**
+ * Whether encoding `message` on `model` hoists a synthetic trailing `role: "user"` media carrier
+ * after its contiguous `toolResult` batch:
+ * - OpenAI Completions (`openai-completions.ts:2731-2765,3205-3284`): images when vision is supported
+ *   (`input` includes `"image"` and `compat.stripImageInput !== true`), and WAV/MP3 audio when `input`
+ *   includes `"audio"` (even on non-vision models; unsupported MIME types emit inline placeholder text).
+ * - OpenAI Responses / Azure Responses / Codex Responses (`openai-shared.ts:2594-2598,3260-3325`;
+ *   `openai-codex-responses.ts:4515-4519,4655-4673`): audio when `input` includes `"audio"`, and video
+ *   references when `compat.supportsVideoRead === true` (images ride natively inside `function_call_output`).
+ * - Gemini (`google-shared.ts:356-408`): images when `input` includes `"image"` and
+ *   `compat.multimodalFunctionResponse !== true`.
+ */
+function toolResultHoistsUserMediaTurn(message: Message, model: Model<Api>): boolean {
+	if (message.role !== "toolResult" || !Array.isArray(message.content)) return false;
+	const supportsImages = Array.isArray(model.input) && model.input.includes("image");
+	const supportsAudio = Array.isArray(model.input) && model.input.includes("audio");
 	if (model.api === "openai-completions") {
-		const stripped =
-			model.compat !== undefined &&
-			"stripImageInput" in model.compat &&
-			model.compat.stripImageInput === true;
-		return !stripped;
+		const visionSupported =
+			supportsImages &&
+			!(model.compat !== undefined && "stripImageInput" in model.compat && model.compat.stripImageInput === true);
+		for (const block of message.content) {
+			if (!isRecord(block)) continue;
+			if (visionSupported && block.type === "image") return true;
+			if (
+				supportsAudio &&
+				block.type === "audio" &&
+				typeof block.mimeType === "string" &&
+				Object.hasOwn(COMPLETIONS_AUDIO_MIME_TYPES, block.mimeType.toLowerCase())
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+	if (Object.hasOwn(RESPONSES_APIS, model.api)) {
+		const meta = (message as { providerMetadata?: unknown }).providerMetadata;
+		if (isRecord(meta) && (meta.type === "video_metadata" || meta.type === "video_read")) return false;
+		const supportsVideoRead =
+			model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+		for (const block of message.content) {
+			if (!isRecord(block)) continue;
+			if (supportsAudio && block.type === "audio") return true;
+			if (supportsVideoRead && block.type === "video") return true;
+		}
+		return false;
 	}
 	if (isGoogleApi(model.api)) {
 		const multimodal =
 			model.compat !== undefined &&
 			"multimodalFunctionResponse" in model.compat &&
 			model.compat.multimodalFunctionResponse === true;
-		return !multimodal;
+		if (!supportsImages || multimodal) return false;
+		return message.content.some(block => isRecord(block) && block.type === "image");
 	}
 	return false;
-}
-
-function toolResultHasImages(message: Message): boolean {
-	return (
-		message.role === "toolResult" &&
-		Array.isArray(message.content) &&
-		message.content.some(block => isRecord(block) && block.type === "image")
-	);
 }
 
 /**
@@ -1743,8 +1844,9 @@ function toolResultHasImages(message: Message): boolean {
  *
  * Runs the host's own conversion, replay-policy filtering, and `transformMessages` repair pass
  * (`convertMessagesForContextView` -> `transformMessages`), drops wire-invisible empty records,
- * expands post-encoding hoisted user image carriers (Gemini `multimodalFunctionResponse: false` and
- * OpenAI Completions vision tool results), and applies the active provider's exact turn-boundary rules:
+ * expands post-encoding hoisted user media carriers (OpenAI Completions images/WAV/MP3 audio,
+ * OpenAI/Azure/Codex Responses audio/video, and Gemini `multimodalFunctionResponse: false` images),
+ * and applies the active provider's exact turn-boundary rules:
  * - Anthropic (`anthropic-messages`): mirrors `encodeAnthropicMessages` right-to-left `developer` ->
  *   `system` upgrade (`attribution !== "user" || hasAnthropicMessageControls`, neighbor & content
  *   compatibility, `supportsMidConversationSystem`).
@@ -1795,25 +1897,24 @@ export function findOpenLoopAssistantIndices(
 		sourceIndex?: number;
 	}
 
-	const hoistsToolImages = toolResultHoistsUserImageTurn(effectiveModel);
 	const slots: WireSlot[] = [];
-	let pendingHoistedToolImage = false;
+	let pendingHoistedToolMedia = false;
 	for (const msg of wire) {
-		if (msg.role !== "toolResult" && pendingHoistedToolImage) {
+		if (msg.role !== "toolResult" && pendingHoistedToolMedia) {
 			slots.push({ role: "user" });
-			pendingHoistedToolImage = false;
+			pendingHoistedToolMedia = false;
 		}
 		if (msg.role === "assistant") {
 			const src = (msg as TaggedWireMessage)[kOpenLoopSourceIndex];
 			slots.push({ role: "assistant", msg, sourceIndex: src });
 		} else if (msg.role === "toolResult") {
 			slots.push({ role: "toolResult", msg });
-			if (hoistsToolImages && toolResultHasImages(msg)) pendingHoistedToolImage = true;
+			if (toolResultHoistsUserMediaTurn(msg, effectiveModel)) pendingHoistedToolMedia = true;
 		} else {
 			slots.push({ role: "user", msg });
 		}
 	}
-	if (pendingHoistedToolImage) slots.push({ role: "user" });
+	if (pendingHoistedToolMedia) slots.push({ role: "user" });
 
 	if (effectiveModel.api === "anthropic-messages") {
 		const slotRoles: Array<"user" | "assistant" | "system"> = slots.map(slot =>

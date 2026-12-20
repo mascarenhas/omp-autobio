@@ -15,7 +15,10 @@ import {
 	partitionBranchForFold,
 } from "../../src/branch.ts";
 import { computeEffectiveBudgets, DEFAULT_PROFILE_CONFIG } from "../../src/config.ts";
+import { compileContextView } from "../../src/align.ts";
 import { AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE } from "../../src/env.ts";
+import { renderTurnAsQuotedTranscript } from "../../src/prompts.ts";
+import { readBranchPage, searchBranchRecords } from "../../src/retrieval.ts";
 import type { AutobioStateV1, EffectiveBudgets, FoldSegment } from "../../src/types.ts";
 
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
@@ -1547,5 +1550,120 @@ describe("pinned fold barriers (autobio-pin)", () => {
 		const otherPlan = partitionBranchForFold(otherSnap, budgets, otherSnap.state, nonClaude);
 		const otherMeasured = measureCompiledContext(otherSnap, otherPlan, fixed, nonClaude);
 		expect(otherMeasured.compiledTokens).toBeGreaterThan(10_000);
+	});
+
+	test("live-delegation preserves validated details.conversation in folding, retrieval, and token accounting while ignoring display-only live-transcript entries", () => {
+		const longSpokenConstraint = "Use release A, never release B, and keep the fallback flag off. ".repeat(12);
+		const entriesWithVoice: Entry[] = [
+			// Display-only journal row written by omp Live (`session-context.ts:700-710`): never sent to LLM, never indexed.
+			{
+				type: "custom",
+				id: "lt1",
+				timestamp: iso(1),
+				customType: "live-transcript",
+				data: { role: "user", text: "DISPLAY-ONLY-TRANSCRIPT-MARKER" },
+			},
+			{
+				type: "custom_message",
+				id: "ld1",
+				timestamp: iso(2),
+				customType: "live-delegation",
+				content: "go ahead",
+				display: true,
+				attribution: "user",
+				details: {
+					delegationId: "del-1",
+					conversation: [
+						{ role: "user", text: longSpokenConstraint.trim() },
+						{ role: "assistant", text: "Understood, I will stick to release A only." },
+						// Malformed entries must be skipped, matching host `liveDelegationConversation`.
+						{ role: "system", text: "MALFORMED-ROLE-SKIP" },
+						{ role: "user", text: 12345 },
+					],
+					whileBusy: true,
+				},
+			},
+			assistant("a1", 3, [{ type: "text", text: "Deployed release A." }]),
+		];
+		const entriesWithoutVoice: Entry[] = [
+			{
+				type: "custom_message",
+				id: "ld1",
+				timestamp: iso(2),
+				customType: "live-delegation",
+				content: "go ahead",
+				display: true,
+				attribution: "user",
+			},
+			assistant("a1", 3, [{ type: "text", text: "Deployed release A." }]),
+		];
+
+		const snapWith = buildActiveBranchSnapshot(entriesWithVoice);
+		const snapWithout = buildActiveBranchSnapshot(entriesWithoutVoice);
+
+		// Display-only `live-transcript` must not enter branch records or retrieval.
+		expect(snapWith.records.map(r => r.entryId)).toEqual(["ld1", "a1"]);
+		const ldRecord = snapWith.records[0]!;
+		const ldBareRecord = snapWithout.records[0]!;
+
+		// Validated spoken turns appear in plainText, fold rendering, search, and read; malformed entries do not.
+		expect(ldRecord.plainText).toContain("Use release A, never release B");
+		expect(ldRecord.plainText).toContain("You (spoken): Understood, I will stick to release A only.");
+		expect(ldRecord.plainText).toContain("go ahead");
+		expect(ldRecord.plainText).not.toContain("MALFORMED-ROLE-SKIP");
+		expect(ldRecord.plainText).not.toContain("DISPLAY-ONLY-TRANSCRIPT-MARKER");
+
+		const quoted = renderTurnAsQuotedTranscript(snapWith.turns[0]!);
+		expect(quoted).toContain("Use release A, never release B");
+		expect(quoted).toContain("go ahead");
+
+		const searchHits = searchBranchRecords(snapWith, { query: "never release B" });
+		expect(searchHits.hits.map(h => h.entryId)).toEqual(["ld1"]);
+		const page = readBranchPage(snapWith, { fromEntryId: "ld1", toEntryId: "ld1" });
+		expect(page.text).toContain("Use release A, never release B");
+
+		// Token accounting prices the expanded spoken conversation, strictly above the bare request.
+		expect(ldRecord.estimatedTokens).toBeGreaterThan(ldBareRecord.estimatedTokens + 100);
+
+		// Live alignment stays intact because `record.message.content` remains the raw request string `"go ahead"`.
+		const liveMessages = [
+			{
+				role: "custom" as const,
+				customType: "live-delegation",
+				content: "go ahead",
+				display: true,
+				attribution: "user" as const,
+				details: { delegationId: "del-1", conversation: [{ role: "user", text: longSpokenConstraint.trim() }] },
+				timestamp: at(2),
+			},
+			entriesWithVoice[2]!.message as never,
+		];
+		const stateWithSeg: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			segments: [
+				{
+					id: "L1-001",
+					level: 1,
+					startEntryId: "ld1",
+					endEntryId: "a1",
+					startTurn: 1,
+					endTurn: 1,
+					startTimestamp: at(2),
+					endTimestamp: at(3),
+					rawTokens: ldRecord.estimatedTokens + 20,
+					summaryTokens: 15,
+					toolsUsed: [],
+					authoredByModel: "test/model",
+					summary: "Used release A per spoken instruction.",
+					createdAt: at(4),
+				},
+			],
+			nextSeq: 2,
+			commitLeafEntryId: "a1",
+		};
+		const compiled = compileContextView({ messages: liveMessages, snapshot: snapWith, state: stateWithSeg });
+		expect(compiled.failOpenReason).toBeUndefined();
+		expect(compiled.changed).toBe(true);
+		expect(compiled.replacedSegmentIds).toEqual(["L1-001"]);
 	});
 });

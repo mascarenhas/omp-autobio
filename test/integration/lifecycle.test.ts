@@ -2169,6 +2169,45 @@ describe("retrieval tools and reports", () => {
 		await hOff.prompt("unknown roster probe", [{ text: "ok" }]);
 		const fromUnknown = hOff.runtime.measure(hOff.ctx())!.fixedOverhead;
 		expect(fromUnknown.toolSchemaTokens).toBeGreaterThan(0);
+		// OpenAI Responses `input[*].type === "additional_tools"` carried schemas MUST be counted even when
+		// top-level `tools` is `[]` (or omitted, as on Codex) and summed alongside top-level `tools`.
+		const carriedTool = {
+			type: "function",
+			name: "carried_search",
+			description: "Search carried via Responses additional_tools developer item. ".repeat(16),
+			parameters: {
+				type: "object",
+				properties: { query: { type: "string", description: "Search query text" } },
+				required: ["query"],
+			},
+		};
+		hOff.payloadExtras = {
+			tools: [],
+			input: [{ type: "additional_tools", role: "developer", tools: [carriedTool] }],
+		};
+		await hOff.prompt("responses empty top-level + additional_tools probe", [{ text: "ok" }]);
+		const fromAdditionalOnly = hOff.runtime.measure(hOff.ctx())!.fixedOverhead;
+		expect(fromAdditionalOnly.toolSchemaTokens).toBeGreaterThan(100);
+		hOff.payloadExtras = {
+			tools: [{ type: "function", name: "base_tool", description: "top-level tool", parameters: { type: "object" } }],
+			input: [{ type: "additional_tools", role: "developer", tools: [carriedTool] }],
+		};
+		await hOff.prompt("responses top-level + additional_tools probe", [{ text: "ok" }]);
+		const fromCombined = hOff.runtime.measure(hOff.ctx())!.fixedOverhead;
+		expect(fromCombined.toolSchemaTokens).toBeGreaterThan(fromAdditionalOnly.toolSchemaTokens);
+		// Codex-style payload omitting top-level `tools` and sending `additional_tools` in `input` (including native `video_read`).
+		hOff.payloadExtras = {
+			input: [
+				{
+					type: "additional_tools",
+					role: "developer",
+					tools: [carriedTool, { type: "video_read", execution: "client" }],
+				},
+			],
+		};
+		await hOff.prompt("codex omitted tools + additional_tools probe", [{ text: "ok" }]);
+		const fromCodexAdditional = hOff.runtime.measure(hOff.ctx())!.fixedOverhead;
+		expect(fromCodexAdditional.toolSchemaTokens).toBeGreaterThanOrEqual(fromAdditionalOnly.toolSchemaTokens);
 	});
 
 	test("mid-stream reset-state + disable, mid-turn fold before turn_end, fail-open, and multi-attempt spend all fence persistently", async () => {

@@ -157,7 +157,9 @@ function extractCarriedSettingsEntries(
 	let lastThinkingChange: Record<string, unknown> | undefined;
 	let preFallbackThinking: Record<string, unknown> | undefined;
 	let thinkingFromFallbackHop = false;
+	let hasSavedThinkingEntry = false;
 	let lastServiceTierChange: Record<string, unknown> | undefined;
+	let lastModelPreset: Record<string, unknown> | undefined;
 	let lastModeChange: Record<string, unknown> | undefined;
 	let branchSamplingChange: Record<string, unknown> | undefined;
 
@@ -167,10 +169,11 @@ function extractCarriedSettingsEntries(
 		if (raw.type === "thinking_level_change") {
 			lastThinkingChange = raw;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
+			if (!thinkingFromFallbackHop) hasSavedThinkingEntry = true;
 		} else if (raw.type === "model_change") {
 			if (raw.resolvedModelIsFallback !== true) {
 				preFallbackThinking = undefined;
-			} else if (!preFallbackThinking && lastThinkingChange) {
+			} else if (!preFallbackThinking && hasSavedThinkingEntry && lastThinkingChange) {
 				preFallbackThinking = lastThinkingChange;
 			}
 			const role = typeof raw.role === "string" && raw.role.length > 0 ? raw.role : "default";
@@ -198,6 +201,8 @@ function extractCarriedSettingsEntries(
 			}
 		} else if (raw.type === "service_tier_change") {
 			lastServiceTierChange = raw;
+		} else if (raw.type === "model_preset") {
+			if (raw.preset === null || typeof raw.preset === "string") lastModelPreset = raw;
 		} else if (raw.type === "mode_change") {
 			lastModeChange = raw.mode === "plan_paused" || raw.mode === "none" ? undefined : raw;
 		} else if (raw.type === "sampling_change") {
@@ -206,7 +211,14 @@ function extractCarriedSettingsEntries(
 		previous = raw;
 	}
 
-	const effectiveThinking = preFallbackThinking && thinkingFromFallbackHop ? preFallbackThinking : lastThinkingChange;
+	// Match host `buildSessionContext` (omp 19.8.4 `session-context.ts:524-585`): a thinking change
+	// written solely by a retry-fallback hop is never a saved choice (`hasSavedThinkingEntry === false`).
+	const effectiveThinking =
+		preFallbackThinking && thinkingFromFallbackHop
+			? preFallbackThinking
+			: hasSavedThinkingEntry
+				? lastThinkingChange
+				: undefined;
 	const out: Array<Record<string, unknown>> = [];
 	const pushClone = (raw: Record<string, unknown> | undefined): void => {
 		if (!raw) return;
@@ -231,12 +243,18 @@ function extractCarriedSettingsEntries(
 	for (const modelEntry of modelByRole.values()) pushClone(modelEntry);
 	pushClone(effectiveThinking);
 	pushClone(lastServiceTierChange);
+	pushClone(lastModelPreset);
 	pushClone(lastModeChange);
-	if (samplingOverrides !== undefined && isRecord(samplingOverrides) && Object.keys(samplingOverrides).length > 0) {
-		out.push({
-			type: "sampling_change",
-			sampling: structuredClone(samplingOverrides),
-		});
+	if (samplingOverrides !== undefined) {
+		if (isRecord(samplingOverrides) && Object.keys(samplingOverrides).length > 0) {
+			out.push({
+				type: "sampling_change",
+				sampling: structuredClone(samplingOverrides),
+			});
+		}
+		// An authoritative empty `{}` snapshot from `SessionManager.getSamplingOverrides()` means the
+		// user cleared sampling overrides off-branch (`agent-session.ts:9391-9401`); never fall back to
+		// an older `sampling_change` left on the branch from a prior rollover.
 	} else {
 		pushClone(branchSamplingChange);
 	}

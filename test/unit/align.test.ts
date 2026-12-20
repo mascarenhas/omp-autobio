@@ -4,6 +4,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { convertMessages as convertGoogleMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { convertMessages as convertCompletionsMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import {
 	isPerCallContextMessage,
@@ -1627,5 +1628,334 @@ describe("compileContextView: generation-boundary scrubbing", () => {
 		const failed = compileContextView({ messages: mutated, snapshot, state });
 		expect(failed.failOpenReason).toContain("entry fm1 (fileMention)");
 		expect(failed.replacedSegmentIds).toEqual([]);
+	});
+
+	test("wire user boundaries match real 19.8.4 audio/video media hoisting across OpenAI Completions, OpenAI Responses, and Codex Responses", async () => {
+		const baseCompletions = getBundledModels("openai").find(m => m.api === "openai-completions") ??
+			getBundledModels("opencode-go").find(m => m.api === "openai-completions")!;
+		const baseResponses = getBundledModels("openai").find(m => m.reasoning && m.api === "openai-responses")! as Model<"openai-responses">;
+		const baseCodex = getBundledModels("openai-codex").find(m => m.reasoning && m.api === "openai-codex-responses")! as Model<"openai-codex-responses">;
+
+		const audioOnlyCompletions = {
+			...(baseCompletions as Model<"openai-completions">),
+			input: ["text", "audio"] as ("text" | "audio")[],
+		} as Model<"openai-completions">;
+		const textOnlyCompletions = {
+			...(baseCompletions as Model<"openai-completions">),
+			input: ["text"] as ("text")[],
+		} as Model<"openai-completions">;
+
+		const makeCompletionsTurn = (id: string, callId: string, sec: number) =>
+			assistant(id, sec, [signedThinking(`sig-${id}`), text(`calling ${callId}`), call(callId)], {
+				api: audioOnlyCompletions.api,
+				provider: audioOnlyCompletions.provider,
+				model: audioOnlyCompletions.id,
+				stopReason: "toolUse",
+			});
+
+		// 1. OpenAI Completions (non-vision, audio-capable): WAV/MP3 tool results hoist a trailing `user` message;
+		//    unsupported MIME (audio/ogg) and non-audio models emit inline text with NO `user` turn.
+		for (const mimeType of ["audio/wav", "audio/mpeg"]) {
+			const trailingAudio: Entry[] = [
+				user("u1", 10, "listen"),
+				makeCompletionsTurn("a1", "c1", 11),
+				{
+					type: "message",
+					id: "tr1",
+					timestamp: iso(12),
+					message: {
+						role: "toolResult",
+						toolCallId: "c1",
+						toolName: "read_audio",
+						content: [{ type: "audio", data: "AAAA", mimeType }],
+						isError: false,
+						timestamp: at(12),
+					},
+				},
+			];
+			const trailingWire = convertCompletionsMessages(
+				audioOnlyCompletions,
+				{ messages: filterProviderReplayMessages(convertToLlm(requestFor(trailingAudio), audioOnlyCompletions)) },
+				audioOnlyCompletions.compat,
+			);
+			expect(trailingWire.at(-1)?.role).toBe("user");
+			expect([...findOpenLoopAssistantIndices(requestFor(trailingAudio), { model: audioOnlyCompletions })]).toEqual([]);
+
+			// Followed by a later tool batch [a2, tr2]: a1 is closed across the hoisted audio user turn, while a2 stays open.
+			const withLaterBatch: Entry[] = [
+				...trailingAudio,
+				makeCompletionsTurn("a2", "c2", 13),
+				toolResult("tr2", 14, "c2", "plain follow-up"),
+			];
+			const batchWire = convertCompletionsMessages(
+				audioOnlyCompletions,
+				{ messages: filterProviderReplayMessages(convertToLlm(requestFor(withLaterBatch), audioOnlyCompletions)) },
+				audioOnlyCompletions.compat,
+			);
+			expect(batchWire.filter(m => m.role === "user")).toHaveLength(2);
+			expect([...findOpenLoopAssistantIndices(requestFor(withLaterBatch), { model: audioOnlyCompletions })]).toEqual([3]);
+		}
+
+		// Unsupported MIME (`audio/ogg`) on audio-capable Completions emits placeholder text inline: loop stays open.
+		const oggBatch: Entry[] = [
+			user("u1", 10, "listen"),
+			makeCompletionsTurn("a1", "c1", 11),
+			{
+				type: "message",
+				id: "tr1",
+				timestamp: iso(12),
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "read_audio",
+					content: [{ type: "audio", data: "AAAA", mimeType: "audio/ogg" }],
+					isError: false,
+					timestamp: at(12),
+				},
+			},
+			makeCompletionsTurn("a2", "c2", 13),
+			toolResult("tr2", 14, "c2", "plain follow-up"),
+		];
+		const oggWire = convertCompletionsMessages(
+			audioOnlyCompletions,
+			{ messages: filterProviderReplayMessages(convertToLlm(requestFor(oggBatch), audioOnlyCompletions)) },
+			audioOnlyCompletions.compat,
+		);
+		expect(oggWire.filter(m => m.role === "user")).toHaveLength(1);
+		expect([...findOpenLoopAssistantIndices(requestFor(oggBatch), { model: audioOnlyCompletions })]).toEqual([3, 1]);
+
+		// Non-audio Completions model with WAV emits placeholder text inline: loop stays open.
+		const nonAudioWav: Entry[] = [
+			user("u1", 10, "listen"),
+			makeCompletionsTurn("a1", "c1", 11),
+			{
+				type: "message",
+				id: "tr1",
+				timestamp: iso(12),
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "read_audio",
+					content: [{ type: "audio", data: "AAAA", mimeType: "audio/wav" }],
+					isError: false,
+					timestamp: at(12),
+				},
+			},
+		];
+		const nonAudioWire = convertCompletionsMessages(
+			textOnlyCompletions,
+			{ messages: filterProviderReplayMessages(convertToLlm(requestFor(nonAudioWav), textOnlyCompletions)) },
+			textOnlyCompletions.compat,
+		);
+		expect(nonAudioWire.at(-1)?.role).toBe("tool");
+		expect([...findOpenLoopAssistantIndices(requestFor(nonAudioWav), { model: textOnlyCompletions })]).toEqual([1]);
+
+		// 2. OpenAI Responses & Codex Responses: audio (when `input` includes `"audio"`) and video (when
+		//    `compat.supportsVideoRead: true`) hoist a `{ role: "user" }` input item after the tool batch,
+		//    scrubbing pre-change encrypted reasoning on `a1` across a later tool batch `[a2, tr2]`.
+		const encryptedItem = (blob: string) => ({
+			type: "reasoning",
+			id: `rs_${blob}`,
+			encrypted_content: blob,
+			summary: [{ type: "summary_text", text: "reasoned" }],
+		});
+		const makeResponsesAssistant = (
+			id: string,
+			callId: string,
+			blob: string,
+			sec: number,
+			m: Model<"openai-responses" | "openai-codex-responses">,
+		) =>
+			assistant(
+				id,
+				sec,
+				[
+					{ type: "thinking", thinking: "t", thinkingSignature: JSON.stringify(encryptedItem(blob)) },
+					text(`call ${callId}`),
+					{ type: "toolCall", id: `${callId}|fc_${callId}`, name: "read", arguments: { path: "x" } },
+				],
+				{
+					api: m.api,
+					provider: m.provider,
+					model: m.id,
+					stopReason: "toolUse",
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: m.provider,
+						dt: true,
+						items: [
+							encryptedItem(blob),
+							{ type: "message", role: "assistant", content: [{ type: "output_text", text: `call ${callId}`, annotations: [] }] },
+							{ type: "function_call", call_id: callId, name: "read", arguments: '{"path":"x"}' },
+						],
+					},
+				},
+			);
+
+		const audioResponses = {
+			...baseResponses,
+			input: ["text", "image", "audio"] as ("text" | "image" | "audio")[],
+		} as Model<"openai-responses">;
+		const noAudioResponses = {
+			...baseResponses,
+			input: ["text", "image"] as ("text" | "image")[],
+		} as Model<"openai-responses">;
+		const videoResponses = {
+			...baseResponses,
+			compat: { ...baseResponses.compat, supportsVideoRead: true },
+		} as Model<"openai-responses">;
+		const noVideoResponses = {
+			...baseResponses,
+			compat: { ...baseResponses.compat, supportsVideoRead: false },
+		} as Model<"openai-responses">;
+
+		const respAudioBatch: Entry[] = [
+			user("u1", 10, "inspect audio"),
+			makeResponsesAssistant("a1", "tc1", "PRECHANGE_AUDIO_BLOB", 11, audioResponses),
+			{
+				type: "message",
+				id: "tr1",
+				timestamp: iso(12),
+				message: {
+					role: "toolResult",
+					toolCallId: "tc1|fc_tc1",
+					toolName: "read_audio",
+					content: [{ type: "audio", data: "AAAA", mimeType: "audio/ogg" }],
+					isError: false,
+					timestamp: at(12),
+				},
+			},
+			makeResponsesAssistant("a2", "tc2", "LIVE_FOLLOWUP_BLOB", 13, audioResponses),
+			{
+				type: "message",
+				id: "tr2",
+				timestamp: iso(14),
+				message: {
+					role: "toolResult",
+					toolCallId: "tc2|fc_tc2",
+					toolName: "read",
+					content: [{ type: "text", text: "done" }],
+					isError: false,
+					timestamp: at(14),
+				},
+			},
+		];
+		const respAudioWire = buildResponsesInput({
+			model: audioResponses,
+			context: { messages: filterProviderReplayMessages(convertToLlm(requestFor(respAudioBatch), audioResponses)) },
+			strictResponsesPairing: false,
+			supportsImageDetailOriginal: false,
+		});
+		expect(respAudioWire.filter(item => "role" in item && item.role === "user")).toHaveLength(2);
+		expect([...findOpenLoopAssistantIndices(requestFor(respAudioBatch), { model: audioResponses })]).toEqual([3]);
+		// Pre-change `a1` is scrubbed while post-boundary `a2` keeps its live encrypted reasoning.
+		const respAudioCompiled = compileContextView({
+			messages: requestFor(respAudioBatch),
+			snapshot: buildActiveBranchSnapshot(respAudioBatch),
+			state: stateWith({ prefixCommitLeafEntryId: "tr1", prefixGeneration: 1 }),
+			model: audioResponses,
+		});
+		expect(respAudioCompiled.scrubbedAssistants).toBe(1);
+		const respAudioOut = JSON.stringify(
+			buildResponsesInput({
+				model: audioResponses,
+				context: { messages: filterProviderReplayMessages(convertToLlm(respAudioCompiled.messages!, audioResponses)) },
+				strictResponsesPairing: false,
+				supportsImageDetailOriginal: false,
+			}),
+		);
+		expect(respAudioOut).not.toContain("PRECHANGE_AUDIO_BLOB");
+		expect(respAudioOut).toContain("LIVE_FOLLOWUP_BLOB");
+
+		// Without audio support on Responses, audio emits inline placeholder text (no hoisted user turn): both a1 and a2 stay open.
+		const respNoAudioWire = buildResponsesInput({
+			model: noAudioResponses,
+			context: { messages: filterProviderReplayMessages(convertToLlm(requestFor(respAudioBatch), noAudioResponses)) },
+			strictResponsesPairing: false,
+			supportsImageDetailOriginal: false,
+		});
+		expect(respNoAudioWire.filter(item => "role" in item && item.role === "user")).toHaveLength(1);
+		expect([...findOpenLoopAssistantIndices(requestFor(respAudioBatch), { model: noAudioResponses })]).toEqual([3, 1]);
+
+		// Responses video_read capability: supported hoists a user turn; unsupported falls back inline.
+		const respVideoBatch: Entry[] = [
+			user("u1", 10, "inspect video"),
+			makeResponsesAssistant("a1", "tc1", "PRECHANGE_VIDEO_BLOB", 11, videoResponses),
+			{
+				type: "message",
+				id: "tr1",
+				timestamp: iso(12),
+				message: {
+					role: "toolResult",
+					toolCallId: "tc1|fc_tc1",
+					toolName: "read_video",
+					content: [{ type: "video", videoId: "vid-1", sourcePath: "/tmp/clip.mp4", mimeType: "video/mp4" }],
+					isError: false,
+					timestamp: at(12),
+				},
+			},
+			makeResponsesAssistant("a2", "tc2", "LIVE_VIDEO_FOLLOWUP", 13, videoResponses),
+			{
+				type: "message",
+				id: "tr2",
+				timestamp: iso(14),
+				message: {
+					role: "toolResult",
+					toolCallId: "tc2|fc_tc2",
+					toolName: "read",
+					content: [{ type: "text", text: "done" }],
+					isError: false,
+					timestamp: at(14),
+				},
+			},
+		];
+		const respVideoWire = buildResponsesInput({
+			model: videoResponses,
+			context: { messages: filterProviderReplayMessages(convertToLlm(requestFor(respVideoBatch), videoResponses)) },
+			strictResponsesPairing: false,
+			supportsImageDetailOriginal: false,
+		});
+		expect(respVideoWire.filter(item => "role" in item && item.role === "user")).toHaveLength(2);
+		expect([...findOpenLoopAssistantIndices(requestFor(respVideoBatch), { model: videoResponses })]).toEqual([3]);
+
+		const respNoVideoWire = buildResponsesInput({
+			model: noVideoResponses,
+			context: { messages: filterProviderReplayMessages(convertToLlm(requestFor(respVideoBatch), noVideoResponses)) },
+			strictResponsesPairing: false,
+			supportsImageDetailOriginal: false,
+		});
+		expect(respNoVideoWire.filter(item => "role" in item && item.role === "user")).toHaveLength(1);
+		expect([...findOpenLoopAssistantIndices(requestFor(respVideoBatch), { model: noVideoResponses })]).toEqual([3, 1]);
+
+		// Codex Responses audio hoisting verified against the real Codex request body builder.
+		const audioCodex = {
+			...baseCodex,
+			input: ["text", "image", "audio"] as ("text" | "image" | "audio")[],
+		} as Model<"openai-codex-responses">;
+		const codexAudioTrailing: Entry[] = [
+			user("u1", 10, "codex audio"),
+			makeResponsesAssistant("a1", "tc1", "CODEX_AUDIO_BLOB", 11, audioCodex),
+			{
+				type: "message",
+				id: "tr1",
+				timestamp: iso(12),
+				message: {
+					role: "toolResult",
+					toolCallId: "tc1|fc_tc1",
+					toolName: "read_audio",
+					content: [{ type: "audio", data: "AAAA", mimeType: "audio/wav" }],
+					isError: false,
+					timestamp: at(12),
+				},
+			},
+		];
+		const codexBody = await buildTransformedCodexRequestBody(
+			audioCodex,
+			{ messages: filterProviderReplayMessages(convertToLlm(requestFor(codexAudioTrailing), audioCodex)) },
+			undefined,
+		);
+		const codexInput = Array.isArray(codexBody.input) ? codexBody.input : [];
+		expect(codexInput.filter(item => typeof item === "object" && item !== null && "role" in item && item.role === "user")).toHaveLength(2);
+		expect([...findOpenLoopAssistantIndices(requestFor(codexAudioTrailing), { model: audioCodex })]).toEqual([]);
 	});
 });

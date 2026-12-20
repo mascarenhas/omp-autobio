@@ -6,7 +6,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { buildSessionContext, getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { lastModelChangeRole } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { lastModelChangeRole, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { getLatestTodoPhasesFromEntries, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { compileContextView } from "../../src/align.ts";
@@ -1681,5 +1681,189 @@ describe("rollover & archiveChain", () => {
 		expect(page.text).toContain("NEEDLE-HYB-ARCH-T3");
 		expect(page.text).toContain("NEEDLE-HYB-LIVE-T4");
 		expect(page.text).toContain("NEEDLE-HYB-LIVE-T5");
+	});
+
+	test("v0.3.6 (omp 19.8.4 parity): rollover carries model_preset and does not promote fallback-hop thinking to a saved choice", async () => {
+		const dir = makeTmpDir();
+		const s1File = join(dir, "2026-12-19T00-00-00-000Z_s1-preset.jsonl");
+		const seg1: FoldSegment = {
+			id: "L1-001",
+			level: 1,
+			startEntryId: "u1",
+			endEntryId: "a1",
+			startTurn: 1,
+			endTurn: 1,
+			startTimestamp: Date.UTC(2026, 11, 6, 0, 1, 0),
+			endTimestamp: Date.UTC(2026, 11, 6, 0, 1, 1),
+			rawTokens: 200,
+			summaryTokens: 40,
+			toolsUsed: [],
+			authoredByModel: `${MODEL.provider}/${MODEL.id}`,
+			summary: "Memory of turn 1.",
+			createdAt: Date.UTC(2026, 11, 6, 0, 2, 0),
+		};
+		const state1: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			segments: [seg1],
+			nextSeq: 2,
+			commitLeafEntryId: "a1",
+			prefixCommitLeafEntryId: "a1",
+			prefixGeneration: 1,
+		};
+		const branch1 = linkLinear([
+			{ type: "model_change", id: "mc1", parentId: null, timestamp: "2026-12-19T00:00:01.000Z", model: "anthropic/claude-sonnet-4-5", role: "default" },
+			{
+				type: "model_preset",
+				id: "mp1",
+				parentId: null,
+				timestamp: "2026-12-19T00:00:01.500Z",
+				preset: "deep-work",
+				roles: { default: "anthropic/claude-sonnet-4-5:high" },
+			},
+			// Retry-fallback hop with its own thinking_level_change and NO prior saved thinking choice:
+			{
+				type: "model_change",
+				id: "mc-fb",
+				parentId: null,
+				timestamp: "2026-12-19T00:00:02.000Z",
+				model: "openai/gpt-5",
+				role: "fallback",
+				resolvedModelIsFallback: true,
+			},
+			{
+				type: "thinking_level_change",
+				id: "tc-fb",
+				parentId: null,
+				timestamp: "2026-12-19T00:00:02.100Z",
+				thinkingLevel: "high",
+				configured: "high",
+			},
+			...makeTurnEntries(1, "Turn 1 folded", "Answer 1"),
+			{ type: "custom", id: "st1", parentId: null, timestamp: "2026-12-19T00:00:05.000Z", customType: STATE_ENTRY_TYPE, data: state1 },
+			...makeTurnEntries(2, "Turn 2 tail", "Answer 2"),
+		]);
+		writeSessionJsonl(s1File, "s1-preset", dir, branch1);
+
+		const snap1 = buildActiveBranchSnapshot(branch1, MODEL);
+		const rolled = buildRolledOverSession({
+			sessionId: "s1-preset",
+			sessionFile: s1File,
+			cwd: dir,
+			branch: branch1,
+			snapshot: snap1,
+		});
+		writeRolledOverSessionFile(rolled);
+
+		const origCtx = buildSessionContext(branch1 as unknown as SessionEntry[], branch1.at(-1)!.id);
+		const rolledCtx = buildSessionContext(rolled.entries as unknown as SessionEntry[], rolled.entries.at(-1)!.id);
+		expect(origCtx.hasSavedThinkingEntry).toBe(false);
+		expect(origCtx.configuredThinkingLevel).toBeUndefined();
+		expect(rolledCtx.hasSavedThinkingEntry).toBe(false);
+		expect(rolledCtx.configuredThinkingLevel).toBeUndefined();
+		expect(rolled.entries.some(e => e.type === "thinking_level_change")).toBe(false);
+
+		const reopened = await SessionManager.open(rolled.newSessionFile, undefined, undefined, {
+			throwIfMissing: true,
+			initialCwd: dir,
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(reopened.getModelPreset()).toEqual({
+				preset: "deep-work",
+				roles: { default: "anthropic/claude-sonnet-4-5:high" },
+			});
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	test("v0.3.6: clearing sampling overrides off-branch after a first rollover does not resurrect them on a second rollover", async () => {
+		const dir = makeTmpDir();
+		const s1File = join(dir, "2026-12-19T00-10-00-000Z_s1-sampling.jsonl");
+		const seg1: FoldSegment = {
+			id: "L1-001",
+			level: 1,
+			startEntryId: "u1",
+			endEntryId: "a1",
+			startTurn: 1,
+			endTurn: 1,
+			startTimestamp: Date.UTC(2026, 11, 6, 0, 1, 0),
+			endTimestamp: Date.UTC(2026, 11, 6, 0, 1, 1),
+			rawTokens: 200,
+			summaryTokens: 40,
+			toolsUsed: [],
+			authoredByModel: `${MODEL.provider}/${MODEL.id}`,
+			summary: "Memory of turn 1.",
+			createdAt: Date.UTC(2026, 11, 6, 0, 2, 0),
+		};
+		const state1: AutobioStateV1 = {
+			...createEmptyAutobioState(),
+			segments: [seg1],
+			nextSeq: 2,
+			commitLeafEntryId: "a1",
+			prefixCommitLeafEntryId: "a1",
+			prefixGeneration: 1,
+		};
+		const branch1 = linkLinear([
+			...makeTurnEntries(1, "Turn 1 folded", "Answer 1"),
+			{ type: "custom", id: "st1", parentId: null, timestamp: "2026-12-19T00:10:05.000Z", customType: STATE_ENTRY_TYPE, data: state1 },
+			...makeTurnEntries(2, "Turn 2 tail", "Answer 2"),
+		]);
+		writeSessionJsonl(s1File, "s1-sampling", dir, branch1);
+
+		// First rollover writes `{ temperature: 0.2 }` directly onto S2's branch.
+		const roll1 = buildRolledOverSession({
+			sessionId: "s1-sampling",
+			sessionFile: s1File,
+			cwd: dir,
+			branch: branch1,
+			snapshot: buildActiveBranchSnapshot(branch1, MODEL),
+			samplingOverrides: { temperature: 0.2 },
+		});
+		writeRolledOverSessionFile(roll1);
+
+		// Open S2 with real host SessionManager and clear the last sampling override off-branch (`{}`),
+		// mirroring `AgentSession.setSamplingOverride("temperature", undefined)`.
+		const sm2 = await SessionManager.open(roll1.newSessionFile, undefined, undefined, {
+			throwIfMissing: true,
+			initialCwd: dir,
+			suppressBreadcrumb: true,
+		});
+		let roll2File: string;
+		try {
+			expect(sm2.getSamplingOverrides()).toEqual({ temperature: 0.2 });
+			sm2.appendSamplingChange({});
+			await sm2.flush();
+			expect(sm2.getSamplingOverrides()).toEqual({});
+			// Confirm the stale `sampling_change` is STILL on S2's branch while the `{}` clear sits off-branch.
+			const s2Branch = sm2.getBranch() as unknown as BranchEntryLike[];
+			expect(s2Branch.some(e => e.type === "sampling_change")).toBe(true);
+
+			const roll2 = buildRolledOverSession({
+				sessionId: sm2.getSessionId(),
+				sessionFile: roll1.newSessionFile,
+				cwd: dir,
+				branch: s2Branch,
+				snapshot: buildActiveBranchSnapshot(s2Branch, MODEL),
+				samplingOverrides: sm2.getSamplingOverrides(),
+			});
+			writeRolledOverSessionFile(roll2);
+			roll2File = roll2.newSessionFile;
+			expect(roll2.entries.some(e => e.type === "sampling_change")).toBe(false);
+		} finally {
+			await sm2.close();
+		}
+
+		// Reopening S3 must NOT resurrect `temperature: 0.2`.
+		const sm3 = await SessionManager.open(roll2File, undefined, undefined, {
+			throwIfMissing: true,
+			initialCwd: dir,
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(sm3.getSamplingOverrides()).toBeUndefined();
+		} finally {
+			await sm3.close();
+		}
 	});
 });

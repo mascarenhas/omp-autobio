@@ -675,17 +675,28 @@ export class AutobioRuntime {
 
 	/**
 	 * Extracts exact serialized tool fragments from a live provider payload (`before_provider_request`),
-	 * reflecting the host's real top-level wire roster (no mounted bash commands, with examples & pruning applied).
+	 * reflecting both the top-level wire roster and any Responses `input[*].type === "additional_tools"`
+	 * developer declarations (no mounted bash commands, with examples & pruning applied).
 	 */
 	#extractWireToolTokens(payload: unknown, model: Model | undefined): number | undefined {
 		if (!isRecord(payload)) return undefined;
 		if (model?.toolSchemasInContext === false) return 0;
-		let rawTools: unknown;
-		if (Array.isArray(payload.tools)) rawTools = payload.tools;
-		else if (isRecord(payload.config) && Array.isArray(payload.config.tools)) rawTools = payload.config.tools;
-		else if (isRecord(payload.toolConfig) && Array.isArray(payload.toolConfig.tools)) rawTools = payload.toolConfig.tools;
-		else return undefined;
-		const tools = rawTools as unknown[];
+		let topLevelTools: unknown[] | undefined;
+		if (Array.isArray(payload.tools)) topLevelTools = payload.tools;
+		else if (isRecord(payload.config) && Array.isArray(payload.config.tools)) topLevelTools = payload.config.tools;
+		else if (isRecord(payload.toolConfig) && Array.isArray(payload.toolConfig.tools)) topLevelTools = payload.toolConfig.tools;
+		const additionalTools: unknown[] = [];
+		let sawAdditionalToolsItem = false;
+		if (Array.isArray(payload.input)) {
+			for (const item of payload.input) {
+				if (isRecord(item) && item.type === "additional_tools" && Array.isArray(item.tools)) {
+					sawAdditionalToolsItem = true;
+					additionalTools.push(...item.tools);
+				}
+			}
+		}
+		if (topLevelTools === undefined && !sawAdditionalToolsItem) return undefined;
+		const tools = topLevelTools ? [...topLevelTools, ...additionalTools] : additionalTools;
 		if (tools.length === 0) return 0;
 		const fragments: string[] = [];
 		let recognized = 0;
@@ -719,8 +730,14 @@ export class AutobioRuntime {
 				// Covers Anthropic (`input_schema`), OpenAI Responses (`parameters`), and Codex/Responses custom grammar
 				// tools (`{ type: "custom", name, description, format: { type: "grammar", syntax, definition } }`).
 				pushTool(entry.name, entry.description, entry.input_schema ?? entry.parameters, entry.format);
-			} else if (typeof entry.type === "string" && entry.type === "computer") {
-				pushTool(entry.type, undefined, undefined);
+			} else if (
+				typeof entry.type === "string" &&
+				(entry.type === "computer" ||
+					entry.type === "video_read" ||
+					entry.type === "web_search" ||
+					entry.type === "web_search_preview")
+			) {
+				pushTool(entry.type, undefined, undefined, entry.execution);
 			}
 		}
 		if (recognized === 0) return undefined;

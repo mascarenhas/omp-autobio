@@ -331,7 +331,7 @@ export class AutobioRuntime {
 	/** Revision key (and unfit reason, if any) of a background auto-fold that already settled as unfit or non-deferred noop. */
 	#autoExhausted: { key: string; unfitReason?: string } | undefined;
 	#snapshotCache:
-		| { sessionId: string; leafId: string | null; model: Model | undefined; pruneMark: number; retainedBudget: number | undefined; snapshot: ActiveBranchSnapshot }
+		| { sessionId: string; leafId: string | null; model: Model | undefined; bodyRevision: number | undefined; retainedBudget: number | undefined; snapshot: ActiveBranchSnapshot }
 		| undefined;
 	readonly #archiveCache = new ArchiveCache();
 	#unsubscribeEvents: (() => void) | undefined;
@@ -574,21 +574,20 @@ export class AutobioRuntime {
 		return isSecretsObfuscationEnabled(this.#settings);
 	}
 
-	/** Fenced view of the live branch with the newest valid fold state; cached per branch leaf, model, and prune mark. */
+	/** Fenced view of the live branch with the newest valid fold state; cached per branch leaf, model, and host body revision. */
 	snapshot(ctx: ExtensionContext): ActiveBranchSnapshot {
 		const manager = ctx.sessionManager;
 		const sessionId = manager.getSessionId();
 		const leafId = manager.getLeafId();
 		const model = liveModel(ctx);
-		const branch = manager.getBranch();
-		let pruneMark = 0;
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i] as unknown as Record<string, unknown>;
-			if (entry.type === "reset_boundary") break;
-			if (entry.type === "message" && isRecord(entry.message) && typeof entry.message.prunedAt === "number") {
-				if (entry.message.prunedAt > pruneMark) pruneMark = entry.message.prunedAt;
-			}
-		}
+		const sm = manager as unknown as {
+			/** Bumped whenever the host rewrites persisted entries in place; appends move the leaf instead. */
+			bodyRevision?: number;
+			getModelBranchView?: () => SnapshotBuildOptions["modelBranch"];
+			buildSessionContext?: SnapshotBuildOptions["buildSessionContext"];
+			resolveFrameData?: SnapshotBuildOptions["resolveFrameData"];
+		};
+		const bodyRevision = sm.bodyRevision;
 		const retainedSetting = this.#settings ? lookup("compaction.v2RetainedMessageBudget")?.get(this.#settings) : undefined;
 		const retainedBudget = typeof retainedSetting === "number" && Number.isFinite(retainedSetting) ? retainedSetting : undefined;
 		const cached = this.#snapshotCache;
@@ -597,22 +596,19 @@ export class AutobioRuntime {
 			cached.sessionId === sessionId &&
 			cached.leafId === leafId &&
 			cached.model === model &&
-			cached.pruneMark === pruneMark &&
+			cached.bodyRevision === bodyRevision &&
 			cached.retainedBudget === retainedBudget
 		) {
 			return cached.snapshot;
 		}
-		const sm = manager as unknown as {
-			buildSessionContext?: SnapshotBuildOptions["buildSessionContext"];
-			resolveFrameData?: SnapshotBuildOptions["resolveFrameData"];
-		};
 		const snapshotOptions: SnapshotBuildOptions = {
+			...(typeof sm.getModelBranchView === "function" ? { modelBranch: sm.getModelBranchView() } : {}),
 			...(typeof sm.buildSessionContext === "function" ? { buildSessionContext: opts => sm.buildSessionContext!(opts) } : {}),
 			...(typeof sm.resolveFrameData === "function" ? { resolveFrameData: data => sm.resolveFrameData!(data) } : {}),
 			...(retainedBudget !== undefined ? { retainedMessageTokenBudget: retainedBudget } : {}),
 		};
-		const snapshot = buildActiveBranchSnapshot(branch, model, snapshotOptions);
-		this.#snapshotCache = { sessionId, leafId, model, pruneMark, retainedBudget, snapshot };
+		const snapshot = buildActiveBranchSnapshot(manager.getBranch(), model, snapshotOptions);
+		this.#snapshotCache = { sessionId, leafId, model, bodyRevision, retainedBudget, snapshot };
 		return snapshot;
 	}
 	/** Unified retrieval view spanning only the lineage-authorized `archiveChain` files overlapping `hint` plus the live branch. */

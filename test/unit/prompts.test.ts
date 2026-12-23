@@ -100,6 +100,23 @@ function reply(content: AssistantMessage["content"], extra: Partial<AssistantMes
 	return { role: "assistant", content, model: "m1", stopReason: "stop", timestamp: 0, ...extra } as AssistantMessage;
 }
 
+test("side requests quote a custom message as a host shake left it, while its original stays readable", () => {
+	const answer = turnEntries("t1", 0, { user: "go", answer: "done" });
+	const note = (content: string) => ({ type: "custom_message", id: "note", timestamp: iso(T0 - 1), customType: "report", content, display: true });
+	const branch = [note("intro SHAKEN-OUT-BLOCK outro"), ...answer];
+	const snapshot = buildActiveBranchSnapshot(branch, undefined, { modelBranch: [note("intro [block elided] outro"), ...answer] });
+	const sliceTurns = snapshot.turns;
+	const requests = [
+		buildL1FoldRequest({ sliceTurns, headTurns: [], priorSegments: [], targetTokens: 100 }),
+		buildRangeSummaryRequest({ items: sliceTurns.map(turn => ({ kind: "turn" as const, turn })), targetTokens: 100 }),
+	];
+	for (const request of requests) {
+		expect(JSON.stringify(request)).toContain("intro [block elided] outro");
+		expect(JSON.stringify(request)).not.toContain("SHAKEN-OUT-BLOCK");
+	}
+	for (const omitThinking of [false, true]) expect(projectRecordText(snapshot.records[0]!, omitThinking)).toContain("SHAKEN-OUT-BLOCK");
+});
+
 describe("renderTurnAsQuotedTranscript", () => {
 	test("renders prose verbatim, tool calls with arguments, and tool results as quoted text", () => {
 		const [turn] = turnsOf({ id: "t1", user: "Please inspect src/lease.ts", answer: "The lease epoch lives in src/lease.ts:42." });

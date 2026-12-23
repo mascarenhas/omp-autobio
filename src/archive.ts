@@ -10,7 +10,7 @@ import { closeSync, lstatSync, openSync, readdirSync, readSync, realpathSync, st
 import { dirname, isAbsolute, join } from "node:path";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { type BranchEntryLike, buildActiveBranchSnapshot, isRecord } from "./branch.ts";
+import { type BranchEntryLike, buildActiveBranchSnapshot, isRecord, projectRecordText } from "./branch.ts";
 import type {
 	ActiveBranchSnapshot,
 	AutobioArchiveEntry,
@@ -62,8 +62,10 @@ const MAX_LINEAGE_DEPTH = 64;
 const HEADER_READ_BYTES = 16 * 1024;
 
 function compactArchiveRecord(record: BranchMessageRecord): BranchMessageRecord {
-	// Retrieval (`search`, `read`, `scout`) reads only metadata + `plainText`; drop heavy raw
-	// message payloads (e.g. inline base64 images or giant tool JSON) to keep RAM bounded.
+	// Retrieval (`search`, `read`, `scout`) reads only metadata and text; drop heavy raw message
+	// payloads (e.g. inline base64 images or giant tool JSON) to keep RAM bounded. The filtered text
+	// depends on that payload (refusals, unfiltered retrieval results), so it is taken first.
+	const filteredText = projectRecordText(record, true) ?? "";
 	return {
 		entryId: record.entryId,
 		branchIndex: record.branchIndex,
@@ -76,6 +78,7 @@ function compactArchiveRecord(record: BranchMessageRecord): BranchMessageRecord 
 		estimatedTokens: record.estimatedTokens,
 		toolsUsed: record.toolsUsed,
 		plainText: record.plainText,
+		filteredText: filteredText === record.plainText ? record.plainText : filteredText,
 	};
 }
 

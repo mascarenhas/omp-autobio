@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { setContextHistoryIndex } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { buildSessionContext, getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { lastModelChangeRole, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -43,6 +44,20 @@ function makeTmpDir(): string {
 	const dir = mkdtempSync(join(tmpdir(), "omp-autobio-rollover-"));
 	tempDirs.push(dir);
 	return dir;
+}
+
+/**
+ * A real host session in `dir`. Never `SessionManager.create`: it has no `suppressBreadcrumb`, so it would
+ * overwrite the developer's own `omp --continue` breadcrumb for this terminal.
+ */
+function openEmptySession(dir: string): Promise<SessionManager> {
+	const file = join(dir, "2026-12-22T00-00-00-000Z_source.jsonl");
+	writeSessionJsonl(file, "source", dir, []);
+	return SessionManager.open(file, undefined, undefined, {
+		throwIfMissing: true,
+		initialCwd: dir,
+		suppressBreadcrumb: true,
+	});
 }
 
 afterEach(() => {
@@ -1772,6 +1787,399 @@ describe("rollover & archiveChain", () => {
 				preset: "deep-work",
 				roles: { default: "anthropic/claude-sonnet-4-5:high" },
 			});
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	test("v0.3.7 (omp 19.8.11 parity): host prunes keep folded memories applied, originals retrievable, and survive rollover", async () => {
+		const dir = makeTmpDir();
+		const sm = await openEmptySession(dir);
+		const readTurn = (n: number, original: string): { user: string; result: string; reply: string } => {
+			const [question, answer] = makeTurnEntries(n, `Turn ${n}`, `Answer ${n}`);
+			const reply = answer!.message as unknown as AssistantMessage;
+			const ts = reply.timestamp;
+			const user = sm.appendMessage(question!.message as never);
+			sm.appendMessage({
+				...reply,
+				content: [{ type: "toolCall", id: `call-${n}`, name: "read", arguments: { path: "NOTES.md" } }],
+				stopReason: "toolUse",
+			});
+			const result = sm.appendMessage({
+				role: "toolResult",
+				toolCallId: `call-${n}`,
+				toolName: "read",
+				content: [{ type: "text", text: original }],
+				isError: false,
+				timestamp: ts + 1,
+			});
+			return { user, result, reply: sm.appendMessage({ ...reply, timestamp: ts + 2 }) };
+		};
+		const original1 = `ORIGINAL-ONE ${"first draft ".repeat(200)}`;
+		const original2 = `ORIGINAL-TWO ${"second draft ".repeat(200)}`;
+		const t1 = readTurn(1, original1);
+		const t2 = readTurn(2, original2);
+		// One host pass (`SessionMaintenance.#pruneStaleToolResults`) pruning a turn that gets folded and one that is kept.
+		await sm.appendShakeDelta({
+			at: Date.now(),
+			ops: [
+				{ kind: "prune", entryId: t1.result, toolCallId: "call-1", notice: "[pruned one]" },
+				{ kind: "prune", entryId: t2.result, toolCallId: "call-2", notice: "[pruned two]" },
+			],
+		});
+		const segment: FoldSegment = {
+			id: "L1-001",
+			level: 1,
+			startEntryId: t1.user,
+			endEntryId: t1.reply,
+			startTurn: 1,
+			endTurn: 1,
+			startTimestamp: Date.UTC(2026, 11, 6, 0, 1, 0),
+			endTimestamp: Date.UTC(2026, 11, 6, 0, 1, 1),
+			rawTokens: 800,
+			summaryTokens: 40,
+			toolsUsed: ["read"],
+			authoredByModel: `${MODEL.provider}/${MODEL.id}`,
+			summary: "Memory of turn 1.",
+			createdAt: Date.UTC(2026, 11, 6, 0, 2, 0),
+		};
+		sm.appendCustomEntry(STATE_ENTRY_TYPE, {
+			...createEmptyAutobioState(),
+			segments: [segment],
+			nextSeq: 2,
+			commitLeafEntryId: t2.reply,
+			prefixGeneration: 1,
+		});
+		await sm.flush();
+
+		const branch = sm.getBranch() as unknown as BranchEntryLike[];
+		const snapshot = buildActiveBranchSnapshot(branch, MODEL, {
+			modelBranch: sm.getModelBranchView() as unknown as BranchEntryLike[],
+		});
+		const compiled = compileContextView({ messages: sm.buildSessionContext().messages, snapshot, model: MODEL });
+		expect(compiled.failOpenReason).toBeUndefined();
+		expect(compiled.replacedSegmentIds).toEqual(["L1-001"]);
+		expect(JSON.stringify(compiled.messages)).toContain("[pruned two]");
+		expect(JSON.stringify(compiled.messages)).not.toContain("ORIGINAL-");
+		// Occupancy is priced as sent; retrieval reads the journal original, whichever reader policy applies.
+		const pruned = snapshot.records.find(r => r.entryId === t1.result)!;
+		expect(pruned.estimatedTokens).toBeLessThan(50);
+		for (const omitThinking of [false, true]) {
+			expect(readBranchPage(snapshot, { segmentId: "L1-001", maxChars: 20_000, omitThinking }).text).toContain("ORIGINAL-ONE");
+		}
+
+		const rolled = buildRolledOverSession({
+			sessionId: sm.getSessionId(),
+			sessionFile: sm.getSessionFile()!,
+			cwd: dir,
+			branch,
+			snapshot,
+		});
+		writeRolledOverSessionFile(rolled);
+		await sm.close();
+		const reopened = await SessionManager.open(rolled.newSessionFile, undefined, undefined, {
+			throwIfMissing: true,
+			initialCwd: dir,
+			suppressBreadcrumb: true,
+		});
+		try {
+			const sent = JSON.stringify(reopened.buildSessionContext().messages);
+			expect(sent).toContain("[pruned two]");
+			expect(sent).not.toContain("ORIGINAL-TWO");
+			const kept = reopened.getBranch();
+			expect(JSON.stringify(kept)).toContain("ORIGINAL-TWO");
+			// The op for the archived turn has no target in the successor and is not carried.
+			expect(JSON.stringify(kept)).not.toContain("[pruned one]");
+			const archived = await buildRetrievalSnapshot(
+				buildActiveBranchSnapshot(kept as unknown as BranchEntryLike[], MODEL),
+				new ArchiveCache(),
+				{ segmentId: "L1-001" },
+				{ liveSessionFile: rolled.newSessionFile },
+			);
+			for (const omitThinking of [false, true]) {
+				expect(readBranchPage(archived.snapshot, { segmentId: "L1-001", maxChars: 20_000, omitThinking }).text).toContain("ORIGINAL-ONE");
+			}
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	test("v0.3.7: `/shake thinking` keeps turn numbering, folded memories and archives intact around interrupted turns", async () => {
+		const dir = makeTmpDir();
+		const sm = await openEmptySession(dir);
+		let n = 0;
+		const append = (message: Record<string, unknown>): string =>
+			sm.appendMessage({ ...message, timestamp: Date.UTC(2026, 11, 6, 1, 0, n++) } as never);
+		const assistantFields = makeTurnEntries(1, "", "")[1]!.message as Record<string, unknown>;
+		const interrupted = (label: string, visible: string) => {
+			const user = append({ role: "user", content: `Q-${label}` });
+			const thinking = { type: "thinking", thinking: `REASONING-${label}` };
+			const content = visible ? [thinking, { type: "text", text: visible }] : [thinking];
+			const reply = append({ ...assistantFields, content, stopReason: "aborted" });
+			const note = sm.appendCustomMessageEntry("interrupted-thinking", `NOTE-${label}`, false, undefined, "agent");
+			return { user, reply, note };
+		};
+		const plain = (label: string) => ({
+			user: append({ role: "user", content: `Q-${label}` }),
+			reply: append({ ...assistantFields, content: [{ type: "text", text: `A-${label}` }] }),
+		});
+		const folded = [interrupted("1", "PARTIAL-1"), interrupted("2", "")];
+		const lastFolded = plain("3");
+		const kept = [interrupted("4", "PARTIAL-4"), interrupted("5", "")];
+		plain("6");
+		const turnsOf = (snapshot: ReturnType<typeof buildActiveBranchSnapshot>) => snapshot.turns.map(t => [t.turn, t.startEntryId]);
+		const viewOf = (m: SessionManager) =>
+			buildActiveBranchSnapshot(m.getBranch() as unknown as BranchEntryLike[], MODEL, {
+				modelBranch: m.getModelBranchView() as unknown as BranchEntryLike[],
+			});
+		const before = turnsOf(viewOf(sm));
+		expect(before.map(([turn]) => turn)).toEqual([1, 2, 3, 4, 5, 6]);
+		// What `SessionMaintenance.shake("thinking")` records for each interrupted turn.
+		await sm.appendShakeDelta({
+			at: Date.now(),
+			ops: [...folded, ...kept].flatMap(t => [
+				{ kind: "thinking" as const, entryId: t.reply },
+				{ kind: "suppressNote" as const, entryId: t.note },
+			]),
+		});
+		const shaken = viewOf(sm);
+		expect(turnsOf(shaken)).toEqual(before);
+		for (const id of [folded[0]!.note, folded[1]!.reply]) expect(shaken.records.find(r => r.entryId === id)!.estimatedTokens).toBe(0);
+
+		const segment = (id: string, startEntryId: string, endEntryId: string, startTurn: number, endTurn: number): FoldSegment => ({
+			id,
+			level: 1,
+			startEntryId,
+			endEntryId,
+			startTurn,
+			endTurn,
+			startTimestamp: Date.UTC(2026, 11, 6, 1, 0, 0),
+			endTimestamp: Date.UTC(2026, 11, 6, 1, 0, 30),
+			rawTokens: 100,
+			summaryTokens: 10,
+			toolsUsed: [],
+			authoredByModel: `${MODEL.provider}/${MODEL.id}`,
+			summary: `Memory ${id}.`,
+			createdAt: Date.UTC(2026, 11, 6, 2, 0, 0),
+		});
+		const firstFold = {
+			...createEmptyAutobioState(),
+			segments: [segment("L1-001", folded[0]!.user, lastFolded.reply, 1, 3)],
+			nextSeq: 2,
+			commitLeafEntryId: sm.getLeafId(),
+			prefixGeneration: 1,
+		};
+		sm.appendCustomEntry(STATE_ENTRY_TYPE, firstFold);
+		await sm.flush();
+		const snapshot = viewOf(sm);
+		const compiled = compileContextView({ messages: sm.buildSessionContext().messages, snapshot, model: MODEL });
+		expect(compiled.failOpenReason).toBeUndefined();
+		expect(compiled.replacedSegmentIds).toEqual(["L1-001"]);
+		expect(JSON.stringify(compiled.messages)).toContain("PARTIAL-4");
+		expect(JSON.stringify(compiled.messages)).not.toMatch(/PARTIAL-1|NOTE-|REASONING-/);
+
+		const rolled = buildRolledOverSession({
+			sessionId: sm.getSessionId(),
+			sessionFile: sm.getSessionFile()!,
+			cwd: dir,
+			branch: sm.getBranch() as unknown as BranchEntryLike[],
+			snapshot,
+		});
+		writeRolledOverSessionFile(rolled);
+		await sm.close();
+		const reopened = await SessionManager.open(rolled.newSessionFile, undefined, undefined, {
+			throwIfMissing: true,
+			initialCwd: dir,
+			suppressBreadcrumb: true,
+		});
+		try {
+			// The host keeps an aborted reply only next to its note, so both the note and its suppression must be carried.
+			const sent = JSON.stringify(reopened.buildSessionContext().messages);
+			expect(sent).toContain("PARTIAL-4");
+			expect(sent).not.toMatch(/NOTE-|REASONING-/);
+			const successor = viewOf(reopened);
+			expect(turnsOf(successor)).toEqual(before.slice(3));
+			const archived = await buildRetrievalSnapshot(successor, new ArchiveCache(), { segmentId: "L1-001" }, { liveSessionFile: rolled.newSessionFile });
+			expect(archived.missingArchives).toEqual([]);
+			expect(readBranchPage(archived.snapshot, { segmentId: "L1-001", maxChars: 20_000 }).text).toMatch(/PARTIAL-1[\s\S]*NOTE-1[\s\S]*NOTE-2/);
+			// A later fold over the carried interrupted turns still applies (a note opens the turn after its reply).
+			const later = {
+				...successor.state,
+				segments: [...successor.state.segments, segment("L1-002", kept[0]!.user, kept[1]!.reply, 4, 5)],
+				nextSeq: 3,
+			};
+			const refolded = compileContextView({ messages: reopened.buildSessionContext().messages, snapshot: successor, state: later, model: MODEL });
+			expect(refolded.failOpenReason).toBeUndefined();
+			expect(refolded.replacedSegmentIds).toEqual(["L1-001", "L1-002"]);
+			expect(JSON.stringify(refolded.messages)).not.toContain("PARTIAL-4");
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	test("v0.3.7: a fold over failed replies still applies once the host rebuilds the context without them", async () => {
+		const sm = await openEmptySession(makeTmpDir());
+		const reply = makeTurnEntries(1, "", "")[1]!.message as unknown as AssistantMessage;
+		let ts = reply.timestamp;
+		const ask = (content: string) => sm.appendMessage({ role: "user", content, timestamp: ts++ });
+		const first = ask("Q1");
+		sm.appendMessage({ ...reply, content: [{ type: "text", text: "PARTIAL" }], stopReason: "aborted", timestamp: ts++ });
+		ask("Q2");
+		sm.appendMessage({
+			...reply,
+			content: [{ type: "toolCall", id: "call-failed", name: "read", arguments: {} }],
+			stopReason: "error",
+			errorMessage: "connection lost",
+			timestamp: ts++,
+		});
+		const result = sm.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-failed",
+			toolName: "read",
+			content: [{ type: "text", text: "not executed" }],
+			isError: true,
+			timestamp: ts++,
+		});
+		ask("Q3");
+		const commitLeafEntryId = sm.appendMessage({ ...reply, content: [{ type: "text", text: "done" }], timestamp: ts++ });
+		const segment: FoldSegment = {
+			id: "L1-001",
+			level: 1,
+			startEntryId: first,
+			endEntryId: result,
+			startTurn: 1,
+			endTurn: 2,
+			startTimestamp: 1,
+			endTimestamp: 2,
+			rawTokens: 100,
+			summaryTokens: 10,
+			toolsUsed: ["read"],
+			authoredByModel: `${MODEL.provider}/${MODEL.id}`,
+			summary: "Memory of two failed turns.",
+			createdAt: 3,
+		};
+		const state = { ...createEmptyAutobioState(), segments: [segment], nextSeq: 2, commitLeafEntryId, prefixGeneration: 1 };
+		const snapshot = buildActiveBranchSnapshot(sm.getBranch() as unknown as BranchEntryLike[], MODEL);
+		const messages = sm.buildSessionContext().messages;
+		expect(messages.map(message => message.role)).toEqual(["user", "user", "user", "assistant"]);
+		// As `ExtensionRunner.emitContext` does before the first `context` handler.
+		for (const [index, message] of messages.entries()) setContextHistoryIndex(message, index);
+		const compiled = compileContextView({ messages, snapshot, state, model: MODEL });
+		expect(compiled.failOpenReason).toBeUndefined();
+		expect(compiled.messages!.map(message => message.role)).toEqual(["user", "user", "assistant"]);
+		// A successful reply missing from the request is still someone else's rewrite, never the host's.
+		const tampered = compileContextView({
+			messages: messages.slice(0, -1),
+			snapshot,
+			state: { ...state, segments: [{ ...segment, endEntryId: commitLeafEntryId, endTurn: 3 }] },
+			model: MODEL,
+		});
+		expect(tampered.failOpenReason).toContain("is missing from this request");
+		await sm.close();
+	});
+
+	test("v0.3.7: archived turns keep their text and the reader policy that applied to them live", async () => {
+		const dir = makeTmpDir();
+		const sm = await openEmptySession(dir);
+		const [question, answer] = makeTurnEntries(1, "Turn 1", "Answer 1");
+		const reply = answer!.message as unknown as AssistantMessage;
+		const user = sm.appendMessage(question!.message as never);
+		const calls = ["read", "autobio_search"].map(name => ({ type: "toolCall" as const, id: `call-${name}`, name, arguments: {} }));
+		sm.appendMessage({ ...reply, content: calls, stopReason: "toolUse" });
+		for (const [toolName, text] of [["read", "FILE-BODY"], ["autobio_search", "QUOTED-REASONING"]] as const) {
+			sm.appendMessage({
+				role: "toolResult",
+				toolCallId: `call-${toolName}`,
+				toolName,
+				content: [{ type: "text", text }],
+				isError: false,
+				timestamp: reply.timestamp + 1,
+			});
+		}
+		const refused = sm.appendMessage({
+			...reply,
+			content: [{ type: "text", text: "REFUSED-TEXT" }],
+			stopReason: "error",
+			errorMessage: "Refusal (reasoning_extraction)",
+			timestamp: reply.timestamp + 2,
+		});
+		for (const entry of makeTurnEntries(2, "Turn 2", "Answer 2")) sm.appendMessage(entry.message as never);
+		sm.appendCustomEntry(STATE_ENTRY_TYPE, {
+			...createEmptyAutobioState(),
+			segments: [
+				{
+					id: "L1-001",
+					level: 1,
+					startEntryId: user,
+					endEntryId: refused,
+					startTurn: 1,
+					endTurn: 1,
+					startTimestamp: 1,
+					endTimestamp: 2,
+					rawTokens: 100,
+					summaryTokens: 10,
+					toolsUsed: ["read"],
+					authoredByModel: `${MODEL.provider}/${MODEL.id}`,
+					summary: "Memory of turn 1.",
+					createdAt: 3,
+				},
+			],
+			nextSeq: 2,
+			commitLeafEntryId: sm.getLeafId(),
+			prefixGeneration: 1,
+		});
+		await sm.flush();
+		const branch = sm.getBranch() as unknown as BranchEntryLike[];
+		const live = buildActiveBranchSnapshot(branch, MODEL);
+		const rolled = buildRolledOverSession({
+			sessionId: sm.getSessionId(),
+			sessionFile: sm.getSessionFile()!,
+			cwd: dir,
+			branch,
+			snapshot: live,
+		});
+		writeRolledOverSessionFile(rolled);
+		await sm.close();
+		const archived = await buildRetrievalSnapshot(
+			buildActiveBranchSnapshot(rolled.entries as unknown as BranchEntryLike[], MODEL),
+			new ArchiveCache(),
+			{ segmentId: "L1-001" },
+			{ liveSessionFile: rolled.newSessionFile },
+		);
+		expect(archived.missingArchives).toEqual([]);
+		for (const omitThinking of [false, true]) {
+			const read = (s: typeof live) => readBranchPage(s, { segmentId: "L1-001", maxChars: 20_000, omitThinking }).text;
+			const text = read(archived.snapshot);
+			expect(text).toBe(read(live));
+			expect(text).toContain("FILE-BODY");
+			expect(text.includes("QUOTED-REASONING")).toBe(!omitThinking);
+			expect(text.includes("REFUSED-TEXT")).toBe(!omitThinking);
+		}
+	});
+
+	test("v0.3.7 (omp 19.8.11 parity): rollover keeps role edits recorded on no preset (`preset: null` with roles)", async () => {
+		const dir = makeTmpDir();
+		const sm = await openEmptySession(dir);
+		for (const entry of makeTurnEntries(1, "Turn 1", "Answer 1")) sm.appendMessage(entry.message as never);
+		sm.appendModelPreset({ roles: { smol: "anthropic/claude-haiku-5-5" } });
+		await sm.flush();
+		const branch = sm.getBranch() as unknown as BranchEntryLike[];
+		const rolled = buildRolledOverSession({
+			sessionId: sm.getSessionId(),
+			sessionFile: sm.getSessionFile()!,
+			cwd: dir,
+			branch,
+			snapshot: buildActiveBranchSnapshot(branch, MODEL),
+		});
+		writeRolledOverSessionFile(rolled);
+		await sm.close();
+		const reopened = await SessionManager.open(rolled.newSessionFile, undefined, undefined, {
+			throwIfMissing: true,
+			initialCwd: dir,
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(reopened.getModelPreset()).toEqual({ roles: { smol: "anthropic/claude-haiku-5-5" } });
 		} finally {
 			await reopened.close();
 		}

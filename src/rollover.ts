@@ -20,6 +20,7 @@ import { dirname, join, resolve } from "node:path";
 import { CURRENT_SESSION_VERSION, type SessionHeader, type SessionTitleSource } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { mintSessionId } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import { getLatestTodoPhasesFromEntries, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import {
 	type BranchEntryLike,
@@ -257,6 +258,35 @@ function extractCarriedSettingsEntries(
 		// an older `sampling_change` left on the branch from a prior rollover.
 	} else {
 		pushClone(branchSamplingChange);
+	}
+	return out;
+}
+
+/**
+ * The host's branch-local model-view edits (`/shake`, stale-result prunes) that still target a copied
+ * turn. Copied turns keep their journal originals, so without these the successor would send the
+ * unpruned results again. `marker` is dropped: it reports savings of the whole source pass.
+ */
+function carriedShakeDeltas(
+	branch: readonly BranchEntryLike[],
+	copiedEntryIds: ReadonlySet<string>,
+): Array<Record<string, unknown>> {
+	const out: Array<Record<string, unknown>> = [];
+	for (const entry of branch) {
+		const raw = entry as unknown as Record<string, unknown>;
+		if (raw.type !== "custom" || raw.customType !== SHAKE_DELTA_TYPE || !isRecord(raw.data)) continue;
+		const { at, ops, anchor } = raw.data;
+		if (!Array.isArray(ops)) continue;
+		// An exchange edit rewrites the call and its result together; turn units never part the two.
+		const kept = ops.filter(op => isRecord(op) && copiedEntryIds.has(String(op.entryId)));
+		if (kept.length === 0) continue;
+		const keepsAnchor = isRecord(anchor) && copiedEntryIds.has(String(anchor.entryId));
+		out.push({
+			type: "custom",
+			customType: SHAKE_DELTA_TYPE,
+			timestamp: raw.timestamp,
+			data: structuredClone({ at, ops: kept, ...(keepsAnchor ? { anchor } : {}) }),
+		});
 	}
 	return out;
 }
@@ -586,6 +616,8 @@ export function buildRolledOverSession(source: RolloverSourceSession): BuiltRoll
 		}
 	}
 	flushPendingArchiveBlock();
+	// Deltas only edit entries before them, so they follow every copied turn, in source order.
+	for (const delta of carriedShakeDeltas(branch, copiedEntryIds)) appendNew(delta);
 
 	// 4. Canonical final todo snapshot appended AFTER copied turns so older Tail todo toolResults
 	// never shadow a later manual edit or clear (`getLatestTodoPhasesFromEntries` scans backward).

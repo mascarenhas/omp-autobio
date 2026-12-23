@@ -1,6 +1,6 @@
 # `omp-autobio`
 
-Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.8.4`).
+Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.8.11`).
 
 Instead of clearing sessions or replacing history with a third-person compaction summary, `omp-autobio` keeps one continuous, lossless JSONL trajectory and compiles each model request into three regions: a slow-changing **Foundation Head**, a first-person **Autobiographical Middle** written by the active model itself, and a verbatim **Tail**.
 
@@ -33,7 +33,7 @@ Compiled request view (ephemeral, rebuilt in the `context` hook)
 
 ### Design invariants
 
-- **Lossless JSONL history:** `omp-autobio` never writes a native `type: "compaction"` entry and disables host auto-compaction and destructive pruning while active. Raw turns remain intact across `/resume`, `/branch`, and `/tree`.
+- **Lossless JSONL history:** `omp-autobio` never writes a native `type: "compaction"` entry and disables host auto-compaction and destructive pruning while active. Raw turns remain intact across `/resume`, `/branch`, and `/tree`. Stale-read prunes and `/shake` edits that `omp` recorded earlier (before you enabled it, or in the session a fork started from) stay in effect, including after `/autobio roll`, and their originals remain searchable.
 - **Same-model voice:** Fold summaries are always written by the exact active session model object (`ctx.model`). If that model cannot run, the fold aborts without silently substituting another model.
 - **Zero hindsight bias:** A fold call sees only a neutral first-person framing (with an optional static persona label), optional locked Head turns, earlier segments, and the raw span or older segments being folded. It never sees the Tail, newer segments, live `context_notes`, the mutable Core Identity Profile body, or an `autobio_fold` rollover `note`.
 - **Preflighted, atomic, CAS-committed swaps:** Context measurement anchors to valid post-fold provider usage when available and falls back to the model-aware host `Tokenizer` (`countTokensExact`, falling back to `o200k` when unnamed), which also gates fold admission against `maxInputTokensPerPass` and 90% of `effectiveBudget` (`input + output reserve`). Behind downstream bridges that materially shed older tool-result bodies (`localCompiledTokens - compiledTokens` at least `20%` of local compiled context and at least `rawMiddleAutoFoldFloor`), soft and automatic folding also trigger once local raw occupancy reaches threshold with enough unfolded Middle (`rawMiddleAutoFoldFloor`), preserving first-person narrative memory before raw tool outputs disappear from active context; hard-threshold warnings and mid-loop nudges follow the primary compiled context estimate (`compiledTokens`, provider-anchored when available else tokenizer) and never the bridge raw-Middle override. Fold cycles are atomic: any `error`, `blocked`, `aborted`, or `stale` step rolls back the entire cycle (only `unfit` preserves earlier valid passes). Finished folds activate at the next prompt boundary; mid tool loop a staged fold activates early at `hardThresholdTokens` only for unsigned `openai-completions` loops (Anthropic, Bedrock, Google, Responses, and any `prefixBinding` model always wait for the loop to close).
@@ -41,7 +41,7 @@ Compiled request view (ephemeral, rebuilt in the `context` hook)
 
 ## Installation and enabling
 
-Requires [`omp` `19.8.4`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.4) and Bun.
+Requires [`omp` `19.8.11`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.11) and Bun.
 Run directly from a local checkout:
 
 ```bash
@@ -290,4 +290,4 @@ Options:
 | `--report <path>` | *(none)* | Write the JSON audit report to `<path>`. |
 | `--keep-tmp` | `false` | Keep the scratch directory after a passing run (failing runs always keep it). |
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.8.4 target).
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.8.11 target).

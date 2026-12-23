@@ -283,12 +283,18 @@ export interface BranchMessageRecord {
 	customType?: string;
 	/** Optional human-readable label carried on an `autobio-pin` entry's `details.label`. */
 	pinLabel?: string;
-	/** Raw message object as persisted in the session entry. */
+	/** Message as the model reads it: the persisted object, or the host's pruned/shaken projection of it. */
 	message: unknown;
+	/** The persisted original, set only when a host shake delta rewrote `message`; retrieval reads this one. */
+	rawMessage?: unknown;
+	/** A host shake left nothing of this entry for the model: an emptied note, or a failed turn stripped of its reasoning. */
+	suppressed?: true;
 	estimatedTokens: number;
 	toolsUsed: string[];
-	/** Plain searchable text extracted from this entry. */
+	/** Plain searchable text of the persisted original. */
 	plainText: string;
+	/** `plainText` under the reasoning-omitting reader policy, kept only where `message` was dropped (archives). */
+	filteredText?: string;
 }
 
 export interface ActiveBranchSnapshot {

@@ -327,6 +327,76 @@ describe("compileContextView: folding", () => {
 		expect(tailOnly.failOpenReason).toContain("entry u1 (user) is missing");
 	});
 
+	describe("failed replies the host leaves out of a rebuilt context", () => {
+		const branch: Entry[] = [
+			user("u1", 10, "first"),
+			assistant("p1", 11, [text("PARTIAL")], { stopReason: "aborted" }),
+			user("u2", 20, "second"),
+			assistant("f2", 21, [call("cf")], { stopReason: "error" }),
+			toolResult("r2", 22, "cf", "NOT-EXECUTED"),
+			user("u3", 30, "third"),
+			assistant("a3", 31, [text("answer")]),
+			user("u4", 40, "fourth"),
+		];
+		const without = (...ids: string[]) => branch.filter(entry => !ids.includes(entry.id));
+		/** Compiles what the host sends for `hostEntries` after an earlier `context` handler edited it. */
+		const compile = (hostEntries: Entry[], edit: (messages: AgentMessage[]) => void = () => {}, journal = branch) => {
+			const messages = requestFor(hostEntries);
+			// `ExtensionRunner.emitContext` numbers every message before the first handler runs.
+			for (const [index, message] of messages.entries()) setContextHistoryIndex(message, index);
+			edit(messages);
+			const state = stateWith({ segments: [segment("L1-001", "u1", "r2")], nextSeq: 2, commitLeafEntryId: "u4" });
+			return compileContextView({ messages, snapshot: buildActiveBranchSnapshot(journal), state });
+		};
+
+		test("fold when the host dropped them, and when it still sends them", () => {
+			for (const hostEntries of [without("p1", "f2", "r2"), without("p1"), branch]) {
+				const result = compile(hostEntries);
+				expect(result.failOpenReason).toBeUndefined();
+				expect(roles(result.messages)).toEqual(["user", "user", "assistant", "user"]);
+			}
+			// A handler's edits elsewhere say nothing about the missing replies.
+			const elsewhere = compile(without("p1", "f2", "r2"), messages => {
+				messages.splice(0, 0, { role: "user", content: "injected", timestamp: 1 });
+				messages.splice(-2, 1);
+			});
+			expect(elsewhere.replacedSegmentIds).toEqual(["L1-001"]);
+		});
+
+		const note = customMessage("n1", 12, "interrupted-thinking", "what I was thinking");
+		const withNote = [...branch.slice(0, 2), note, ...branch.slice(2)];
+		const cases: [string, Entry[], (messages: AgentMessage[]) => void][] = [
+			["excluded", branch, m => Object.assign(m[1]!, { excludeFromContext: true })],
+			["redacted in place", branch, m => Object.assign(m[1]!, { content: [text("[redacted]")] })],
+			["turned into another role", branch, m => Object.assign(m[1]!, { role: "user", content: "[redacted]", timestamp: 1 })],
+			["replaced by a new message", branch, m => m.splice(1, 1, { role: "user", content: "[redacted]", timestamp: 1 })],
+			["deleted", branch, m => m.splice(1, 1)],
+			["deleted beside the note that made the host keep it", withNote, m => m.splice(1, 1)],
+		];
+		test.each(cases)("fail open when an earlier handler left the reply %s", (_what, journal, edit) => {
+			const result = compile(journal, edit, journal);
+			expect(result.messages).toBeUndefined();
+			expect(result.failOpenReason).toContain("entry p1 (assistant)");
+		});
+
+		test("fail open when a handler touched only a failed call's result, or the request carries no numbering", () => {
+			for (const edit of [
+				(m: AgentMessage[]) => void m.splice(4, 1),
+				(m: AgentMessage[]) => void Object.assign(m[4]!, { content: [text("[redacted]")] }),
+			]) {
+				expect(compile(branch, edit).failOpenReason).toContain("entry r2 (toolResult)");
+			}
+			const unnumbered = compile(without("p1", "f2", "r2"), m => m.splice(0, m.length, ...structuredClone(m)));
+			expect(unnumbered.failOpenReason).toContain("entry p1 (assistant)");
+		});
+
+		test("fail open when the reply missing from the host's own request had succeeded", () => {
+			const succeeded = branch.map(entry => (entry.id === "p1" ? assistant("p1", 11, [text("complete")]) : entry));
+			const result = compile(succeeded.filter(entry => entry.id !== "p1"), undefined, succeeded);
+			expect(result.failOpenReason).toContain("entry p1 (assistant)");
+		});
+	});
+
 	test("never reintroduces history an earlier context handler removed", () => {
 		const branch = conversation();
 		const snapshot = buildActiveBranchSnapshot(branch);
@@ -410,6 +480,7 @@ describe("compileContextView: folding", () => {
 		const retried = { ...structuredClone(messages[3]!), timestamp: at(12.5), retryRecovery: { kind: "retry" } };
 		// Live: the dangling turn is absent, and a superseded retry attempt is still in memory.
 		const live = [messages[0]!, messages[2]!, retried as AgentMessage, messages[3]!, messages[4]!];
+		for (const [index, message] of live.entries()) setContextHistoryIndex(message, index);
 
 		const state = stateWith({ segments: [segment("L1-001", "u1", "a1")], nextSeq: 2, commitLeafEntryId: "u2" });
 		const result = compileContextView({ messages: live, snapshot: buildActiveBranchSnapshot(branch), state });

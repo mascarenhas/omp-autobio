@@ -38,6 +38,12 @@ export interface SnapshotBuildOptions {
 	retainedMessageTokenBudget?: number;
 	/** Explicit source active-region start entry ID (used when reconstructing rolled-over archives). */
 	activeStartEntryId?: string;
+	/**
+	 * `branch` as the model reads it (`SessionManager.getModelBranchView()`): same entries at the same
+	 * indices, with the host's branch-local `/shake` and stale-result prune deltas applied. The journal
+	 * keeps the originals, so without this view a pruned turn never matches the live request.
+	 */
+	modelBranch?: readonly BranchEntryLike[];
 }
 import type {
 	ActiveBranchSnapshot,
@@ -267,7 +273,7 @@ export function estimateMessageTokens(
 }
 
 /** Searchable text of one message: prose, tool calls as `[tool_call name] {args}`, tool results; no thinking. */
-function extractPlainText(message: Record<string, unknown>): string {
+export function extractPlainText(message: Record<string, unknown>): string {
 	if (message.role === "branchSummary" || message.role === "compactionSummary") {
 		return typeof message.summary === "string" ? message.summary : "";
 	}
@@ -565,7 +571,9 @@ export function projectToolResultMessage(message: Record<string, unknown>, omitT
  * tool results from non-Claude or pre-`v0.3.1` turns.
  */
 export function projectRecordText(record: BranchMessageRecord, omitThinking: boolean): string | undefined {
+	// `plainText` and `rawMessage` hold the journal original: retrieval is lossless across host prunes.
 	if (!omitThinking) return record.plainText.length > 0 ? record.plainText : undefined;
+	if (record.filteredText !== undefined) return record.filteredText.length > 0 ? record.filteredText : undefined;
 	if (record.entryType === "custom_message" && record.customType === INTERRUPTED_THINKING_CUSTOM_TYPE) {
 		return undefined;
 	}
@@ -573,7 +581,7 @@ export function projectRecordText(record: BranchMessageRecord, omitThinking: boo
 		const cleaned = stripSnapcompactThinking(stripLeadingThinkTags(record.plainText));
 		return cleaned.length > 0 ? cleaned : undefined;
 	}
-	const message = record.message;
+	const message = record.rawMessage ?? record.message;
 	if (isRecord(message)) {
 		if (message.role === "assistant") {
 			if (isProviderRefusalMessage(message)) return undefined;
@@ -1234,6 +1242,7 @@ export function buildActiveBranchSnapshot(
 	const entryIndexById = new Map<string, number>();
 	const records: BranchMessageRecord[] = [];
 	const archiveAnchors: ArchiveAnchorRecord[] = [];
+	const modelBranch = options?.modelBranch ?? branch;
 	for (let i = activeStartIndex; i < branch.length; i++) {
 		const entry = branch[i]!;
 		entryIndexById.set(entry.id, i);
@@ -1245,9 +1254,17 @@ export function buildActiveBranchSnapshot(
 			}
 			continue;
 		}
+		// The journal alone decides which entries are records and how they group into turns, so numbering is
+		// the same live, rolled over and archived. The model view only changes what a record says and costs.
 		const replay = entryMessage(entry, branch[i + 1]);
 		if (!replay) continue;
-		const message = replay.message as Record<string, unknown>;
+		const original = replay.message as Record<string, unknown>;
+		const modelEntry = modelBranch[i]!;
+		const projected = modelEntry === entry ? replay : entryMessage(modelEntry, modelBranch[i + 1]);
+		const message = (projected?.message ??
+			(modelEntry.type === "message"
+				? (modelEntry as unknown as Record<string, unknown>).message
+				: { ...original, content: "", excludeFromContext: true })) as Record<string, unknown>;
 		const pricedMessage =
 			model && omitsQuotedThinking(model) && isUnfilteredRetrievalToolResult(message)
 				? projectToolResultMessage(message, true)
@@ -1256,9 +1273,12 @@ export function buildActiveBranchSnapshot(
 			entryId: entry.id,
 			branchIndex: i,
 			...replay,
+			message,
+			...(message === original ? {} : { rawMessage: original }),
+			...(projected ? {} : { suppressed: true }),
 			estimatedTokens: estimateMessageTokens(pricedMessage, model),
-			toolsUsed: toolCallNames(message),
-			plainText: extractPlainText(message),
+			toolsUsed: toolCallNames(original),
+			plainText: extractPlainText(original),
 		});
 	}
 	const turns = groupTurnUnits(records, archiveAnchors);

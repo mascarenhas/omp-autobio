@@ -885,7 +885,111 @@ const unlockHeadScenario: Scenario = {
 	},
 };
 
-const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge, rollover, fileMentionFold, unlockHeadScenario];
+const lateEnablePrune: Scenario = {
+	id: "late-enable-prune",
+	title: "enabling after the host pruned a stale read (branch-local shake delta): the prune survives /autobio roll, folding does not fail open, and the original stays retrievable",
+	async run(c, k) {
+		const config = {
+			budgetTokens: 9_600,
+			tailTokens: 900,
+			softThresholdRatio: 0.56,
+			autoThresholdRatio: 0.9,
+			targetRatio: 0.46,
+			minSummaryTokens: 100,
+			maxSummaryTokens: 400,
+		};
+		writeWorkspaceConfig(c, { enabled: false, ...config });
+		const notes = join(c.repo, "NOTES.md");
+		writeFileSync(notes, `STALE-READ-NEEDLE-4410\n${"first draft line\n".repeat(30)}`);
+		c.mock.setScript({
+			rules: [
+				{ when: isFold, reply: foldReply },
+				{ when: r => r.last.startsWith("user:") && r.last.includes("read the notes"), reply: { tools: [tool("read", { path: "NOTES.md" })] } },
+				{
+					when: r => r.last.startsWith("user:") && r.last.includes("recall the first draft"),
+					times: 1,
+					reply: { tools: [tool("autobio_search", { query: "STALE-READ-NEEDLE-4410" })] },
+				},
+			],
+			default: { text: "Acknowledged." },
+		});
+
+		// Autobio is off: the host's own stale-read pass prunes the first read once the second one lands.
+		k.eq((await runOmp(c, "Turn 1. Please read the notes. NEEDLE-T1", { args: MINIMAL_ARGS })).code, 0, "turn 1 exit code");
+		writeFileSync(notes, `FRESH-READ-NEEDLE-5520\n${"second draft line\n".repeat(30)}`);
+		k.eq((await runOmp(c, "Turn 2. Again, read the notes. NEEDLE-T2", { args: MINIMAL_ARGS })).code, 0, "turn 2 exit code");
+		const [sessionFile] = sessionFiles(c);
+		const before = readSession(sessionFile!);
+		k.ok(before.entries.some(e => e.type === "custom" && e.customType === "shake-delta-v1"), "host recorded the stale read as a branch-local shake delta");
+		k.ok(before.raw.includes("STALE-READ-NEEDLE-4410"), "host kept the original read in the journal");
+
+		k.eq((await runOmp(c, "/autobio enable", { args: MINIMAL_ARGS })).code, 0, "enable exit code");
+		const roll = await runOmp(c, "/autobio roll --force", { args: MINIMAL_ARGS });
+		k.ok(roll.stdout.includes("Rolled over"), `/autobio roll report: ${roll.stdout.slice(0, 200)} ${roll.stderr.slice(0, 200)}`);
+		const rolledFile = sessionFiles(c).find(file => file !== sessionFile);
+		for (let t = 3; t <= 4; t++) {
+			const r = await runOmp(c, turnPrompt(t), { args: MINIMAL_ARGS });
+			k.eq(r.code, 0, `turn ${t} exit code`);
+			if (t > 3) continue;
+			k.ok(r.main[0]?.transcript.includes("FRESH-READ-NEEDLE-5520"), "rolled-over session still sends the fresh read");
+			k.ok(!r.main[0]?.transcript.includes("STALE-READ-NEEDLE-4410"), "rolled-over session does not resend the pruned read");
+		}
+		const fold = await runOmp(c, "/autobio fold --force", { args: MINIMAL_ARGS });
+		k.eq(fold.code, 0, "fold exit code");
+
+		const recall = await runOmp(c, "Turn 5. Please recall the first draft.", { args: MINIMAL_ARGS });
+		k.ok(!recall.stderr.includes("context view left unchanged"), `turn 5 must not fail open (stderr: ${recall.stderr.slice(0, 300)})`);
+		k.ok(recall.main[0]?.transcript.includes(`${MEMORY_MARKER}L1-001`), "turn 5 emits the L1-001 memory block on the wire");
+		k.ok(!recall.main[0]?.transcript.includes("NEEDLE-T3 "), "turn 5 replaced the raw folded turns");
+		k.ok(recall.main[1]?.last.includes("STALE-READ-NEEDLE-4410"), `autobio_search finds the pruned original: ${recall.main[1]?.last.slice(0, 300)}`);
+		const recorded = readSession(rolledFile!).entries;
+		const lastReplyId = recorded.findLast(e => e.type === "message" && e.message?.role === "assistant")?.id;
+		const fence = states(recorded).at(-1)?.anchorFenceEntryId;
+		k.ok(fence !== undefined && fence !== lastReplyId, "clean post-fold turn wrote no fail-open anchorFenceEntryId");
+	},
+};
+
+const resumeAfterAbort: Scenario = {
+	id: "resume-after-abort",
+	title: "a fold over an interrupted reply still applies after a resume, once the host stops sending that reply",
+	async run(c, k) {
+		writeWorkspaceConfig(c, {
+			enabled: true,
+			budgetTokens: 9_600,
+			tailTokens: 900,
+			softThresholdRatio: 0.56,
+			autoThresholdRatio: 0.9,
+			targetRatio: 0.46,
+			minSummaryTokens: 100,
+			maxSummaryTokens: 400,
+		});
+		c.mock.setScript({
+			rules: [
+				{ when: isFold, reply: foldReply },
+				{ when: r => r.last.startsWith("user:") && r.last.includes("Turn 1."), reply: { text: "PARTIAL-REPLY-T1" } },
+			],
+			default: { text: "Acknowledged." },
+		});
+		k.eq((await runOmp(c, turnPrompt(1), { args: MINIMAL_ARGS })).code, 0, "turn 1 exit code");
+		// The journal of a turn the user interrupted mid-reply (a headless run cannot press Esc).
+		const [sessionFile] = sessionFiles(c);
+		const { entries } = readSession(sessionFile!);
+		const reply = entries.find(e => e.type === "message" && e.message?.role === "assistant");
+		Object.assign(reply?.message ?? {}, { stopReason: "aborted", errorMessage: "Request was aborted" });
+		writeFileSync(sessionFile!, `${entries.map(e => JSON.stringify(e)).join("\n")}\n`);
+
+		const second = await runOmp(c, turnPrompt(2), { args: MINIMAL_ARGS });
+		k.ok(second.main[0]?.transcript.includes("NEEDLE-T1") && !second.main[0]?.transcript.includes("PARTIAL-REPLY-T1"), "host resumes without the interrupted reply");
+		k.eq((await runOmp(c, turnPrompt(3), { args: MINIMAL_ARGS })).code, 0, "turn 3 exit code");
+		k.eq((await runOmp(c, "/autobio fold --force", { args: MINIMAL_ARGS })).code, 0, "fold exit code");
+		const recall = await runOmp(c, turnPrompt(4), { args: MINIMAL_ARGS });
+		k.ok(!recall.stderr.includes("context view left unchanged"), `turn 4 compiled without failing open: ${recall.stderr.slice(0, 300)}`);
+		k.ok(recall.main[0]?.transcript.includes(`${MEMORY_MARKER}L1-001`), "turn 4 carries the memory block");
+		k.ok(!recall.main[0]?.transcript.includes("FILLER-T1-BEGIN"), "turn 4 replaced the raw interrupted turn");
+	},
+};
+
+const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge, rollover, fileMentionFold, unlockHeadScenario, lateEnablePrune, resumeAfterAbort];
 async function runScenario(scenario: Scenario, keep: boolean): Promise<{ ok: boolean; ms: number; failures: string[] }> {
 	const T = mkdtempSync(join(tmpdir(), `omp-autobio-e2e-${scenario.id}-`));
 	const c: Ctx = {

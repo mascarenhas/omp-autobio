@@ -3,6 +3,7 @@ import { renderMemorySegmentText } from "./align.ts";
 import {
 	countTokensExact,
 	estimateTokensFromText,
+	extractPlainText,
 	INTERRUPTED_THINKING_CUSTOM_TYPE,
 	isProviderRefusalErrorText,
 	isProviderRefusalMessage,
@@ -160,11 +161,13 @@ function renderRecord(record: BranchMessageRecord, maxToolResultChars: number, m
 		}
 	}
 	const label = record.customType ? `${record.role}: ${record.customType}` : record.role;
-	const rawBody =
+	// What the model was shown, not `plainText`: a side request must not bring back what a shake removed.
+	const text = isRecord(message) ? extractPlainText(message) : record.plainText;
+	const body =
 		maxThinkingChars <= 0 && (record.role === "branchSummary" || record.role === "compactionSummary")
-			? stripSnapcompactThinking(stripLeadingThinkTags(record.plainText))
-			: record.plainText;
-	pushBlock(out, label, elideMiddle(rawBody.trim(), maxToolResultChars));
+			? stripSnapcompactThinking(stripLeadingThinkTags(text))
+			: text;
+	pushBlock(out, label, elideMiddle(body.trim(), maxToolResultChars));
 }
 
 /** Turn units are immutable snapshot objects, so the default-bound rendering is computed once per unit. */

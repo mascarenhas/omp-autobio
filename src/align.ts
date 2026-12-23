@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Model, UserMessage } from "@oh-my-pi/pi-ai";
-import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { getContextHistoryIndex, markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	carriesReasoningFloor,
 	dropEncryptedResponsesReasoning,
@@ -147,7 +147,7 @@ function matchesRecord(
 	live: Record<string, unknown>,
 	answeredToolCalls: ReadonlySet<string>,
 ): boolean {
-	// A message an earlier handler marked model-excluded is one the host is about to drop: not here.
+	// A message marked model-excluded, by a shake or an earlier handler, is one the host is about to drop: not here.
 	if (live.excludeFromContext === true) return false;
 	if (live.role !== record.role || live.timestamp !== record.timestamp) return false;
 	const persisted = record.message as Record<string, unknown>;
@@ -173,13 +173,27 @@ function matchesRecord(
 }
 
 /**
- * A persisted assistant turn the host leaves out of a rebuilt context altogether: stripping its
- * dangling tool calls and redacted thinking leaves nothing.
+ * A record a rebuilt context (resume, `/tree`) may leave out altogether: a failed or aborted reply with the
+ * results of its tool calls, or an assistant turn that is empty once its dangling tool calls and redacted
+ * thinking are stripped. Pass a span's missing records in order: `failedToolCalls` collects the calls of its
+ * missing failed replies.
  */
-function isHostElidedRecord(record: BranchMessageRecord, answeredToolCalls: ReadonlySet<string>): boolean {
+function isHostElidedRecord(
+	record: BranchMessageRecord,
+	answeredToolCalls: ReadonlySet<string>,
+	failedToolCalls: Set<string>,
+): boolean {
+	const message = record.message as Record<string, unknown>;
+	if (record.role === "toolResult") return failedToolCalls.has(String(message.toolCallId));
 	if (record.role !== "assistant") return false;
-	const content = (record.message as Record<string, unknown>).content;
+	const content = message.content;
 	if (!Array.isArray(content)) return false;
+	if (message.stopReason === "aborted" || message.stopReason === "error") {
+		for (const block of content as unknown[]) {
+			if (isRecord(block) && block.type === "toolCall") failedToolCalls.add(String(block.id));
+		}
+		return true;
+	}
 	let danglingCalls = 0;
 	for (const block of content as unknown[]) {
 		if (isDanglingCall(block, answeredToolCalls)) danglingCalls++;
@@ -208,7 +222,7 @@ function isHostOmittedAssistant(message: Record<string, unknown>): boolean {
  * in-flight turns — keeps its position and object identity.
  *
  * A segment is replaced only when every entry it folded is in the request, unchanged and in order
- * (bar turns the host itself elides). If an earlier context handler removed or rewrote any of
+ * (bar turns the host itself provably left out). If an earlier context handler removed or rewrote any of
  * them, putting the summary in would reintroduce what that handler took out, so the whole request
  * is left untouched and `failOpenReason` says why. The same holds for an unrecognized assistant or
  * tool-result message inside a span.
@@ -269,6 +283,20 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 		if (list) list.push(j);
 		else candidates.set(key, [j]);
 	}
+	/**
+	 * Whether the host itself sent nothing for record `r`. It numbers every message before the first
+	 * `context` handler runs, so whatever a handler removed, replaced or rewrote still takes up a number
+	 * between the record's nearest matched neighbours; only an entry the host never sent leaves none.
+	 */
+	const isAbsentFromHostRequest = (r: number): boolean => {
+		let before = r - 1;
+		while (before >= 0 && messageOfRecord[before]! < 0) before--;
+		let after = r + 1;
+		while (after < records.length && messageOfRecord[after]! < 0) after++;
+		if (after >= records.length) return false;
+		const previous = before < 0 ? -1 : getContextHistoryIndex(messages[messageOfRecord[before]!]);
+		return previous !== undefined && getContextHistoryIndex(messages[messageOfRecord[after]!]) === previous + 1;
+	};
 	const messageOfRecord = new Int32Array(records.length).fill(-1);
 	const recordOfMessage = new Int32Array(messages.length).fill(-1);
 	let cursor = 0;
@@ -333,13 +361,17 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 		while (r < records.length && records[r]!.branchIndex < startIndex) r++;
 		let lo = -1;
 		let hi = -1;
+		const failedToolCalls = new Set<string>();
 		for (; r < records.length && records[r]!.branchIndex <= endIndex; r++) {
 			folded[r] = 1;
 			const j = messageOfRecord[r]!;
 			if (j >= 0) {
 				if (lo < 0) lo = j;
 				hi = j;
-			} else if (!isHostElidedRecord(records[r]!, answeredToolCalls)) {
+			} else if (
+				!records[r]!.suppressed &&
+				!(isHostElidedRecord(records[r]!, answeredToolCalls, failedToolCalls) && isAbsentFromHostRequest(r))
+			) {
 				const { entryId, role } = records[r]!;
 				return failOpen(
 					`segment ${segment.id}: entry ${entryId} (${role}) is missing from this request or was rewritten upstream`,

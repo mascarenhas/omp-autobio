@@ -15,7 +15,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { estimateTokensFromText, isRecord } from "./branch.ts";
@@ -252,6 +252,32 @@ export function resolveAgentProfileRef(spec: string, cwd: string, agentDir?: str
 	}
 	const profile = discoverAgentProfiles(cwd, agentDir).find(candidate => candidate.name === trimmed);
 	return profile && { name: profile.name, path: profile.path };
+}
+
+/**
+ * Resolves `filePath` to its canonical `realpathSync` path without reading file contents.
+ * When the file (or its parent directory) does not exist yet (e.g. pending `/autobio migrate`),
+ * canonicalizes the deepest existing ancestor so symlinked roots match the eventual path.
+ */
+export function canonicalizeProfilePath(filePath: string): string {
+	const abs = resolve(filePath);
+	try {
+		return realpathSync(abs);
+	} catch {
+		const tail: string[] = [];
+		let cur = abs;
+		while (true) {
+			const parent = dirname(cur);
+			if (parent === cur) return abs;
+			tail.push(basename(cur));
+			cur = parent;
+			try {
+				return join(realpathSync(cur), ...tail.reverse());
+			} catch {
+				// Keep walking up until an existing ancestor is found.
+			}
+		}
+	}
 }
 
 /** A string as a YAML scalar that reads back as that same string. */

@@ -711,6 +711,13 @@ function entryMessage(
 						...(details?.whileBusy === true ? { whileBusy: true } : {}),
 					}
 				: undefined;
+		const interruptedDetails =
+			customType === INTERRUPTED_THINKING_CUSTOM_TYPE &&
+			typeof details?.interruptedAt === "number" &&
+			Number.isFinite(details.interruptedAt)
+				? { interruptedAt: details.interruptedAt }
+				: undefined;
+		const messageDetails = liveDetails ?? interruptedDetails;
 		return {
 			entryType: "custom_message",
 			role: "custom",
@@ -722,7 +729,7 @@ function entryMessage(
 				content: fields.content,
 				display: fields.display,
 				...(typeof fields.attribution === "string" ? { attribution: fields.attribution } : {}),
-				...(liveDetails ? { details: liveDetails } : {}),
+				...(messageDetails ? { details: messageDetails } : {}),
 				timestamp,
 			},
 			timestamp,
@@ -2058,7 +2065,11 @@ function looksLikeMultiAttemptUsage(
 	return false;
 }
 
-/** Estimates a projected (post-scrub) assistant message, dropping Responses `usage.reasoningTokens` when its payload was stripped. */
+/**
+ * Estimates a projected (post-scrub) assistant message: drops Responses `usage.reasoningTokens`
+ * when its payload was stripped, and omits unsigned thinking blocks that a same-model Responses
+ * encoder drops on the wire (matching `Tokenizer`'s 19.8.14 native Responses pricing).
+ */
 function estimateProjectedAssistantTokens(
 	original: AssistantMessage,
 	projected: AssistantMessage | undefined,
@@ -2072,9 +2083,32 @@ function estimateProjectedAssistantTokens(
 			(projected.providerPayload.type === "openaiResponsesHistory" &&
 				(!Array.isArray(projected.providerPayload.items) ||
 					!projected.providerPayload.items.some(item => item.type === "reasoning" && typeof item.encrypted_content === "string"))));
-	if (responsesStripped && projected.usage && projected.usage.reasoningTokens) {
-		const { reasoningTokens: _dropped, ...restUsage } = projected.usage;
-		return estimateMessageTokens({ ...projected, usage: restUsage }, model);
+	if (responsesStripped) {
+		const compat: unknown = model?.compat;
+		const synthesizesThinking =
+			isRecord(compat) &&
+			(compat.requiresReasoningContentForAllAssistantTurns === true ||
+				(compat.requiresReasoningContentForToolCalls === true &&
+					projected.content.some(block => block.type === "toolCall")));
+		const dropsUnsignedThinking =
+			model !== undefined &&
+			Object.hasOwn(RESPONSES_APIS, model.api) &&
+			original.api === model.api &&
+			original.provider === model.provider &&
+			original.model === model.id &&
+			!synthesizesThinking;
+		const content =
+			dropsUnsignedThinking && projected.content.some(block => block.type === "thinking" && !block.thinkingSignature)
+				? projected.content.filter(block => !(block.type === "thinking" && !block.thinkingSignature))
+				: projected.content;
+		let usage = projected.usage;
+		if (usage && usage.reasoningTokens) {
+			const { reasoningTokens: _dropped, ...restUsage } = usage;
+			usage = restUsage;
+		}
+		if (content !== projected.content || usage !== projected.usage) {
+			return estimateMessageTokens({ ...projected, content, usage }, model);
+		}
 	}
 	return estimateMessageTokens(projected, model);
 }

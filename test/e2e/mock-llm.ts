@@ -16,8 +16,12 @@ export interface Reply {
 	tools?: ToolCallSpec[];
 	/** Streamed as `reasoning_content` before the text. */
 	thinking?: string;
+	/** Streamed as an unclosed inline `<think>` block (no `thinkingSignature`, matching mid-stream interrupts). */
+	unsignedThinking?: string;
 	/** Milliseconds held after the first SSE frame. */
 	delayMs?: number;
+	/** Milliseconds held after streaming `thinking` / `unsignedThinking` (cancels promptly on request abort). */
+	afterThinkingDelayMs?: number;
 	/** HTTP error status instead of a completion. */
 	status?: number;
 }
@@ -221,6 +225,24 @@ export class MockLlm {
 				controller.enqueue(delta({ role: "assistant", content: "" }));
 				if (reply.delayMs) await Bun.sleep(reply.delayMs);
 				if (reply.thinking) controller.enqueue(delta({ reasoning_content: reply.thinking }));
+				if (reply.unsignedThinking) controller.enqueue(delta({ content: `<think>${reply.unsignedThinking}` }));
+				if (reply.afterThinkingDelayMs && !request.signal.aborted) {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					const timer = setTimeout(resolve, reply.afterThinkingDelayMs);
+					const onAbort = () => {
+						clearTimeout(timer);
+						resolve();
+					};
+					request.signal.addEventListener("abort", onAbort, { once: true });
+					await promise;
+					request.signal.removeEventListener("abort", onAbort);
+					if (request.signal.aborted) {
+						try {
+							controller.close();
+						} catch {}
+						return;
+					}
+				}
 				if (reply.text) controller.enqueue(delta({ content: reply.text }));
 				for (const call of toolCalls) controller.enqueue(delta({ tool_calls: [call] }));
 				controller.enqueue(delta({}, finish));

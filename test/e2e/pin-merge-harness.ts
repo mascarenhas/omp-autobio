@@ -2,9 +2,17 @@
 // `autobio-pin`, session config overrides via SDK `pi.appendEntry`, and `omp-autobio:summarize-range`
 // inside the real compiled `omp` binary.
 
+import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, STATE_ENTRY_TYPE, SUMMARIZE_RANGE_EVENT } from "../../src/env.ts";
-import type { AutobioSessionConfigEntry, SummarizeRangeResult } from "../../src/types.ts";
+import {
+	AUTOBIO_PIN_CUSTOM_TYPE,
+	CONFIG_ENTRY_TYPE,
+	GET_IDENTITY_EVENT,
+	IDENTITY_CHANGED_EVENT,
+	STATE_ENTRY_TYPE,
+	SUMMARIZE_RANGE_EVENT,
+} from "../../src/env.ts";
+import type { AutobioIdentitySnapshot, AutobioSessionConfigEntry, SummarizeRangeResult } from "../../src/types.ts";
 
 function latestCustomData<T>(branch: readonly Record<string, unknown>[], customType: string): T | undefined {
 	for (let i = branch.length - 1; i >= 0; i--) {
@@ -18,6 +26,24 @@ function latestCustomData<T>(branch: readonly Record<string, unknown>[], customT
 
 export default function pinMergeHarness(pi: ExtensionAPI): void {
 	const z = pi.zod;
+	const identityLog = process.env.TEST_IDENTITY_LOG;
+	if (identityLog) {
+		const record = (kind: "changed" | "queried", snapshot: AutobioIdentitySnapshot) => {
+			appendFileSync(identityLog, `${JSON.stringify({ kind, snapshot })}\n`);
+		};
+		pi.events.on(IDENTITY_CHANGED_EVENT, data => {
+			record("changed", data as AutobioIdentitySnapshot);
+		});
+		pi.on("session_start", (_event, ctx) => {
+			pi.events.emit(GET_IDENTITY_EVENT, {
+				version: 1,
+				sessionId: ctx.sessionManager.getSessionId(),
+				respond: (snapshot: AutobioIdentitySnapshot) => {
+					record("queried", snapshot);
+				},
+			});
+		});
+	}
 
 	pi.registerCommand("test-pin", {
 		description: "Append an autobio-pin marker for E2E testing",

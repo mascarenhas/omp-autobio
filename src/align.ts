@@ -6,6 +6,7 @@ import {
 	dropEncryptedResponsesReasoning,
 	estimateMemorySegmentTokens,
 	findOpenLoopAssistantIndices,
+	INTERRUPTED_THINKING_CUSTOM_TYPE,
 	isEmptyFailedAssistant,
 	isRecord,
 	isUnfilteredRetrievalToolResult,
@@ -141,6 +142,23 @@ function sameAssistantContent(persisted: unknown, live: unknown, answeredToolCal
 	return true;
 }
 
+/**
+ * Finite `details.interruptedAt` carried on a persisted `interrupted-thinking` `custom_message` record.
+ * `omp`'s `#demoteInterruptedThinkingOnUserInterrupt` stamps `timestamp: interruptedAt` on the live
+ * `CustomMessage` in `agent.state.messages`, while `sessionManager.appendCustomMessageEntry(...)`
+ * omits `timestamp` and persists `entry.timestamp` tens of ms later.
+ */
+function interruptedThinkingTimestamp(record: BranchMessageRecord): number | undefined {
+	if (record.entryType !== "custom_message" || record.customType !== INTERRUPTED_THINKING_CUSTOM_TYPE) {
+		return undefined;
+	}
+	const persisted = record.message as Record<string, unknown>;
+	const details = isRecord(persisted.details) ? persisted.details : undefined;
+	return typeof details?.interruptedAt === "number" && Number.isFinite(details.interruptedAt)
+		? details.interruptedAt
+		: undefined;
+}
+
 /** Whether `live` is provably the request's copy of the persisted `record`. */
 function matchesRecord(
 	record: BranchMessageRecord,
@@ -149,7 +167,11 @@ function matchesRecord(
 ): boolean {
 	// A message marked model-excluded, by a shake or an earlier handler, is one the host is about to drop: not here.
 	if (live.excludeFromContext === true) return false;
-	if (live.role !== record.role || live.timestamp !== record.timestamp) return false;
+	if (live.role !== record.role) return false;
+	const recordInterruptedAt = interruptedThinkingTimestamp(record);
+	if (live.timestamp !== record.timestamp && (recordInterruptedAt === undefined || live.timestamp !== recordInterruptedAt)) {
+		return false;
+	}
 	const persisted = record.message as Record<string, unknown>;
 	switch (record.role) {
 		case "assistant":
@@ -162,7 +184,11 @@ function matchesRecord(
 			);
 		case "custom":
 		case "hookMessage":
-			return live.customType === persisted.customType && sameContent(persisted.content, live.content);
+			if (live.customType !== persisted.customType || !sameContent(persisted.content, live.content)) return false;
+			if (recordInterruptedAt !== undefined && isRecord(live.details) && live.details.interruptedAt !== undefined) {
+				return live.details.interruptedAt === recordInterruptedAt;
+			}
+			return true;
 		case "branchSummary":
 			return live.summary === persisted.summary;
 		default:
@@ -297,21 +323,51 @@ export function compileContextView(options: CompileContextOptions): CompileConte
 		const previous = before < 0 ? -1 : getContextHistoryIndex(messages[messageOfRecord[before]!]);
 		return previous !== undefined && getContextHistoryIndex(messages[messageOfRecord[after]!]) === previous + 1;
 	};
+	const findNextMatch = (record: BranchMessageRecord, from: number): number => {
+		const primary = candidates.get(`${record.role}\u0000${record.timestamp}`);
+		const altTimestamp = interruptedThinkingTimestamp(record);
+		const alt =
+			altTimestamp !== undefined && altTimestamp !== record.timestamp
+				? candidates.get(`${record.role}\u0000${altTimestamp}`)
+				: undefined;
+		if (!primary && !alt) return -1;
+		if (!alt) {
+			for (const j of primary!) {
+				if (j >= from && matchesRecord(record, messages[j] as unknown as Record<string, unknown>, answeredToolCalls)) {
+					return j;
+				}
+			}
+			return -1;
+		}
+		if (!primary) {
+			for (const j of alt) {
+				if (j >= from && matchesRecord(record, messages[j] as unknown as Record<string, unknown>, answeredToolCalls)) {
+					return j;
+				}
+			}
+			return -1;
+		}
+		// Both lists are strictly ascending and disjoint; merge-scan so monotonic alignment takes the earliest match >= from.
+		let pi = 0;
+		let ai = 0;
+		while (pi < primary.length || ai < alt.length) {
+			const pj = pi < primary.length ? primary[pi]! : Number.POSITIVE_INFINITY;
+			const aj = ai < alt.length ? alt[ai]! : Number.POSITIVE_INFINITY;
+			const j = pj < aj ? (pi++, pj) : (ai++, aj);
+			if (j < from) continue;
+			if (matchesRecord(record, messages[j] as unknown as Record<string, unknown>, answeredToolCalls)) return j;
+		}
+		return -1;
+	};
 	const messageOfRecord = new Int32Array(records.length).fill(-1);
 	const recordOfMessage = new Int32Array(messages.length).fill(-1);
 	let cursor = 0;
 	for (let r = 0; r < records.length; r++) {
-		const record = records[r]!;
-		const list = candidates.get(`${record.role}\u0000${record.timestamp}`);
-		if (!list) continue;
-		for (const j of list) {
-			if (j < cursor) continue;
-			if (!matchesRecord(record, messages[j] as unknown as Record<string, unknown>, answeredToolCalls)) continue;
-			messageOfRecord[r] = j;
-			recordOfMessage[j] = r;
-			cursor = j + 1;
-			break;
-		}
+		const j = findNextMatch(records[r]!, cursor);
+		if (j < 0) continue;
+		messageOfRecord[r] = j;
+		recordOfMessage[j] = r;
+		cursor = j + 1;
 	}
 
 	// Per message: the ordered memory blocks emitted right before it (archived or replacing a live span),

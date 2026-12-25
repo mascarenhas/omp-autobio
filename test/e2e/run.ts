@@ -3,7 +3,7 @@
 // `bun test/e2e/run.ts [scenario ids…] [--keep]`.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveOmpBin, stripNodeModulesBins } from "../../scripts/omp-bin.ts";
@@ -65,6 +65,7 @@ interface SessionEntry {
 	id?: string;
 	customType?: string;
 	data?: unknown;
+	details?: unknown;
 	title?: string;
 	message?: { role: string; content: unknown };
 }
@@ -608,11 +609,35 @@ const pinsReadOnlyMerge: Scenario = {
 			default: { text: "Acknowledged." },
 		});
 
-		// Turn 1 (pre-pin) + profileReadOnly check.
-		const r1 = await runOmp(c, turnPrompt(1, "try writing profile. "), { args: extraArgs });
+		// Turn 1 (pre-pin) + profileReadOnly check + compiled-omp identity bus verification.
+		const identityLog = join(c.T, "identity-events.jsonl");
+		const r1 = await runOmp(c, turnPrompt(1, "try writing profile. "), {
+			args: extraArgs,
+			env: { TEST_IDENTITY_LOG: identityLog },
+		});
 		k.eq(r1.code, 0, "run 1 exit code");
 		k.ok(r1.main.at(-1)?.last.includes("read-only"), "autobio_profile write refused when profileReadOnly: true");
 		k.ok(readFileSync(profilePath, "utf8").includes("PARENT-PROFILE-BODY."), "read-only profile file untouched on disk");
+		const idEvents = existsSync(identityLog)
+			? readFileSync(identityLog, "utf8")
+					.trim()
+					.split("\n")
+					.filter(Boolean)
+					.map(line => JSON.parse(line) as { kind: "changed" | "queried"; snapshot: Record<string, unknown> })
+			: [];
+		const queriedId = idEvents.find(e => e.kind === "queried")?.snapshot;
+		const shutdownId = idEvents.filter(e => e.kind === "changed").at(-1)?.snapshot;
+		k.ok(queriedId !== undefined, "omp-autobio:get-identity responded synchronously on companion session_start");
+		k.eq(queriedId?.version, 1, "identity snapshot version");
+		k.eq(queriedId?.active, true, "identity snapshot active on startup");
+		k.eq(queriedId?.agentKind, "main", "identity snapshot agentKind");
+		k.eq(queriedId?.profileName, "vega", "identity snapshot profileName");
+		k.eq(queriedId?.profilePath, realpathSync(profilePath), "identity snapshot canonical profilePath");
+		k.eq(queriedId?.profileReadOnly, true, "identity snapshot profileReadOnly");
+		k.eq(queriedId?.personaName, "vega", "identity snapshot personaName");
+		k.ok(!JSON.stringify(idEvents).includes("PARENT-PROFILE-BODY"), "identity events never leak profile body");
+		k.eq(shutdownId?.active, false, "omp-autobio:identity-changed emitted active: false on session_shutdown");
+		k.eq(shutdownId?.sessionId, queriedId?.sessionId, "shutdown identity matches sessionId");
 
 		// Append pinned fork marker via test-pin command.
 		const rPin = await runOmp(c, "/test-pin fork:e2e|FORK-PIN-NEEDLE: isolated child work", { args: extraArgs });
@@ -989,7 +1014,189 @@ const resumeAfterAbort: Scenario = {
 	},
 };
 
-const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge, rollover, fileMentionFold, unlockHeadScenario, lateEnablePrune, resumeAfterAbort];
+const liveInterruptedThinkingFold: Scenario = {
+	id: "live-interrupted-thinking",
+	title: "in-process user interrupt mid-thinking (omp 19.8.14 interrupted-thinking timestamp skew) folds cleanly without failing open",
+	async run(c, k) {
+		writeWorkspaceConfig(c, {
+			enabled: true,
+			budgetTokens: 9_600,
+			tailTokens: 900,
+			softThresholdRatio: 0.56,
+			autoThresholdRatio: 0.9,
+			targetRatio: 0.46,
+			minSummaryTokens: 100,
+			maxSummaryTokens: 400,
+		});
+		const partialReasoning =
+			"INTERRUPTED-LIVE-COT-NEEDLE: analyzing the branch alignment invariant step by step before the operator interrupts mid-thought.";
+		c.mock.setScript({
+			rules: [
+				{ when: isFold, reply: foldReply },
+				{
+					when: r => r.last.startsWith("user:") && r.last.includes("Turn 1."),
+					times: 1,
+					reply: { unsignedThinking: partialReasoning, afterThinkingDelayMs: 15_000, text: "SHOULD-BE-ABORTED" },
+				},
+				{
+					when: r => r.last.startsWith("user:") && r.last.includes("Turn 3."),
+					times: 1,
+					reply: { tools: [tool("autobio_fold", { force: true })] },
+				},
+			],
+			default: { text: "Acknowledged." },
+		});
+
+		const cmd = [
+			OMP_BIN,
+			"--mode",
+			"rpc",
+			"--model",
+			"mock/persona",
+			"--thinking",
+			"high",
+			"--no-extensions",
+			"-e",
+			PROVIDER,
+			"-e",
+			REPO,
+			"--session-dir",
+			c.sessions,
+			"--no-title",
+			...MINIMAL_ARGS,
+		];
+		const env: Record<string, string> = {
+			...(process.env as Record<string, string>),
+			PATH: stripNodeModulesBins(process.env.PATH),
+			HOME: c.T,
+			PI_CODING_AGENT_DIR: c.agent,
+			OMP_AUTOBIO_CONFIG: join(c.T, "no-global-config.json"),
+			MOCK_PORT: String(c.mock.port),
+			NO_COLOR: "1",
+		};
+		const proc = Bun.spawn(cmd, { cwd: c.repo, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		const stderrPromise = new Response(proc.stderr).text();
+		const waiters: Array<(frame: Record<string, unknown>) => boolean> = [];
+		const seenFrames: Record<string, unknown>[] = [];
+		let readerDone = false;
+		const pump = (async () => {
+			const decoder = new TextDecoder();
+			const reader = proc.stdout.getReader();
+			let buf = "";
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					buf += decoder.decode(value, { stream: true });
+					let nl = buf.indexOf("\n");
+					while (nl >= 0) {
+						const line = buf.slice(0, nl).trim();
+						buf = buf.slice(nl + 1);
+						if (line) {
+							try {
+								const frame = JSON.parse(line) as Record<string, unknown>;
+								seenFrames.push(frame);
+								for (let i = waiters.length - 1; i >= 0; i--) {
+									if (waiters[i]!(frame)) waiters.splice(i, 1);
+								}
+							} catch {}
+						}
+						nl = buf.indexOf("\n");
+					}
+				}
+			} finally {
+				reader.releaseLock();
+				readerDone = true;
+			}
+		})();
+
+		const waitForFrame = (predicate: (frame: Record<string, unknown>) => boolean, label: string, timeoutMs = 30_000): Promise<Record<string, unknown>> => {
+			const { promise, resolve, reject } = Promise.withResolvers<Record<string, unknown>>();
+			const timer = setTimeout(() => {
+				reject(new Error(`RPC timeout waiting for ${label}; saw ${seenFrames.length} frames, last=${JSON.stringify(seenFrames.at(-1))}`));
+			}, timeoutMs);
+			const check = (frame: Record<string, unknown>): boolean => {
+				if (!predicate(frame)) return false;
+				clearTimeout(timer);
+				resolve(frame);
+				return true;
+			};
+			waiters.push(check);
+			return promise;
+		};
+		let rpcSeq = 0;
+		const send = (payload: Record<string, unknown>): string => {
+			const id = `rpc-${++rpcSeq}`;
+			proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+			return id;
+		};
+
+		try {
+			// Turn 1: stream thinking delta, then issue real RPC user abort so omp 19.8.14 demotes interrupted thinking live.
+			const sawThinking = waitForFrame(
+				f =>
+					f.type === "message_update" &&
+					typeof f.assistantMessageEvent === "object" &&
+					f.assistantMessageEvent !== null &&
+					"type" in f.assistantMessageEvent &&
+					f.assistantMessageEvent.type === "thinking_delta",
+				"thinking_delta",
+			);
+			const turn1Done = waitForFrame(f => f.type === "agent_end", "turn 1 agent_end");
+			send({ type: "prompt", message: turnPrompt(1) });
+			await sawThinking;
+			const abortId = send({ type: "abort" });
+			await Promise.all([
+				waitForFrame(f => f.type === "response" && f.id === abortId, "abort response"),
+				turn1Done,
+			]);
+
+			// Turns 2 & 3 in the SAME live process (agent.state.messages keeps live timestamp === details.interruptedAt).
+			// Turn 3 calls `autobio_fold({ force: true })` and publishes L1-001 at `agent_end`.
+			for (const t of [2, 3]) {
+				const done = waitForFrame(f => f.type === "agent_end", `turn ${t} agent_end`);
+				send({ type: "prompt", message: turnPrompt(t) });
+				await done;
+			}
+
+			// Turn 4 in the SAME live process: must compile cleanly with L1-001 and zero fail-open!
+			const beforeTurn4 = c.mock.log.length;
+			const turn4Done = waitForFrame(f => f.type === "agent_end", "turn 4 agent_end");
+			send({ type: "prompt", message: turnPrompt(4) });
+			await turn4Done;
+
+			const turn4Main = c.mock.log.slice(beforeTurn4).filter(r => r.rule !== -2 && !isFold(r) && !isScout(r) && !isRangeSummary(r));
+			const wire4 = turn4Main[0]?.transcript ?? "";
+			k.ok(wire4.includes(`${MEMORY_MARKER}L1-001`), "same-process turn 4 carries compiled L1-001 memory block");
+			k.ok(!wire4.includes("INTERRUPTED-LIVE-COT-NEEDLE"), "same-process turn 4 replaced raw interrupted-thinking note");
+			k.ok(!wire4.includes("FILLER-T1-BEGIN"), "same-process turn 4 replaced raw Turn 1");
+		} finally {
+			try {
+				proc.stdin.end();
+			} catch {}
+			if (!readerDone) {
+				await Promise.race([proc.exited, Bun.sleep(5_000)]);
+				if (proc.exitCode === null) proc.kill();
+			}
+			await pump.catch(() => {});
+		}
+		const stderr = await stderrPromise;
+		k.ok(!stderr.includes("context view left unchanged"), `live interrupted-thinking fold must not fail open (stderr: ${stderr.slice(-400)})`);
+
+		const [sessionFile] = sessionFiles(c);
+		k.ok(Boolean(sessionFile), "RPC session file persisted");
+		if (sessionFile) {
+			const entries = readSession(sessionFile).entries;
+			const note = entries.find(e => e.type === "custom_message" && e.customType === "interrupted-thinking");
+			k.ok(note !== undefined, "omp 19.8.14 persisted an interrupted-thinking custom_message entry");
+			const details = note && typeof note.details === "object" && note.details !== null ? note.details : undefined;
+			const interruptedAt = details && "interruptedAt" in details ? details.interruptedAt : undefined;
+			k.ok(typeof interruptedAt === "number" && Number.isFinite(interruptedAt), "interrupted-thinking entry carries finite numeric details.interruptedAt");
+		}
+	},
+};
+
+const SCENARIOS: Scenario[] = [headProfile, foldsResume, lifecycle, pinsReadOnlyMerge, rollover, fileMentionFold, unlockHeadScenario, lateEnablePrune, resumeAfterAbort, liveInterruptedThinkingFold];
 async function runScenario(scenario: Scenario, keep: boolean): Promise<{ ok: boolean; ms: number; failures: string[] }> {
 	const T = mkdtempSync(join(tmpdir(), `omp-autobio-e2e-${scenario.id}-`));
 	const c: Ctx = {

@@ -497,3 +497,25 @@ export interface SummarizeRangeEventPayload {
 	/** Invoked synchronously during `pi.events.emit` by the bound `omp-autobio` runtime. */
 	respond: (promise: Promise<SummarizeRangeResult>) => void;
 }
+
+/**
+ * Read-only, non-secret snapshot of a session's effective autobiographical identity.
+ * Emitted on `omp-autobio:identity-changed` and returned synchronously via `omp-autobio:get-identity`.
+ */
+export interface AutobioIdentitySnapshot {
+	version: 1;
+	sessionId: string;
+	active: boolean;
+	agentKind: "main" | "sub";
+	profileName: string | null;
+	profilePath: string | null;
+	profileReadOnly: boolean;
+	personaName: string | null;
+}
+
+export interface GetIdentityEventPayload {
+	version: 1;
+	sessionId?: string;
+	/** Invoked synchronously during `pi.events.emit` by the bound `omp-autobio` runtime. */
+	respond: (identity: AutobioIdentitySnapshot) => void;
+}

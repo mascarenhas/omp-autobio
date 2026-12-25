@@ -1,6 +1,6 @@
 # `omp-autobio`
 
-Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.8.11`).
+Autobiographical context compression extension for [`oh-my-pi` (`omp`)](https://github.com/can1357/oh-my-pi) (`19.8.14`).
 
 Instead of clearing sessions or replacing history with a third-person compaction summary, `omp-autobio` keeps one continuous, lossless JSONL trajectory and compiles each model request into three regions: a slow-changing **Foundation Head**, a first-person **Autobiographical Middle** written by the active model itself, and a verbatim **Tail**.
 
@@ -41,7 +41,7 @@ Compiled request view (ephemeral, rebuilt in the `context` hook)
 
 ## Installation and enabling
 
-Requires [`omp` `19.8.11`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.11) and Bun.
+Requires [`omp` `19.8.14`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.14) and Bun.
 Run directly from a local checkout:
 
 ```bash
@@ -164,6 +164,16 @@ In TUI and Tern modes, multi-line reports (`/autobio status`, `/autobio profile`
 | `/autobio inspect [id]` | List all active memory segments, or render one segment in full with provenance. |
 | `/autobio config` | Print the resolved effective configuration JSON, layer sources, matched profile, and any config warnings. |
 | `/autobio reset-state [--drop-archived]` | Drop live memory segments from the active view (bumping `prefixGeneration`); archived segments from prior rolled-over sessions are kept unless `--drop-archived` is passed, and raw history / `archiveChain` / profile binding are untouched. |
+
+### Extension event bus (`pi.events`)
+
+`omp-autobio` exposes read-only inter-extension contracts on the session `EventBus` (exported from `src/env.ts`, `src/types.ts`, and `src/index.ts`). None of these events read profile file contents or expose secrets.
+
+| Event | Direction | Payload | Behavior |
+|---|---|---|---|
+| `omp-autobio:identity-changed` (`IDENTITY_CHANGED_EVENT`) | Emitted by `omp-autobio` | `AutobioIdentitySnapshot` (`{ version: 1, sessionId, active, agentKind: "main" \| "sub", profileName, profilePath, profileReadOnly, personaName }`) | Emitted whenever the session's effective identity is resolved or changes (`session_start`, `session_switch`, `session_tree`, `session_branch`, `session_clear`, `/autobio start\|attach\|detach\|migrate\|enable\|disable\|reset-state\|roll`, model transitions affecting activation/profile, and `session_shutdown` with `active: false`). `profilePath` is canonicalized via `realpathSync` when available. |
+| `omp-autobio:get-identity` (`GET_IDENTITY_EVENT`) | Synchronous query to `omp-autobio` | `GetIdentityEventPayload` (`{ version: 1, sessionId?, respond }`) | Invokes `respond(snapshot)` synchronously during `pi.events.emit(...)` with the current `AutobioIdentitySnapshot` once the session has started (filtered by `sessionId` when provided), avoiding startup-order races for extensions loaded after `omp-autobio`. Unsubscribed on `session_shutdown`. |
+| `omp-autobio:summarize-range` (`SUMMARIZE_RANGE_EVENT`) | Synchronous query returning a `Promise` | `SummarizeRangeEventPayload` (`{ version: 1, sessionId?, options, respond }`) | Invokes `respond(promise)` synchronously to summarize `[fromEntryId..toEntryId]` (default: latest `autobio-pin` to leaf) into `budgetTokens` without mutating session state. Unsubscribed on `session_shutdown`. |
 
 ### Configuration
 
@@ -290,4 +300,4 @@ Options:
 | `--report <path>` | *(none)* | Write the JSON audit report to `<path>`. |
 | `--keep-tmp` | `false` | Keep the scratch directory after a passing run (failing runs always keep it). |
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.8.11 target).
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the original `v0.1.0` / `omp` 19.4.1 internal architecture specification and hook grounding (see this README and `src/env.ts` for the current `omp` 19.8.14 target).

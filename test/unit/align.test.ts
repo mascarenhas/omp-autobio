@@ -2029,4 +2029,221 @@ describe("compileContextView: generation-boundary scrubbing", () => {
 		expect(codexInput.filter(item => typeof item === "object" && item !== null && "role" in item && item.role === "user")).toHaveLength(2);
 		expect([...findOpenLoopAssistantIndices(requestFor(codexAudioTrailing), { model: audioCodex })]).toEqual([]);
 	});
+
+	describe("interrupted-thinking timestamp skew alignment (omp 19.8.14)", () => {
+		const interruptedEntry = (
+			id: string,
+			interruptedAt: number,
+			entryTimestampMs: number,
+			content: string,
+			detailsOverride?: unknown,
+		): Entry => ({
+			type: "custom_message",
+			id,
+			timestamp: new Date(entryTimestampMs).toISOString(),
+			customType: "interrupted-thinking",
+			content,
+			display: false,
+			attribution: "agent",
+			details:
+				detailsOverride !== undefined
+					? detailsOverride
+					: { interruptedAt, provider: "anthropic", model: "claude", blockCount: 1 },
+		});
+
+		const liveInterrupted = (
+			timestamp: number,
+			content: string,
+			interruptedAt?: unknown,
+		): AgentMessage =>
+			({
+				role: "custom",
+				customType: "interrupted-thinking",
+				content,
+				display: false,
+				attribution: "agent",
+				...(interruptedAt !== undefined
+					? { details: { interruptedAt, provider: "anthropic", model: "claude", blockCount: 1 } }
+					: {}),
+				timestamp,
+			}) as unknown as AgentMessage;
+
+		test("aligns live interrupted-thinking with 26 ms skew between details.interruptedAt and persisted entry.timestamp, as well as reloaded entry.timestamp", () => {
+			const interruptedAt = at(11);
+			const persistedAt = interruptedAt + 26;
+			const noteText = "<interrupted-thinking>Partial reasoning before user interrupt.</interrupted-thinking>";
+			const branch: Entry[] = [
+				user("u1", 10, "investigate cache bug"),
+				assistant("a1", 11, [{ type: "thinking", thinking: "Partial reasoning before user interrupt." }], {
+					stopReason: "aborted",
+					errorMessage: "Request was aborted",
+				}),
+				interruptedEntry("it1", interruptedAt, persistedAt, noteText),
+				user("u2", 20, "continue after interrupt"),
+				assistant("a2", 21, [text("Continuing now.")]),
+				user("u3", 30, "tail turn"),
+				assistant("a3", 31, [text("Tail reply.")]),
+			];
+			const snapshot = buildActiveBranchSnapshot(branch);
+			const state = stateWith({
+				segments: [segment("L1-001", "u1", "a2")],
+				nextSeq: 2,
+				commitLeafEntryId: "a3",
+			});
+
+			// 1. Live in-process request: omp stamped `timestamp: interruptedAt` on agent.state.messages while
+			//    `sessionManager.appendCustomMessageEntry` wrote `entry.timestamp` 26 ms later.
+			const liveMessages = requestFor(branch);
+			liveMessages[2] = liveInterrupted(interruptedAt, noteText, interruptedAt);
+			const liveResult = compileContextView({ messages: liveMessages, snapshot, state });
+			expect(liveResult.failOpenReason).toBeUndefined();
+			expect(liveResult.changed).toBe(true);
+			expect(liveResult.replacedSegmentIds).toEqual(["L1-001"]);
+			expect(liveResult.messages?.map(m => m.role)).toEqual(["user", "user", "assistant"]);
+			expect(JSON.stringify(liveResult.messages)).not.toContain("Partial reasoning before user interrupt.");
+
+			// 2. Reloaded/resumed request: buildSessionContext stamps `timestamp: Date.parse(entry.timestamp)`
+			//    while keeping `details.interruptedAt`.
+			const reloadedMessages = requestFor(branch);
+			reloadedMessages[2] = liveInterrupted(persistedAt, noteText, interruptedAt);
+			const reloadedResult = compileContextView({ messages: reloadedMessages, snapshot, state });
+			expect(reloadedResult.failOpenReason).toBeUndefined();
+			expect(reloadedResult.changed).toBe(true);
+			expect(reloadedResult.replacedSegmentIds).toEqual(["L1-001"]);
+		});
+
+		test("disambiguates repeated interrupted-thinking notes (including identical content and touching timestamps) without false matches", () => {
+			const noteText = "<interrupted-thinking>Same partial reasoning text.</interrupted-thinking>";
+			// Deliberately make note 2's interruptedAt equal note 1's persisted entry.timestamp!
+			const t1Interrupted = at(11);
+			const t1Persisted = t1Interrupted + 26;
+			const t2Interrupted = t1Persisted;
+			const t2Persisted = t2Interrupted + 26;
+			const branch: Entry[] = [
+				user("u1", 10, "first attempt"),
+				assistant("a1", 11, [{ type: "thinking", thinking: "Same partial reasoning text." }], {
+					stopReason: "aborted",
+					errorMessage: "Request was aborted",
+				}),
+				interruptedEntry("it1", t1Interrupted, t1Persisted, noteText),
+				user("u2", 12, "second attempt"),
+				assistant("a2", 13, [{ type: "thinking", thinking: "Same partial reasoning text." }], {
+					stopReason: "aborted",
+					errorMessage: "Request was aborted",
+				}),
+				interruptedEntry("it2", t2Interrupted, t2Persisted, noteText),
+				user("u3", 20, "continue after both interrupts"),
+				assistant("a3", 21, [text("Recovered reply.")]),
+				user("u4", 30, "tail turn"),
+				assistant("a4", 31, [text("Tail reply.")]),
+			];
+			const snapshot = buildActiveBranchSnapshot(branch);
+			const state = stateWith({
+				segments: [segment("L1-001", "u1", "a3")],
+				nextSeq: 2,
+				commitLeafEntryId: "a4",
+			});
+
+			// Both live skewed notes present -> clean monotonic alignment.
+			const bothLive = requestFor(branch);
+			bothLive[2] = liveInterrupted(t1Interrupted, noteText, t1Interrupted);
+			bothLive[5] = liveInterrupted(t2Interrupted, noteText, t2Interrupted);
+			const bothResult = compileContextView({ messages: bothLive, snapshot, state });
+			expect(bothResult.failOpenReason).toBeUndefined();
+			expect(bothResult.changed).toBe(true);
+			expect(bothResult.replacedSegmentIds).toEqual(["L1-001"]);
+			expect(bothResult.messages?.map(m => m.role)).toEqual(["user", "user", "assistant"]);
+
+			// Delete note 1 upstream while note 2's live timestamp happens to equal note 1's entry.timestamp:
+			// record `it1` MUST NOT falsely match live message `it2` because `details.interruptedAt` differs.
+			const missingFirst = [...bothLive];
+			missingFirst.splice(2, 1);
+			const missingFirstResult = compileContextView({ messages: missingFirst, snapshot, state });
+			expect(missingFirstResult.messages).toBeUndefined();
+			expect(missingFirstResult.failOpenReason).toContain("entry it1 (custom)");
+		});
+
+		test("fails open when interrupted-thinking is missing, rewritten, has wrong customType, or carries non-finite interruptedAt; other customTypes stay exact", () => {
+			const interruptedAt = at(11);
+			const persistedAt = interruptedAt + 26;
+			const noteText = "<interrupted-thinking>Original thinking body.</interrupted-thinking>";
+			const branch: Entry[] = [
+				user("u1", 10, "prompt"),
+				assistant("a1", 11, [{ type: "thinking", thinking: "Original thinking body." }], {
+					stopReason: "aborted",
+					errorMessage: "Request was aborted",
+				}),
+				interruptedEntry("it1", interruptedAt, persistedAt, noteText),
+				user("u2", 20, "resume"),
+				assistant("a2", 21, [text("resumed")]),
+				user("u3", 30, "tail"),
+				assistant("a3", 31, [text("done")]),
+			];
+			const snapshot = buildActiveBranchSnapshot(branch);
+			const state = stateWith({
+				segments: [segment("L1-001", "u1", "a2")],
+				nextSeq: 2,
+				commitLeafEntryId: "a3",
+			});
+
+			// Missing entry fails open.
+			const missing = requestFor(branch);
+			missing.splice(2, 1);
+			expect(compileContextView({ messages: missing, snapshot, state }).failOpenReason).toContain("entry it1 (custom)");
+
+			// Rewritten content fails open even when interruptedAt matches.
+			const rewritten = requestFor(branch);
+			rewritten[2] = liveInterrupted(interruptedAt, "<interrupted-thinking>Tampered.</interrupted-thinking>", interruptedAt);
+			expect(compileContextView({ messages: rewritten, snapshot, state }).failOpenReason).toContain("entry it1 (custom)");
+
+			// Wrong customType fails open.
+			const wrongType = requestFor(branch);
+			wrongType[2] = { ...liveInterrupted(interruptedAt, noteText, interruptedAt), customType: "other-note" } as unknown as AgentMessage;
+			expect(compileContextView({ messages: wrongType, snapshot, state }).failOpenReason).toContain("entry it1 (custom)");
+
+			// Non-finite details.interruptedAt does not enable skewed timestamp matching.
+			const badDetailsBranch = branch.map(entry =>
+				entry.id === "it1" ? interruptedEntry("it1", interruptedAt, persistedAt, noteText, { interruptedAt: Number.NaN }) : entry,
+			);
+			const badSnapshot = buildActiveBranchSnapshot(badDetailsBranch);
+			const skewedForBad = requestFor(badDetailsBranch);
+			skewedForBad[2] = liveInterrupted(interruptedAt, noteText, interruptedAt);
+			expect(compileContextView({ messages: skewedForBad, snapshot: badSnapshot, state }).failOpenReason).toContain("entry it1 (custom)");
+
+			// Unrelated customType carrying details.interruptedAt stays strictly exact on entry.timestamp.
+			const otherCustomBranch: Entry[] = [
+				user("u1", 10, "prompt"),
+				{
+					type: "custom_message",
+					id: "c1",
+					timestamp: new Date(persistedAt).toISOString(),
+					customType: "unrelated-custom",
+					content: "payload",
+					display: true,
+					details: { interruptedAt },
+				},
+				assistant("a1", 12, [text("ack")]),
+				user("u2", 20, "tail"),
+				assistant("a2", 21, [text("done")]),
+			];
+			const otherSnapshot = buildActiveBranchSnapshot(otherCustomBranch);
+			const otherState = stateWith({
+				segments: [segment("L1-001", "u1", "a1")],
+				nextSeq: 2,
+				commitLeafEntryId: "a2",
+			});
+			const otherMessages = requestFor(otherCustomBranch);
+			otherMessages[1] = {
+				role: "custom",
+				customType: "unrelated-custom",
+				content: "payload",
+				display: true,
+				details: { interruptedAt },
+				timestamp: interruptedAt,
+			} as unknown as AgentMessage;
+			expect(compileContextView({ messages: otherMessages, snapshot: otherSnapshot, state: otherState }).failOpenReason).toContain(
+				"entry c1 (custom)",
+			);
+		});
+	});
 });

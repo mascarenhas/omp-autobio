@@ -47,13 +47,21 @@ import {
 	AUTOBIO_RESUME_CUSTOM_TYPE,
 	CONFIG_ENTRY_TYPE,
 	EXTENSION_NAME,
+	GET_IDENTITY_EVENT,
+	IDENTITY_CHANGED_EVENT,
 	STATE_ENTRY_TYPE,
 	SUMMARIZE_RANGE_EVENT,
 	SUPPORTED_HOST,
 } from "./env.ts";
 import { type CompleteFn, type FoldContextDeps, SingleFlightFoldController } from "./fold.ts";
 import { runRangeSummary } from "./merge.ts";
-import { loadAgentProfile, renderAutobioHeadBlock, resolveAgentDir, resolveAgentProfileRef } from "./profile.ts";
+import {
+	canonicalizeProfilePath,
+	loadAgentProfile,
+	renderAutobioHeadBlock,
+	resolveAgentDir,
+	resolveAgentProfileRef,
+} from "./profile.ts";
 import {
 	applySessionSuppression,
 	isSecretsObfuscationEnabled,
@@ -64,12 +72,14 @@ import { registerAutobioTools, syncOwnedTools } from "./tools.ts";
 import type {
 	ActiveBranchSnapshot,
 	AgentProfileRef,
+	AutobioIdentitySnapshot,
 	AutobioProfileConfig,
 	AutobioSessionConfigEntry,
 	AutobioStateV1,
 	ContextTokenSource,
 	EffectiveBudgets,
 	FoldResult,
+	GetIdentityEventPayload,
 	LoadedAgentProfile,
 	PartitionPlan,
 	RuntimeStatusSnapshot,
@@ -80,8 +90,21 @@ import type {
 	TransportSupport,
 } from "./types.ts";
 
-export { ARCHIVE_ANCHOR_ENTRY_TYPE, AUTOBIO_PIN_CUSTOM_TYPE, SUMMARIZE_RANGE_EVENT, runRangeSummary };
-export type { SummarizeRangeEventPayload, SummarizeRangeOptions, SummarizeRangeResult };
+export {
+	ARCHIVE_ANCHOR_ENTRY_TYPE,
+	AUTOBIO_PIN_CUSTOM_TYPE,
+	GET_IDENTITY_EVENT,
+	IDENTITY_CHANGED_EVENT,
+	SUMMARIZE_RANGE_EVENT,
+	runRangeSummary,
+};
+export type {
+	AutobioIdentitySnapshot,
+	GetIdentityEventPayload,
+	SummarizeRangeEventPayload,
+	SummarizeRangeOptions,
+	SummarizeRangeResult,
+};
 /** Seams for tests; production uses the host's scoped settings, `process.env` and pi-ai. */
 export interface AutobioDeps {
 	/** Side-inference completion for folds and scouts (default: pi-ai `completeSimple`). */
@@ -274,6 +297,19 @@ export class AutobioRuntimeRegistry {
 
 const PROCESS_RUNTIME_REGISTRY = new AutobioRuntimeRegistry();
 
+function sameIdentitySnapshot(a: AutobioIdentitySnapshot | undefined, b: AutobioIdentitySnapshot): boolean {
+	return (
+		a !== undefined &&
+		a.sessionId === b.sessionId &&
+		a.active === b.active &&
+		a.agentKind === b.agentKind &&
+		a.profileName === b.profileName &&
+		a.profilePath === b.profilePath &&
+		a.profileReadOnly === b.profileReadOnly &&
+		a.personaName === b.personaName
+	);
+}
+
 let warnedVersion = false;
 
 export class AutobioRuntime {
@@ -295,6 +331,7 @@ export class AutobioRuntime {
 	#settings: Settings | undefined;
 	#model: Model | undefined;
 	#configured = false;
+	#configuredSessionId: string | undefined;
 	#generation = 0;
 	#sessionEntry: AutobioSessionConfigEntry | undefined;
 	#suppression: SettingsSuppressionHandle | undefined;
@@ -341,6 +378,7 @@ export class AutobioRuntime {
 	readonly #registry: AutobioRuntimeRegistry;
 	#registeredSessionId: string | undefined;
 	#viewedAgent: { agentId: string; sessionId: string } | undefined;
+	#lastEmittedIdentity: AutobioIdentitySnapshot | undefined;
 
 	constructor(pi: ExtensionAPI, deps: AutobioDeps = {}) {
 		this.pi = pi;
@@ -359,9 +397,33 @@ export class AutobioRuntime {
 	 */
 	enter(ctx: ExtensionContext): string | undefined {
 		this.#bind(ctx);
-		if (!this.#configured || liveModel(ctx) !== this.#model) this.#reconfigure(ctx);
+		if (!this.#configured || liveModel(ctx) !== this.#model) {
+			this.#reconfigure(ctx);
+			this.#emitIdentityChanged(ctx);
+		}
 		this.#enforceSecretsPolicy();
 		return this.active ? undefined : (this.inactiveReason ?? "inactive");
+	}
+
+	/** Read-only, non-secret snapshot of this session's effective autobiographical identity. */
+	identitySnapshot(ctx: ExtensionContext): AutobioIdentitySnapshot {
+		return {
+			version: 1,
+			sessionId: ctx.sessionManager.getSessionId(),
+			active: this.active,
+			agentKind: ctx.agent.kind === "main" ? "main" : "sub",
+			profileName: this.profileRef?.name ?? null,
+			profilePath: this.profileRef ? canonicalizeProfilePath(this.profileRef.path) : null,
+			profileReadOnly: this.config.profileReadOnly,
+			personaName: this.config.personaName ?? this.profileRef?.name ?? null,
+		};
+	}
+
+	#emitIdentityChanged(ctx: ExtensionContext, options?: { force?: boolean }): void {
+		const snapshot = this.identitySnapshot(ctx);
+		if (!options?.force && sameIdentitySnapshot(this.#lastEmittedIdentity, snapshot)) return;
+		this.#lastEmittedIdentity = snapshot;
+		this.pi.events?.emit(IDENTITY_CHANGED_EVENT, { ...snapshot });
 	}
 
 	/** Side inference running or waiting to activate must not outlive the host's secret policy turning on. */
@@ -429,10 +491,13 @@ export class AutobioRuntime {
 		this.#loopOpen = false;
 		this.#runLockedToAppliedHead = false;
 		this.#reconfigure(ctx);
+		const generation = this.#generation;
 		// A new session may start from the host's default tool set: diff against it again.
 		this.#toolsSynced = undefined;
 		await this.syncTools();
+		if (generation !== this.#generation) return;
 		this.refreshWidget(ctx);
+		this.#emitIdentityChanged(ctx, { force: true });
 	}
 
 	/** Appends a session-local config entry (merged over the current one) and applies it. */
@@ -537,6 +602,7 @@ export class AutobioRuntime {
 		else if (!this.transport.supported) this.inactiveReason = this.transport.reason ?? "unsupported transport";
 		else this.inactiveReason = undefined;
 		this.active = this.inactiveReason === undefined;
+		this.#configuredSessionId = ctx.sessionManager.getSessionId();
 
 		if (this.active) {
 			this.#suppression ??= applySessionSuppression(this.#settings);
@@ -1023,6 +1089,7 @@ export class AutobioRuntime {
 			prefixGeneration: live.prefixGeneration + 1,
 			stats: { foldCount: 0, halvingCount: 0, lastFoldAt: 0, lastFoldTokensBefore: 0, lastFoldTokensAfter: 0 },
 		});
+		this.#emitIdentityChanged(ctx, { force: true });
 		return { dropped, keptArchived: keptSegments.length };
 	}
 
@@ -1400,10 +1467,14 @@ export class AutobioRuntime {
 			this.#archiveCache.clear();
 			this.#suppression?.restore();
 			this.#suppression = undefined;
+			this.active = false;
+			this.inactiveReason = "session shut down";
+			this.#configuredSessionId = undefined;
 			this.#unregisterRuntime();
+			this.#emitIdentityChanged(ctx, { force: true });
 		});
 
-		this.#unsubscribeEvents = pi.events?.on(SUMMARIZE_RANGE_EVENT, data => {
+		const unsubSummarize = pi.events?.on(SUMMARIZE_RANGE_EVENT, data => {
 			if (!isRecord(data) || data.version !== 1 || typeof data.respond !== "function") return;
 			const payload = data as unknown as SummarizeRangeEventPayload;
 			const ctx = this.#ctx;
@@ -1414,6 +1485,23 @@ export class AutobioRuntime {
 			if (typeof payload.sessionId === "string" && payload.sessionId !== ctx.sessionManager.getSessionId()) return;
 			payload.respond(this.summarizeRange(ctx, (payload.options ?? {}) as SummarizeRangeOptions));
 		});
+		const unsubGetIdentity = pi.events?.on(GET_IDENTITY_EVENT, data => {
+			if (!isRecord(data) || data.version !== 1 || typeof data.respond !== "function") return;
+			const payload = data as unknown as GetIdentityEventPayload;
+			const ctx = this.#ctx;
+			if (!ctx || !this.#configured) return;
+			const sessionId = ctx.sessionManager.getSessionId();
+			if (this.#configuredSessionId !== sessionId) return;
+			if (typeof payload.sessionId === "string" && payload.sessionId !== sessionId) return;
+			payload.respond(this.identitySnapshot(ctx));
+		});
+		this.#unsubscribeEvents =
+			unsubSummarize || unsubGetIdentity
+				? () => {
+						unsubSummarize?.();
+						unsubGetIdentity?.();
+					}
+				: undefined;
 
 		pi.on("before_agent_start", async (event, ctx) => {
 			// A revive discards the result, and its prompt reuses the prepared policy.

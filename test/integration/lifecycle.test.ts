@@ -5,7 +5,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
@@ -16,12 +16,34 @@ import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { formatWidgetLine } from "../../src/commands.ts";
-import { AUTOBIO_PIN_CUSTOM_TYPE, CONFIG_ENTRY_TYPE, EXTENSION_NAME, STATE_ENTRY_TYPE, SUMMARIZE_RANGE_EVENT } from "../../src/env.ts";
+import {
+	AUTOBIO_PIN_CUSTOM_TYPE,
+	CONFIG_ENTRY_TYPE,
+	EXTENSION_NAME,
+	GET_IDENTITY_EVENT,
+	IDENTITY_CHANGED_EVENT,
+	STATE_ENTRY_TYPE,
+	SUMMARIZE_RANGE_EVENT,
+} from "../../src/env.ts";
 import type { CompleteFn } from "../../src/fold.ts";
-import { type AutobioRuntime, AutobioRuntimeRegistry, installAutobio } from "../../src/index.ts";
+import {
+	type AutobioRuntime,
+	AutobioRuntimeRegistry,
+	GET_IDENTITY_EVENT as INDEX_GET_IDENTITY_EVENT,
+	IDENTITY_CHANGED_EVENT as INDEX_IDENTITY_CHANGED_EVENT,
+	installAutobio,
+} from "../../src/index.ts";
 import { SUPPRESSED_SETTING_IDS } from "../../src/suppression.ts";
 import { OWNED_TOOL_NAMES } from "../../src/tools.ts";
-import type { AutobioSessionConfigEntry, AutobioStateV1, FoldSegment, SummarizeRangeEventPayload, SummarizeRangeResult } from "../../src/types.ts";
+import type {
+	AutobioIdentitySnapshot,
+	AutobioSessionConfigEntry,
+	AutobioStateV1,
+	FoldSegment,
+	GetIdentityEventPayload,
+	SummarizeRangeEventPayload,
+	SummarizeRangeResult,
+} from "../../src/types.ts";
 
 const T0 = 1_796_000_000_000;
 const BASE_SYSTEM = ["You are a test agent."];
@@ -4737,5 +4759,265 @@ describe("v0.3.5: /autobio unlock-head lifecycle", () => {
 		lateBgRelease.resolve();
 		await new Promise(resolve => setTimeout(resolve, 20));
 		expect(hErr.runtime.lastError).toContain("unlock-head provider outage");
+	});
+});
+
+describe("v0.3.8: read-only identity event and synchronous query bus", () => {
+	const EXPECTED_KEYS = [
+		"active",
+		"agentKind",
+		"personaName",
+		"profileName",
+		"profilePath",
+		"profileReadOnly",
+		"sessionId",
+		"version",
+	];
+
+	function queryIdentity(
+		events: FakeHost["events"],
+		sessionId?: string,
+	): AutobioIdentitySnapshot | undefined {
+		let received: AutobioIdentitySnapshot | undefined;
+		const payload: GetIdentityEventPayload = {
+			version: 1,
+			...(sessionId !== undefined ? { sessionId } : {}),
+			respond: identity => {
+				received = identity;
+			},
+		};
+		events.emit(GET_IDENTITY_EVENT, payload);
+		return received;
+	}
+
+	test("emits canonical non-secret identity on startup, answers GET_IDENTITY_EVENT synchronously, tracks attach/detach/migrate/disable/enable/reset-state/switch/shutdown", async () => {
+		expect(INDEX_IDENTITY_CHANGED_EVENT).toBe(IDENTITY_CHANGED_EVENT);
+		expect(INDEX_GET_IDENTITY_EVENT).toBe(GET_IDENTITY_EVENT);
+
+		const ws = workspace({ enabled: true, agentProfile: "vega-link" });
+		const realProfileDir = join(ws.cwd, "real-profiles");
+		mkdirSync(realProfileDir, { recursive: true });
+		const realVegaPath = join(realProfileDir, "vega-real.md");
+		writeFileSync(
+			realVegaPath,
+			"---\nname: vega-link\ndescription: vega persona\n---\nSECRET-PROFILE-BODY-MUST-NEVER-LEAK.\n",
+		);
+		const symlinkPath = join(ws.agentDir, "agents", "vega-link.md");
+		symlinkSync(realVegaPath, symlinkPath);
+		const otherPath = writeProfile(ws, "orion", "ORION-BODY-NEVER-LEAK.");
+
+		const h = new FakeHost({ cwd: ws.cwd, env: ws.env, model: PERSONA, kind: "main" });
+		const emitted: AutobioIdentitySnapshot[] = [];
+		h.events.on(IDENTITY_CHANGED_EVENT, data => {
+			emitted.push(data as AutobioIdentitySnapshot);
+		});
+
+		// Before session_start: GET_IDENTITY_EVENT stays silent (no unconfigured/stale reply).
+		expect(queryIdentity(h.events)).toBeUndefined();
+
+		// 1. session_start emits canonical realpathSync profilePath and non-secret metadata only.
+		await h.start();
+		expect(emitted).toHaveLength(1);
+		const first = emitted[0]!;
+		expect(Object.keys(first).sort()).toEqual(EXPECTED_KEYS);
+		expect(first).toEqual({
+			version: 1,
+			sessionId: h.sm.getSessionId(),
+			active: true,
+			agentKind: "main",
+			profileName: "vega-link",
+			profilePath: realpathSync(realVegaPath),
+			profileReadOnly: false,
+			personaName: "vega-link",
+		});
+		expect(JSON.stringify(first)).not.toContain("SECRET-PROFILE-BODY-MUST-NEVER-LEAK");
+
+		// 2. Synchronous GET_IDENTITY_EVENT query (for extensions loaded after omp-autobio).
+		const queried = queryIdentity(h.events);
+		expect(queried).toEqual(first);
+		expect(queryIdentity(h.events, h.sm.getSessionId())).toEqual(first);
+		expect(queryIdentity(h.events, "other-session-id")).toBeUndefined();
+
+		// Mutating a returned snapshot must not corrupt subsequent responses.
+		queried!.profileName = "mutated";
+		expect(queryIdentity(h.events)!.profileName).toBe("vega-link");
+
+		// Ordinary prompt turns with unchanged identity must not spam IDENTITY_CHANGED_EVENT.
+		const countBeforePrompt = emitted.length;
+		await h.prompt("hello", [{ text: "hi" }]);
+		expect(emitted).toHaveLength(countBeforePrompt);
+
+		// 3. /autobio attach switches profile and clears profileReadOnly.
+		await h.command("attach orion");
+		expect(emitted.at(-1)).toEqual({
+			version: 1,
+			sessionId: h.sm.getSessionId(),
+			active: true,
+			agentKind: "main",
+			profileName: "orion",
+			profilePath: realpathSync(otherPath),
+			profileReadOnly: false,
+			personaName: "orion",
+		});
+		expect(queryIdentity(h.events)).toEqual(emitted.at(-1));
+
+		// 4. /autobio detach nulls profileName/profilePath/personaName.
+		await h.command("detach");
+		expect(emitted.at(-1)).toEqual({
+			version: 1,
+			sessionId: h.sm.getSessionId(),
+			active: true,
+			agentKind: "main",
+			profileName: null,
+			profilePath: null,
+			profileReadOnly: false,
+			personaName: null,
+		});
+
+		// 5. /autobio migrate binds a pending (not-yet-existing) profile path canonicalized via existing ancestor.
+		await h.command("migrate nova");
+		const afterMigrate = emitted.at(-1)!;
+		expect(afterMigrate).toEqual({
+			version: 1,
+			sessionId: h.sm.getSessionId(),
+			active: true,
+			agentKind: "main",
+			profileName: "nova",
+			profilePath: join(realpathSync(join(ws.agentDir, "agents")), "nova.md"),
+			profileReadOnly: false,
+			personaName: "nova",
+		});
+
+		// 6. /autobio disable and /autobio enable toggle active.
+		await h.command("disable");
+		expect(emitted.at(-1)).toMatchObject({
+			sessionId: h.sm.getSessionId(),
+			active: false,
+			profileName: "nova",
+		});
+		await h.command("enable");
+		expect(emitted.at(-1)).toMatchObject({
+			sessionId: h.sm.getSessionId(),
+			active: true,
+			profileName: "nova",
+		});
+
+		// 7. /autobio reset-state emits resolved identity.
+		const beforeReset = emitted.length;
+		await h.command("reset-state");
+		expect(emitted).toHaveLength(beforeReset + 1);
+		expect(emitted.at(-1)).toMatchObject({
+			sessionId: h.sm.getSessionId(),
+			active: true,
+			profileName: "nova",
+		});
+
+		// 8. session_switch updates sessionId and resolves the new session's identity.
+		// Before autobio handles session_switch (after the host already swapped SessionManager),
+		// GET_IDENTITY_EVENT must stay silent so no caller gets the new sessionId paired with the old profile.
+		await h.command("attach orion");
+		const oldSessionId = h.sm.getSessionId();
+		h.sm.startNew();
+		const newSessionId = h.sm.getSessionId();
+		expect(newSessionId).not.toBe(oldSessionId);
+		expect(queryIdentity(h.events)).toBeUndefined();
+		expect(queryIdentity(h.events, newSessionId)).toBeUndefined();
+		expect(queryIdentity(h.events, oldSessionId)).toBeUndefined();
+		// Even if agent_view_changed calls #bind during the switch gap, #configuredSessionId still guards the query.
+		await h.emit("agent_view_changed", { agentId: undefined, sessionId: newSessionId });
+		expect(queryIdentity(h.events)).toBeUndefined();
+		expect(queryIdentity(h.events, newSessionId)).toBeUndefined();
+
+		await h.emit("session_switch", { reason: "new" });
+		expect(emitted.at(-1)).toEqual({
+			version: 1,
+			sessionId: newSessionId,
+			active: true,
+			agentKind: "main",
+			profileName: "vega-link",
+			profilePath: realpathSync(realVegaPath),
+			profileReadOnly: false,
+			personaName: "vega-link",
+		});
+		expect(queryIdentity(h.events, oldSessionId)).toBeUndefined();
+		expect(queryIdentity(h.events, newSessionId)).toEqual(emitted.at(-1));
+		expect(queryIdentity(h.events)).toEqual(emitted.at(-1));
+
+		// 9. session_shutdown emits active: false and unsubscribes GET_IDENTITY_EVENT.
+		await h.emit("session_shutdown", {});
+		expect(emitted.at(-1)).toEqual({
+			version: 1,
+			sessionId: newSessionId,
+			active: false,
+			agentKind: "main",
+			profileName: "vega-link",
+			profilePath: realpathSync(realVegaPath),
+			profileReadOnly: false,
+			personaName: "vega-link",
+		});
+		expect(queryIdentity(h.events)).toBeUndefined();
+		expect(queryIdentity(h.events, newSessionId)).toBeUndefined();
+	});
+
+	test("reports profileReadOnly: true, custom personaName, and agentKind: \"sub\" accurately", async () => {
+		const ws = workspace({
+			enabled: true,
+			enableInSubagents: true,
+			agentProfile: "vega",
+			profileReadOnly: true,
+			personaName: "fork-worker",
+		});
+		const vegaPath = writeProfile(ws, "vega", "PARENT-PROFILE-SECRET.");
+
+		const sub = new FakeHost({ cwd: ws.cwd, env: ws.env, model: PERSONA, kind: "sub" });
+		const emitted: AutobioIdentitySnapshot[] = [];
+		sub.events.on(IDENTITY_CHANGED_EVENT, data => {
+			emitted.push(data as AutobioIdentitySnapshot);
+		});
+		await sub.start();
+
+		expect(emitted).toHaveLength(1);
+		expect(emitted[0]).toEqual({
+			version: 1,
+			sessionId: sub.sm.getSessionId(),
+			active: true,
+			agentKind: "sub",
+			profileName: "vega",
+			profilePath: realpathSync(vegaPath),
+			profileReadOnly: true,
+			personaName: "fork-worker",
+		});
+		expect(queryIdentity(sub.events)).toEqual(emitted[0]);
+
+		// Attaching a profile clears profileReadOnly to false and emits the updated snapshot.
+		const childPath = writeProfile(ws, "child", "CHILD-PROFILE.");
+		await sub.command("attach child");
+		expect(emitted.at(-1)).toEqual({
+			version: 1,
+			sessionId: sub.sm.getSessionId(),
+			active: true,
+			agentKind: "sub",
+			profileName: "child",
+			profilePath: realpathSync(childPath),
+			profileReadOnly: false,
+			personaName: "fork-worker",
+		});
+
+		// Subagent with enableInSubagents: false reports active: false and agentKind: "sub".
+		const wsOff = workspace({ enabled: true, enableInSubagents: false, agentProfile: "vega" });
+		writeProfile(wsOff, "vega", "PARENT-PROFILE.");
+		const subOff = new FakeHost({ cwd: wsOff.cwd, env: wsOff.env, model: PERSONA, kind: "sub" });
+		const offEmitted: AutobioIdentitySnapshot[] = [];
+		subOff.events.on(IDENTITY_CHANGED_EVENT, data => {
+			offEmitted.push(data as AutobioIdentitySnapshot);
+		});
+		await subOff.start();
+		expect(offEmitted).toHaveLength(1);
+		expect(offEmitted[0]).toMatchObject({
+			active: false,
+			agentKind: "sub",
+			profileName: "vega",
+			profileReadOnly: false,
+		});
 	});
 });
